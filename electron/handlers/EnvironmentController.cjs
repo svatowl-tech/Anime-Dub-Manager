@@ -49,6 +49,16 @@ function registerEnvironmentHandlers() {
     return { success: true, url: targetUrl, status: nextStatus };
   }));
 
+  ipcMain.handle('install-cuda-addon', wrapIpcHandler(async (event, { customUrl = null } = {}) => {
+    const window = resolveSenderWindow(event);
+    log.info(`[EnvironmentController] Installing NVIDIA CUDA addon (customUrl=${customUrl || 'default'})`);
+    return await EnvironmentManager.downloadAndInstallCudaAddon(window, { customUrl });
+  }));
+
+  ipcMain.handle('get-gpu-info', wrapIpcHandler(async () => {
+    return EnvironmentManager.detectNvidiaGpu();
+  }));
+
   ipcMain.handle('check-diarization-status', wrapIpcHandler(async () => {
     const status = await EnvironmentManager.getAiEnvStatus(false);
     return {

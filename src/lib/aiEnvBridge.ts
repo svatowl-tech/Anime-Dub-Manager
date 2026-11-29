@@ -30,7 +30,7 @@ export const AI_ENV_REQUIRED_CHANNELS: Record<string, string> = {
 
 export interface AiEnvPromptRequest {
   featureName: string;
-  mode: 'install' | 'update';
+  mode: 'install' | 'update' | 'cuda';
   resolve: (installed: boolean) => void;
 }
 
@@ -58,7 +58,7 @@ export function isAiEnvModalMounted(): boolean {
 
 export function requestAiEnvInstallation(
   featureName: string,
-  mode: 'install' | 'update' = 'install'
+  mode: 'install' | 'update' | 'cuda' = 'install'
 ): Promise<boolean> {
   if (pendingPromise) {
     return pendingPromise;

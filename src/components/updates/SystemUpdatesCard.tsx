@@ -8,6 +8,7 @@ import {
   CheckCircle2,
   AlertTriangle,
   ExternalLink,
+  Zap,
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { isWeb } from '../../lib/ipcSafe';
@@ -18,12 +19,20 @@ import {
   checkForSystemUpdates,
   downloadDesktopUpdate,
   getUpdateStatus,
+  installCudaAddon,
   installDesktopUpdate,
   installOrUpdateAiEnv,
   rollbackServerUpdate,
   subscribeAiEnvProgress,
   subscribeUpdateStatus,
 } from '../../lib/updatesClient';
+
+function formatBytesMb(bytes?: number | null): string | null {
+  if (!bytes || bytes <= 0) return null;
+  const gb = bytes / (1024 * 1024 * 1024);
+  if (gb >= 1) return `${gb.toFixed(2)} ГБ`;
+  return `${Math.round(bytes / (1024 * 1024))} МБ`;
+}
 
 export function SystemUpdatesCard() {
   const [status, setStatus] = useState<UnifiedUpdateStatus | null>(null);
@@ -104,6 +113,19 @@ export function SystemUpdatesCard() {
       await loadStatus();
     } catch (err: any) {
       toast.error(err?.message || 'Ошибка установки AI_env');
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
+  const handleInstallCuda = async () => {
+    setBusyAction(true);
+    try {
+      await installCudaAddon();
+      toast.success('Аддон аппаратного ускорения NVIDIA CUDA успешно установлен и активирован');
+      await loadStatus();
+    } catch (err: any) {
+      toast.error(err?.message || 'Ошибка установки пакета NVIDIA CUDA');
     } finally {
       setBusyAction(false);
     }
@@ -345,6 +367,57 @@ export function SystemUpdatesCard() {
                   </button>
                 )}
               </div>
+            )}
+          </div>
+
+          {/* NVIDIA CUDA Hardware Acceleration Card */}
+          <div className="p-3.5 rounded-lg bg-neutral-900/90 border border-neutral-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="space-y-1 min-w-0">
+              <div className="flex items-center gap-2 text-xs font-semibold text-white">
+                <Zap className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                <span>Аппаратное ускорение нейросетей (NVIDIA CUDA)</span>
+                {ai?.cudaActive ? (
+                  <span className="px-2 py-0.5 rounded text-[10px] font-semibold bg-emerald-950 text-emerald-400 border border-emerald-800">
+                    Активно
+                  </span>
+                ) : (
+                  <span className="px-2 py-0.5 rounded text-[10px] font-medium bg-neutral-800 text-neutral-400">
+                    {ai?.hasNvidiaGpu ? 'Отдельный аддон' : 'CPU режим'}
+                  </span>
+                )}
+              </div>
+              <div className="text-xs text-neutral-400">
+                {ai?.hasNvidiaGpu ? (
+                  ai?.cudaActive ? (
+                    <span className="text-emerald-400/90">
+                      Обнаружен {ai.gpuName || 'NVIDIA GPU'} · инференс моделей PyTorch выполняется на видеокарте
+                    </span>
+                  ) : (
+                    <span>
+                      Обнаружен {ai.gpuName || 'NVIDIA GPU'} · доступен отдельный архив с CUDA-библиотеками (~1.2 ГБ)
+                    </span>
+                  )
+                ) : (
+                  <span>
+                    Видеокарта NVIDIA не обнаружена · используется встроенный оптимизированный CPU-движок
+                  </span>
+                )}
+              </div>
+            </div>
+
+            {ai?.hasNvidiaGpu && !ai?.cudaActive && ai?.ready && !isWeb && (
+              <button
+                type="button"
+                disabled={busyAction || envProgress !== null}
+                onClick={() => void handleInstallCuda()}
+                className="min-h-[36px] px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-xs font-semibold text-white inline-flex items-center gap-1.5 whitespace-nowrap transition-colors shrink-0 shadow-sm"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>
+                  Подключить CUDA
+                  {ai?.cudaAssetSize ? ` (${formatBytesMb(ai.cudaAssetSize)})` : ''}
+                </span>
+              </button>
             )}
           </div>
 

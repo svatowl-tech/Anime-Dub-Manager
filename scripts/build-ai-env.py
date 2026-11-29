@@ -138,49 +138,60 @@ def run_cmd(cmd, cwd=None, env=None, check=True):
 
 def prune_unneeded_files(target_dir, strip_cuda=True):
     """
-    Strips unnecessary heavy files (pycache, doc assets, CUDA/NVIDIA bloat)
-    while preserving all required module directories (including torch/testing).
+    Strips unnecessary heavy files (pycache, doc assets, CUDA/NVIDIA bloat, test suites)
+    while preserving all required module directories (including torch/torchaudio/onnx core).
     """
     print("  [CLEANUP] Pruning unneeded files, static libraries, and caches...")
     unneeded_dir_names = {
-        '__pycache__', '.pytest_cache', 'idle_test', 'unit_tests', 'examples', 'sample_data'
+        '__pycache__', '.pytest_cache', 'idle_test', 'unit_tests', 'examples', 'sample_data',
+        '.git', '.github', '.vscode', '.mypy_cache', 'doc', 'docs'
     }
     unneeded_extensions = {'.pyc', '.pyo', '.a', '.pdb', '.lib', '.h', '.c', '.cpp', '.cu', '.ptx'}
+    cuda_file_prefixes = ('libcublas', 'libcurand', 'libcusparse', 'libnvrtc', 'libcuda', 'cudnn')
     
     removed_count = 0
     for root, dirs, files in os.walk(target_dir, topdown=False):
         for name in files:
             ext = os.path.splitext(name)[1].lower()
-            if ext in unneeded_extensions:
+            fname_lower = name.lower()
+            is_cuda_lib = strip_cuda and (
+                fname_lower.startswith(cuda_file_prefixes) or
+                ('cuda' in fname_lower and (fname_lower.endswith('.so') or '.so.' in fname_lower))
+            )
+            if ext in unneeded_extensions or is_cuda_lib:
                 try:
                     os.remove(os.path.join(root, name))
                     removed_count += 1
                 except Exception:
                     pass
+
         for name in dirs:
             dir_lower = name.lower()
             norm_root = root.replace("\\", "/").lower()
 
+            # Standalone heavy CUDA packages / libraries should be stripped when CPU wheels are targeted
+            is_top_level_site_package = norm_root.endswith(('site-packages', 'dist-packages'))
+            is_standalone_cuda = strip_cuda and (
+                (is_top_level_site_package and dir_lower.startswith(('nvidia_', 'nvidia', 'triton', 'cuda_'))) or
+                dir_lower in ('ctranslate2.libs', 'nvidia') or
+                dir_lower.endswith(('_cuda.dist-info', '_nvrtc.dist-info', '_cublas.dist-info'))
+            )
+
+            # Prune test directories for non-torch packages to save 150MB+ archive space
+            is_package_test_dir = dir_lower in ['tests', 'test', 'unit_tests'] and not any(
+                p in norm_root for p in ['/torch', '\\torch', 'torch/', 'torchaudio', 'onnx']
+            )
+
             # CRITICAL: NEVER prune ANY directory inside core AI runtime packages
-            if any(core_pkg in norm_root for core_pkg in [
+            if not is_standalone_cuda and not is_package_test_dir and any(core_pkg in norm_root for core_pkg in [
                 '/torch', '\\torch', 'torch/', 'torch\\', 'torchaudio', 'deepfilternet', 'demucs', 'df',
                 'inworld', 'safetensors', 'soundfile', 'scipy', 'numpy', 'numba', 'llvmlite', 'librosa',
-                'pedalboard', 'pyloudnorm', 'transformers', 'ctranslate2', 'faster_whisper', 'speechbrain',
+                'pedalboard', 'pyloudnorm', 'transformers', 'speechbrain',
                 'ruaccent', 'tokenizers', 'huggingface_hub', 'sentencepiece'
             ]):
                 continue
 
-            # NEVER prune testing / tests if inside torch, torchaudio, onnx, or site-packages core
-            if dir_lower in ['tests', 'test', 'testing'] and ('torch' in norm_root or 'site-packages' in norm_root):
-                continue
-
-            # Standalone heavy CUDA packages should only be stripped if they are top-level directories in site-packages
-            is_top_level_site_package = norm_root.endswith(('site-packages', 'dist-packages'))
-            is_standalone_cuda = is_top_level_site_package and (
-                dir_lower.startswith(('nvidia_', 'nvidia', 'triton', 'cuda_'))
-            )
-
-            if dir_lower in unneeded_dir_names or (strip_cuda and is_standalone_cuda):
+            if dir_lower in unneeded_dir_names or is_standalone_cuda or is_package_test_dir:
                 try:
                     shutil.rmtree(os.path.join(root, name), ignore_errors=True)
                     removed_count += 1
@@ -405,11 +416,9 @@ def build_ai_env(output_dir="out", custom_tag=None, use_cpu_wheels=True, install
             print(f"  [WARN] Aeneas could not be installed: {aeneas_err2}. AutoTimingService will fallback to Whisper auto-timing.")
 
     # Install local Acting, Diction, Stress & Persona QA dependencies locked to Torch 2.2.2 + NumPy 1.26.4
-    print("  [QA-ACTING] Installing local QA Acting stack (transformers, faster-whisper, ruaccent, speechbrain)...")
+    print("  [QA-ACTING] Installing local QA Acting stack (transformers, ruaccent, speechbrain)...")
     qa_acting_stack = [
         "transformers==4.40.0",
-        "faster-whisper==1.2.1",
-        "ctranslate2>=4.0.0,<5.0.0",
         "ruaccent>=1.5.7,<1.7.0",
         "speechbrain==1.0.2",
         "sentencepiece>=0.1.99",
@@ -649,10 +658,9 @@ except Exception as e:
 
 try:
     import transformers
-    import faster_whisper
     import speechbrain
     import ruaccent
-    print(f"  [VERIFY OK] Acting QA stack: transformers {transformers.__version__}, faster_whisper {faster_whisper.__version__}, speechbrain {speechbrain.__version__}", flush=True)
+    print(f"  [VERIFY OK] Acting QA stack: transformers {transformers.__version__}, speechbrain {speechbrain.__version__}", flush=True)
 except Exception as e:
     print(f"  [VERIFY WARN] Acting QA stack check: {e}", flush=True)
 
@@ -980,7 +988,6 @@ try:
     qa_qa_status = "OK"
     try:
         import transformers
-        import faster_whisper
         import speechbrain
         import ruaccent
     except Exception as qa_e:
@@ -1034,21 +1041,122 @@ except Exception as e:
         print("\n[SUCCESS] Direct AI_env build completed (--skip-zip enabled)!")
 
 
+def build_cuda_addon(output_dir="out", custom_tag=None):
+    """
+    Builds a standalone NVIDIA CUDA 12.1 GPU acceleration addon archive (ai_env_cuda_<tag>.zip).
+    Packages exclusively CUDA-compiled PyTorch 2.2.2+cu121, TorchAudio 2.2.2+cu121 and NVIDIA
+    CUDA runtime shared libraries (~1.2GB) without bloat, fitting comfortably under the 2GB limit.
+    When extracted onto the base CPU AI_env, it upgrades the environment to full GPU acceleration.
+    """
+    root_dir = Path(__file__).resolve().parent.parent
+    tag = custom_tag or get_platform_tag()
+    is_win = "windows" in tag or platform.system().lower() == "windows"
+    is_linux = "linux" in tag or platform.system().lower() == "linux"
+    
+    if not (is_win or is_linux):
+        print(f"[INFO] CUDA addon is not applicable for {tag} (macOS uses Metal / MPS). Skipping.")
+        return
+
+    out_dir = root_dir / output_dir
+    out_dir.mkdir(parents=True, exist_ok=True)
+    build_temp_cuda = root_dir / "build_temp_ai_env_cuda"
+    env_dir = build_temp_cuda / "python_env"
+    
+    if build_temp_cuda.exists():
+        shutil.rmtree(build_temp_cuda, ignore_errors=True)
+    build_temp_cuda.mkdir(parents=True, exist_ok=True)
+
+    print("=" * 60)
+    print(f"[CUDA ADDON] Building standalone CUDA 12.1 acceleration addon for: {tag}")
+    print(f"[PATH] Output Directory: {out_dir}")
+    print("=" * 60)
+
+    # 1. Create temporary venv
+    print("\n[STEP 1] Creating temporary virtual environment for CUDA packages...")
+    run_cmd([sys.executable, "-m", "venv", "--copies", str(env_dir)])
+    venv_python = (env_dir / "Scripts" / "python.exe") if is_win else (env_dir / "bin" / "python")
+    
+    # 2. Upgrade pip
+    print("\n[STEP 2] Upgrading pip, setuptools, wheel...")
+    run_cmd([
+        str(venv_python), "-m", "pip", "install", "--upgrade",
+        "pip<25.0", "setuptools<70.0.0", "wheel<0.45.0", "packaging>=23.0,<24.0",
+        "--no-cache-dir"
+    ])
+
+    # 3. Install CUDA PyTorch 2.2.2 + cu121 and TorchAudio 2.2.2 + cu121
+    print("\n[STEP 3] Installing PyTorch 2.2.2+cu121 & TorchAudio 2.2.2+cu121...")
+    constraints_file = build_temp_cuda / "constraints.txt"
+    constraints_file.write_text(
+        "numpy==1.26.4\n"
+        "packaging>=23.0,<24.0\n",
+        encoding="utf-8"
+    )
+
+    run_cmd([
+        str(venv_python), "-m", "pip", "install",
+        "--no-cache-dir",
+        "--index-url", "https://download.pytorch.org/whl/cu121",
+        "--extra-index-url", "https://pypi.org/simple",
+        "-c", str(constraints_file),
+        "torch==2.2.2+cu121",
+        "torchaudio==2.2.2+cu121"
+    ])
+
+    # 4. Verify import inside temporary venv
+    verify_cmd = [str(venv_python), "-c", "import torch; import torchaudio; print(f'  [VERIFY OK] CUDA Addon Build: torch {torch.__version__}, torchaudio {torchaudio.__version__}')"]
+    run_cmd(verify_cmd)
+
+    # 5. Write addon metadata
+    addon_info = {
+        "platform": tag,
+        "addon": "cuda",
+        "cuda": True,
+        "cuda_version": "12.1",
+        "torch_version": "2.2.2+cu121",
+        "torchaudio_version": "2.2.2+cu121",
+        "numpy_version": "1.26.4",
+        "builtAt": datetime.now(timezone.utc).isoformat()
+    }
+    (build_temp_cuda / "cuda_addon_info.json").write_text(json.dumps(addon_info, indent=2) + "\n", encoding="utf-8")
+    (build_temp_cuda / "env_info.json").write_text(json.dumps(addon_info, indent=2) + "\n", encoding="utf-8")
+
+    # Prune unneeded (.pyc, tests, docs) while strictly keeping CUDA libs!
+    prune_unneeded_files(build_temp_cuda, strip_cuda=False)
+    if is_linux:
+        clear_linux_elf_execstack(build_temp_cuda)
+
+    # 6. Archive standalone CUDA addon
+    zip_name = f"ai_env_cuda_{tag}.zip"
+    zip_path = out_dir / zip_name
+    print(f"\n[STEP 4] Archiving CUDA Addon package to '{zip_path}'...")
+    make_zip(str(build_temp_cuda), str(zip_path), root_folder_name="ai_env")
+    print(f"\n[SUCCESS] CUDA Addon created successfully: {zip_path}")
+    shutil.rmtree(build_temp_cuda, ignore_errors=True)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Build portable AI_env for Anime Dub Manager")
     parser.add_argument("--out", "--out-dir", dest="out", default="out", help="Output directory for zipped packages")
     parser.add_argument("--tag", default=None, help="Custom platform tag (e.g. windows_x64, macos_arm64, macos_x64, linux_x64, linux_arm64)")
-    parser.add_argument("--cuda", action="store_true", help="Build with CUDA wheels instead of CPU wheels")
+    parser.add_argument("--cuda", action="store_true", help="Build full environment with CUDA wheels")
+    parser.add_argument("--cuda-addon", dest="cuda_addon", action="store_true", help="Build standalone NVIDIA CUDA GPU acceleration addon archive (ai_env_cuda_<tag>.zip)")
     parser.add_argument("--install-dir", dest="install_dir", default=None, help="Install built AI_env directly to this directory (e.g. /opt/ai_env)")
     parser.add_argument("--skip-zip", dest="skip_zip", action="store_true", help="Skip zip archive creation (useful in Docker builds)")
     parser.add_argument("--skip-system-deps", dest="skip_system_deps", action="store_true", help="Skip apt-get/brew system dependency installation")
     args = parser.parse_args()
     
-    build_ai_env(
-        output_dir=args.out,
-        custom_tag=args.tag,
-        use_cpu_wheels=not args.cuda,
-        install_dir=args.install_dir,
-        skip_zip=args.skip_zip,
-        skip_system_deps=args.skip_system_deps
-    )
+    if args.cuda_addon:
+        build_cuda_addon(
+            output_dir=args.out,
+            custom_tag=args.tag
+        )
+    else:
+        build_ai_env(
+            output_dir=args.out,
+            custom_tag=args.tag,
+            use_cpu_wheels=not args.cuda,
+            install_dir=args.install_dir,
+            skip_zip=args.skip_zip,
+            skip_system_deps=args.skip_system_deps
+        )

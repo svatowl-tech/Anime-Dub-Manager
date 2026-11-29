@@ -196,6 +196,8 @@ jobs:
                 'ai_env_macos_x64.zip',
                 'ai_env_linux_x64.zip',
                 'ai_env_linux_arm64.zip',
+                'ai_env_cuda_windows_x64.zip',
+                'ai_env_cuda_linux_x64.zip',
                 'ai_env_manifest.json',
               ];
               const existingNames = new Set((rel?.assets || []).map(a => a.name));
@@ -279,6 +281,8 @@ jobs:
             release_files: |
               out/ai_env_windows_x64.zip
               out/ai_env_windows_x64.zip.sha256
+              out/ai_env_cuda_windows_x64.zip
+              out/ai_env_cuda_windows_x64.zip.sha256
               out/ai_env.zip
             artifact_name: AI_env-Windows-x64
           - name: macOS (Apple Silicon arm64)
@@ -301,6 +305,8 @@ jobs:
             release_files: |
               out/ai_env_linux_x64.zip
               out/ai_env_linux_x64.zip.sha256
+              out/ai_env_cuda_linux_x64.zip
+              out/ai_env_cuda_linux_x64.zip.sha256
             artifact_name: AI_env-Linux-x64
           - name: Linux (ARM64)
             os: ubuntu-24.04-arm
@@ -346,17 +352,31 @@ jobs:
           AENEAS_WITH_CEW: "False"
           ADM_AI_ENV_HASH: ${{ needs.prepare_release.outputs.ai_env_hash }}
 
-      - name: Compute SHA-256 Checksum
+      - name: Build CUDA Addon Package (Windows & Linux x64)
+        if: matrix.platform.tag == 'windows_x64' || matrix.platform.tag == 'linux_x64'
+        run: python scripts/build-ai-env.py --tag ${{ matrix.platform.tag }} --cuda-addon
+        env:
+          PYTHONIOENCODING: "utf-8"
+          PYTHONUTF8: "1"
+          AENEAS_WITH_CEW: "False"
+          ADM_AI_ENV_HASH: ${{ needs.prepare_release.outputs.ai_env_hash }}
+
+      - name: Compute SHA-256 Checksums
         run: |
           node -e "
             const fs = require('fs');
             const path = require('path');
             const { computeFileSha256 } = require('./scripts/compute-ai-env-hash.cjs');
-            const name = 'ai_env_${{ matrix.platform.tag }}.zip';
-            const zipPath = path.join('out', name);
-            if (fs.existsSync(zipPath)) {
-              const sha = computeFileSha256(zipPath);
-              fs.writeFileSync(zipPath + '.sha256', sha + '  ' + name + '\n', 'utf8');
+            const names = [
+              'ai_env_${{ matrix.platform.tag }}.zip',
+              'ai_env_cuda_${{ matrix.platform.tag }}.zip'
+            ];
+            for (const name of names) {
+              const zipPath = path.join('out', name);
+              if (fs.existsSync(zipPath)) {
+                const sha = computeFileSha256(zipPath);
+                fs.writeFileSync(zipPath + '.sha256', sha + '  ' + name + '\n', 'utf8');
+              }
             }
           "
 
@@ -455,22 +475,41 @@ jobs:
 
             const tags = ['windows_x64', 'macos_arm64', 'macos_x64', 'linux_x64', 'linux_arm64'];
             const map = {};
+            const cudaMap = {};
             for (const tag of tags) {
               const zipAsset = assets.find(a => a.name === `ai_env_${tag}.zip`);
-              if (!zipAsset) continue;
-              let sha256 = null;
-              const shaAsset = assets.find(a => a.name === `ai_env_${tag}.zip.sha256`);
-              if (shaAsset?.browser_download_url) {
-                try {
-                  const shaText = await getRaw(shaAsset.browser_download_url);
-                  sha256 = shaText.trim().split(/\s+/)[0].toLowerCase();
-                } catch {}
+              if (zipAsset) {
+                let sha256 = null;
+                const shaAsset = assets.find(a => a.name === `ai_env_${tag}.zip.sha256`);
+                if (shaAsset?.browser_download_url) {
+                  try {
+                    const shaText = await getRaw(shaAsset.browser_download_url);
+                    sha256 = shaText.trim().split(/\s+/)[0].toLowerCase();
+                  } catch {}
+                }
+                map[tag] = {
+                  url: zipAsset.browser_download_url,
+                  size: zipAsset.size,
+                  sha256,
+                };
               }
-              map[tag] = {
-                url: zipAsset.browser_download_url,
-                size: zipAsset.size,
-                sha256,
-              };
+
+              const cudaAsset = assets.find(a => a.name === `ai_env_cuda_${tag}.zip`);
+              if (cudaAsset) {
+                let cudaSha256 = null;
+                const cudaShaAsset = assets.find(a => a.name === `ai_env_cuda_${tag}.zip.sha256`);
+                if (cudaShaAsset?.browser_download_url) {
+                  try {
+                    const shaText = await getRaw(cudaShaAsset.browser_download_url);
+                    cudaSha256 = shaText.trim().split(/\s+/)[0].toLowerCase();
+                  } catch {}
+                }
+                cudaMap[tag] = {
+                  url: cudaAsset.browser_download_url,
+                  size: cudaAsset.size,
+                  sha256: cudaSha256,
+                };
+              }
             }
 
             const manifest = {
@@ -479,9 +518,10 @@ jobs:
               aiEnvDepsHash: hash,
               builtAt: new Date().toISOString(),
               assets: map,
+              cudaAssets: cudaMap,
             };
             fs.writeFileSync('out/ai_env_manifest.json', JSON.stringify(manifest, null, 2) + '\n', 'utf8');
-            console.log('Generated new ai_env_manifest.json:', Object.keys(map));
+            console.log('Generated new ai_env_manifest.json:', Object.keys(map), 'CUDA addons:', Object.keys(cudaMap));
           })();
           NODE
 

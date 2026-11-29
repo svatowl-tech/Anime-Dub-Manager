@@ -60,6 +60,9 @@ const HEAVY_CHANNELS: Record<string, number> = {
   'timing-import-original-stem': 60000,
   'timing-download-stem-model': 180000,
   'mixing-download-module': 180000,
+  'install-cuda-addon': 300000,
+  'install-or-update-ai-env': 300000,
+  'download-ai-environment': 300000,
   
   // Whisper Speech-to-Text & Diarization
   'transcribe-whisper-snippet': 30000,

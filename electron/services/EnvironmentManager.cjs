@@ -1162,6 +1162,106 @@ amp = _Amp()
     return this._manifestCache;
   }
 
+  /**
+   * Определяет наличие дискретной видеокарты NVIDIA в системе (Windows / Linux).
+   */
+  detectNvidiaGpu() {
+    const isWin = process.platform === 'win32';
+    const isLinux = process.platform === 'linux';
+    if (!isWin && !isLinux) {
+      return { hasNvidia: false, gpuName: null, gpus: [] };
+    }
+
+    const { spawnSync } = require('child_process');
+    const candidates = isWin
+      ? [
+          'nvidia-smi.exe',
+          'C:\\Windows\\System32\\nvidia-smi.exe',
+          'C:\\Program Files\\NVIDIA Corporation\\NVSMI\\nvidia-smi.exe'
+        ]
+      : ['nvidia-smi', '/usr/bin/nvidia-smi', '/usr/local/bin/nvidia-smi'];
+
+    for (const bin of candidates) {
+      try {
+        const res = spawnSync(bin, ['--query-gpu=name,index,memory.total', '--format=csv,noheader,nounits'], {
+          timeout: 3000,
+          encoding: 'utf8',
+          windowsHide: true,
+          stdio: ['ignore', 'pipe', 'ignore']
+        });
+        if (res.status === 0 && res.stdout) {
+          const lines = res.stdout.trim().split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+          const gpus = lines.map(line => {
+            const parts = line.split(',').map(s => s.trim());
+            return {
+              name: parts[0] || 'NVIDIA GPU',
+              index: parts[1] || '0',
+              memoryMb: parseInt(parts[2], 10) || null
+            };
+          });
+          if (gpus.length > 0) {
+            return {
+              hasNvidia: true,
+              gpuName: gpus[0].name,
+              gpus
+            };
+          }
+        }
+      } catch {}
+    }
+    return { hasNvidia: false, gpuName: null, gpus: [] };
+  }
+
+  /**
+   * Проверяет, активно ли аппаратное ускорение CUDA в текущем Python окружении.
+   */
+  isCudaActive(targetDir = null) {
+    const dir = targetDir || this.getActiveAiEnvDir();
+    const py = this._resolvePythonInDir(dir);
+    if (!py || !this._isPythonExecutableWorking(py)) {
+      return false;
+    }
+    try {
+      const { spawnSync } = require('child_process');
+      const test = spawnSync(py, ['-c', 'import torch; print("CUDA_AVAIL:" + str(getattr(torch, "cuda", None) and torch.cuda.is_available()))'], {
+        timeout: 5000,
+        encoding: 'utf8',
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'ignore'],
+        env: {
+          ...process.env,
+          PYTHONIOENCODING: 'utf-8',
+          PYTHONUTF8: '1'
+        }
+      });
+      if (test.status === 0 && test.stdout) {
+        return test.stdout.includes('CUDA_AVAIL:True');
+      }
+    } catch {}
+    const info = this.readEnvInfo(dir);
+    return Boolean(info?.cuda);
+  }
+
+  /**
+   * Рекурсивно объединяет файлы и каталоги из stagingDir в targetDir с перезаписью.
+   */
+  async _mergeDirectoryRecursive(srcDir, dstDir) {
+    await fsPromises.mkdir(dstDir, { recursive: true });
+    const entries = await fsPromises.readdir(srcDir, { withFileTypes: true });
+    for (const entry of entries) {
+      const srcPath = path.join(srcDir, entry.name);
+      const dstPath = path.join(dstDir, entry.name);
+      if (entry.isDirectory()) {
+        await this._mergeDirectoryRecursive(srcPath, dstPath);
+      } else {
+        if (fs.existsSync(dstPath)) {
+          await fsPromises.rm(dstPath, { force: true });
+        }
+        await fsPromises.copyFile(srcPath, dstPath);
+      }
+    }
+  }
+
   async getAiEnvStatus(checkRemote = false) {
     const platformTag = this.getPlatformAssetTag();
     const activeDir = this.getActiveAiEnvDir();
@@ -1183,6 +1283,15 @@ amp = _Amp()
     const remoteAssetUrl = remoteAsset?.url || fallbackUrl;
     const remoteHash = remoteManifest?.aiEnvDepsHash || null;
     const targetHash = remoteHash || expectedHash;
+
+    // CUDA Addon manifest data
+    const remoteCudaAsset = remoteManifest?.cudaAssets?.[platformTag] || null;
+    const fallbackCudaUrl = `https://github.com/svatowl-tech/Anime-Dub-Manager/releases/download/ai-env-runtime/ai_env_cuda_${platformTag}.zip`;
+    const cudaAssetUrl = remoteCudaAsset?.url || (platformTag.includes('linux_x64') || platformTag.includes('windows_x64') ? fallbackCudaUrl : null);
+
+    const gpuInfo = this.detectNvidiaGpu();
+    const cudaInstalled = Boolean(installedInfo?.cuda || fs.existsSync(path.join(activeDir, 'cuda_addon_info.json')));
+    const cudaActive = ready ? this.isCudaActive(activeDir) : false;
 
     const hashMismatch = Boolean(ready && targetHash && installedHash && installedHash !== targetHash);
     const updateAvailable = Boolean(
@@ -1208,7 +1317,195 @@ amp = _Amp()
       needsInstall: !ready,
       updateAvailable,
       hashMismatch,
+      // CUDA Addon properties
+      hasNvidiaGpu: gpuInfo.hasNvidia,
+      gpuName: gpuInfo.gpuName,
+      gpus: gpuInfo.gpus,
+      cudaActive,
+      cudaInstalled,
+      cudaAddonAvailable: Boolean(cudaAssetUrl),
+      cudaAssetUrl,
+      cudaAssetSize: remoteCudaAsset?.size || null,
+      cudaSha256: remoteCudaAsset?.sha256 || null,
     };
+  }
+
+  /**
+   * Скачивает и активирует отдельный аддон NVIDIA CUDA ускорения (ai_env_cuda_<platformTag>.zip).
+   * Автоматически устанавливает базовый AI_env, если он еще не установлен.
+   */
+  async downloadAndInstallCudaAddon(window, options = {}) {
+    if (this._installPromise) {
+      return this._installPromise;
+    }
+
+    const platformTag = this.getPlatformAssetTag();
+    if (!platformTag.includes('windows_x64') && !platformTag.includes('linux_x64')) {
+      throw new Error(`Ускорение NVIDIA CUDA доступно только для Windows и Linux x64 (текущая платформа: ${platformTag}).`);
+    }
+
+    const performInstall = async () => {
+      // 1. Убеждаемся, что базовая среда установлена
+      let currentStatus = await this.getAiEnvStatus(true);
+      if (!currentStatus.ready) {
+        log.info('[EnvironmentManager] Базовая среда не установлена. Сначала устанавливаем базовую AI_env...');
+        await this.installOrUpdateFromManifest(window);
+        currentStatus = await this.getAiEnvStatus(false);
+      }
+
+      const targetDir = currentStatus.activeDir || this.getTargetDir();
+      const targetParent = path.dirname(targetDir);
+      const stagingDir = path.join(targetParent, `_ai_env_cuda_staging_${Date.now()}`);
+
+      const userDataPath =
+        process.env.ADM_DATA_DIR ||
+        (typeof app !== 'undefined' && app.getPath ? app.getPath('userData') : process.cwd());
+      const zipPath = path.join(userDataPath, 'ai_env_cuda_temp.zip');
+
+      const cudaUrl = options.customUrl || currentStatus.cudaAssetUrl || `https://github.com/svatowl-tech/Anime-Dub-Manager/releases/download/ai-env-runtime/ai_env_cuda_${platformTag}.zip`;
+      const expectedSha256 = options.expectedSha256 || currentStatus.cudaSha256 || null;
+
+      let axios;
+      let extract;
+      try {
+        axios = require('axios');
+        extract = require('extract-zip');
+      } catch (reqErr) {
+        throw new Error('Отсутствуют зависимости (axios/extract-zip). Выполните npm install.');
+      }
+
+      try {
+        this._sendProgress(window, {
+          status: 'downloading',
+          percent: 0,
+          message: 'Подключение к серверу загрузки NVIDIA CUDA...'
+        });
+
+        await fsPromises.mkdir(userDataPath, { recursive: true });
+        await fsPromises.mkdir(stagingDir, { recursive: true });
+
+        if (fs.existsSync(zipPath)) {
+          await fsPromises.rm(zipPath, { force: true });
+        }
+
+        log.info(`[EnvironmentManager] Начинаем скачивание CUDA Addon из ${cudaUrl} в ${zipPath}`);
+
+        const response = await axios({
+          method: 'GET',
+          url: cudaUrl,
+          responseType: 'stream',
+          maxRedirects: 8,
+          timeout: 60000,
+          headers: { 'User-Agent': 'AnimeDubManager-CudaUpdater' }
+        });
+
+        const totalLength = parseInt(response.headers['content-length'], 10);
+        let downloadedLength = 0;
+        let lastSentAt = 0;
+
+        const writer = fs.createWriteStream(zipPath);
+
+        await new Promise((resolve, reject) => {
+          response.data.on('data', (chunk) => {
+            downloadedLength += chunk.length;
+            const now = Date.now();
+            if (now - lastSentAt < 250 && (!totalLength || downloadedLength < totalLength)) return;
+            lastSentAt = now;
+
+            if (totalLength && totalLength > 0) {
+              const percent = Math.min(99, Math.round((downloadedLength / totalLength) * 100));
+              this._sendProgress(window, {
+                status: 'downloading',
+                percent,
+                downloadedBytes: downloadedLength,
+                totalBytes: totalLength,
+                message: `Скачивание пакета NVIDIA CUDA: ${percent}%`
+              });
+            } else {
+              const mb = (downloadedLength / (1024 * 1024)).toFixed(1);
+              this._sendProgress(window, {
+                status: 'downloading',
+                percent: 0,
+                downloadedBytes: downloadedLength,
+                message: `Скачивание пакета NVIDIA CUDA: ${mb} MB`
+              });
+            }
+          });
+
+          response.data.pipe(writer);
+          writer.on('finish', () => resolve());
+          writer.on('error', (err) => reject(err));
+          response.data.on('error', (err) => reject(err));
+        });
+
+        if (expectedSha256) {
+          this._sendProgress(window, { status: 'verifying', percent: 100, message: 'Проверка контрольной суммы SHA-256 пакета CUDA...' });
+          await this._verifyZipSha256(zipPath, expectedSha256);
+        }
+
+        log.info(`[EnvironmentManager] Распаковка CUDA Addon в ${stagingDir}...`);
+        this._sendProgress(window, { status: 'extracting', percent: 0, message: 'Распаковка библиотек NVIDIA CUDA...' });
+
+        await extract(zipPath, { dir: stagingDir });
+        await this._flattenExtractedAiEnvDir(stagingDir);
+
+        if (process.platform !== 'win32') {
+          this._fixPosixPermissions(stagingDir);
+        }
+
+        // Объединяем CUDA пакет с существующим AI_env
+        this._sendProgress(window, { status: 'extracting', percent: 50, message: 'Интеграция библиотек CUDA в AI-окружение...' });
+        await this._mergeDirectoryRecursive(stagingDir, targetDir);
+
+        // Обновляем env_info.json в целевом каталоге
+        try {
+          const infoPath = path.join(targetDir, 'env_info.json');
+          const existingInfo = fs.existsSync(infoPath) ? JSON.parse(fs.readFileSync(infoPath, 'utf8')) : {};
+          existingInfo.cuda = true;
+          existingInfo.cudaInstalledAt = new Date().toISOString();
+          fs.writeFileSync(infoPath, JSON.stringify(existingInfo, null, 2) + '\n', 'utf8');
+        } catch {}
+
+        // Ремонт pyvenv.cfg и проверка целостности
+        const installedPy = this._resolvePythonInDir(targetDir);
+        if (installedPy) {
+          const pyEnvDir = path.dirname(path.dirname(installedPy));
+          this._autoRepairPyvenvCfg(pyEnvDir);
+        }
+        this._ensureTorchTestingIntegrity(targetDir);
+
+        // Проверка работы CUDA через Python
+        this._sendProgress(window, { status: 'verifying', percent: 90, message: 'Тестирование видеокарты NVIDIA в Python...' });
+        const cudaOk = this.isCudaActive(targetDir);
+        log.info(`[EnvironmentManager] Результат проверки CUDA после установки: ${cudaOk}`);
+
+        this._sendProgress(window, {
+          status: 'ready',
+          percent: 100,
+          message: cudaOk
+            ? 'Ускорение NVIDIA CUDA успешно подключено!'
+            : 'Библиотеки CUDA установлены в AI_env (режим ожидания инициализации GPU).'
+        });
+
+        return {
+          success: true,
+          cudaActive: cudaOk,
+          status: await this.getAiEnvStatus(false)
+        };
+      } finally {
+        if (fs.existsSync(zipPath)) {
+          await fsPromises.rm(zipPath, { force: true }).catch(() => {});
+        }
+        if (fs.existsSync(stagingDir)) {
+          await fsPromises.rm(stagingDir, { recursive: true, force: true }).catch(() => {});
+        }
+      }
+    };
+
+    this._installPromise = performInstall().finally(() => {
+      this._installPromise = null;
+    });
+    return this._installPromise;
   }
 
   async installOrUpdateFromManifest(window, { customUrl = null, force = false } = {}) {

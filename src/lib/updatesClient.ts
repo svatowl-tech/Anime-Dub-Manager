@@ -17,6 +17,16 @@ export interface AiEnvStatusDto {
   needsInstall: boolean;
   updateAvailable: boolean;
   hashMismatch?: boolean;
+  // NVIDIA CUDA properties
+  hasNvidiaGpu?: boolean;
+  gpuName?: string | null;
+  gpus?: Array<{ name: string; index: string; memoryMb?: number | null }>;
+  cudaActive?: boolean;
+  cudaInstalled?: boolean;
+  cudaAddonAvailable?: boolean;
+  cudaAssetUrl?: string | null;
+  cudaAssetSize?: number | null;
+  cudaSha256?: string | null;
 }
 
 export interface UnifiedUpdateStatus {
@@ -136,6 +146,16 @@ export async function getAiEnvStatus(checkRemote = false): Promise<AiEnvStatusDt
 
 export async function installOrUpdateAiEnv(force = false): Promise<{ success: boolean; status: AiEnvStatusDto }> {
   const res = unwrapIpc(await ipcRenderer.invoke('install-or-update-ai-env', { force }));
+  return res;
+}
+
+export async function installCudaAddon(): Promise<{ success: boolean; cudaActive: boolean; status: AiEnvStatusDto }> {
+  const res = unwrapIpc(await ipcRenderer.invoke('install-cuda-addon'));
+  return res;
+}
+
+export async function getGpuInfo(): Promise<{ hasNvidia: boolean; gpuName: string | null; gpus: any[] }> {
+  const res = unwrapIpc(await ipcRenderer.invoke('get-gpu-info'));
   return res;
 }
 

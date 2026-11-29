@@ -1,12 +1,14 @@
 import { useEffect, useState } from 'react';
-import { Cpu, Download, AlertTriangle, CheckCircle2, X, Loader2 } from 'lucide-react';
+import { Cpu, Download, AlertTriangle, CheckCircle2, X, Loader2, Zap } from 'lucide-react';
 import {
   AiEnvPromptRequest,
   registerAiEnvModalListener,
 } from '../../lib/aiEnvBridge';
 import {
+  AiEnvStatusDto,
   EnvDownloadProgressDto,
   getAiEnvStatus,
+  installCudaAddon,
   installOrUpdateAiEnv,
   subscribeAiEnvProgress,
 } from '../../lib/updatesClient';
@@ -26,6 +28,8 @@ export function AiEnvInstallModal() {
     percent: 0,
     message: 'Подготовка установки...',
   });
+  const [envStatus, setEnvStatus] = useState<AiEnvStatusDto | null>(null);
+  const [includeCuda, setIncludeCuda] = useState(true);
   const [sizeText, setSizeText] = useState<string | null>(null);
   const [errorText, setErrorText] = useState<string | null>(null);
 
@@ -37,11 +41,16 @@ export function AiEnvInstallModal() {
       setProgress({
         status: 'downloading',
         percent: 0,
-        message: 'Подготовка загрузки AI_env...',
+        message: nextReq?.mode === 'cuda'
+          ? 'Подготовка загрузки NVIDIA CUDA...'
+          : 'Подготовка загрузки AI_env...',
       });
       if (nextReq) {
         void getAiEnvStatus(true)
-          .then((st) => setSizeText(formatBytesMb(st.remoteSize)))
+          .then((st) => {
+            setEnvStatus(st);
+            setSizeText(formatBytesMb(nextReq.mode === 'cuda' ? st.cudaAssetSize : st.remoteSize));
+          })
           .catch(() => {});
       }
     });
@@ -63,24 +72,47 @@ export function AiEnvInstallModal() {
   if (!request) return null;
 
   const isBusy = stage === 'installing';
+  const isCudaMode = request.mode === 'cuda';
+  const hasNvidia = Boolean(envStatus?.hasNvidiaGpu);
+  const cudaAvailable = Boolean(envStatus?.cudaAddonAvailable ?? true);
+  const canInstallCuda = hasNvidia && cudaAvailable && !envStatus?.cudaActive;
 
   const handleInstall = async () => {
     setStage('installing');
     setErrorText(null);
-    setProgress({
-      status: 'downloading',
-      percent: 0,
-      message: 'Подключение к серверу релизов...',
-    });
 
     try {
-      await installOrUpdateAiEnv(request.mode === 'update');
+      if (isCudaMode) {
+        setProgress({
+          status: 'downloading',
+          percent: 0,
+          message: 'Подключение к серверу релизов (CUDA аддон)...',
+        });
+        await installCudaAddon();
+      } else {
+        setProgress({
+          status: 'downloading',
+          percent: 0,
+          message: 'Подключение к серверу релизов (базовое окружение)...',
+        });
+        await installOrUpdateAiEnv(request.mode === 'update');
+
+        if (includeCuda && canInstallCuda) {
+          setProgress({
+            status: 'downloading',
+            percent: 0,
+            message: 'Загрузка аддона аппаратного ускорения NVIDIA CUDA...',
+          });
+          await installCudaAddon();
+        }
+      }
+
       setStage('done');
       setTimeout(() => {
         request.resolve(true);
-      }, 450);
+      }, 500);
     } catch (err: any) {
-      setErrorText(err?.message || 'Не удалось установить AI-окружение');
+      setErrorText(err?.message || 'Не удалось установить пакет AI-окружения');
       setStage('error');
     }
   };
@@ -95,9 +127,17 @@ export function AiEnvInstallModal() {
       <div className="w-full max-w-lg rounded-xl bg-neutral-900 border border-neutral-800 shadow-2xl overflow-hidden">
         <div className="px-5 py-4 border-b border-neutral-800 flex items-center justify-between gap-3">
           <div className="flex items-center gap-2.5 min-w-0">
-            <Cpu className="w-5 h-5 text-blue-400 shrink-0" />
+            {isCudaMode ? (
+              <Zap className="w-5 h-5 text-emerald-400 shrink-0" />
+            ) : (
+              <Cpu className="w-5 h-5 text-blue-400 shrink-0" />
+            )}
             <h2 className="text-base font-semibold text-white truncate">
-              {request.mode === 'update' ? 'Требуется обновление AI-окружения' : 'Установка нейросетевого AI-окружения'}
+              {isCudaMode
+                ? 'Аппаратное ускорение NVIDIA CUDA'
+                : request.mode === 'update'
+                ? 'Требуется обновление AI-окружения'
+                : 'Установка нейросетевого AI-окружения'}
             </h2>
           </div>
           {!isBusy && (
@@ -114,14 +154,48 @@ export function AiEnvInstallModal() {
 
         <div className="p-5 space-y-4">
           <p className="text-sm text-neutral-200 leading-relaxed">
-            Для функции <span className="font-semibold text-white">«{request.featureName}»</span> требуется портативное
-            Python AI-окружение (PyTorch, DeepFilterNet3, Demucs v4, WhisperX).
+            {isCudaMode ? (
+              <>
+                Для функции <span className="font-semibold text-white">«{request.featureName}»</span> доступен аддон
+                ускорения на базе NVIDIA CUDA (значительно ускоряет инференс на вашей видеокарте).
+              </>
+            ) : (
+              <>
+                Для функции <span className="font-semibold text-white">«{request.featureName}»</span> требуется
+                портативное Python AI-окружение (PyTorch, DeepFilterNet3, Demucs v4, WhisperX).
+              </>
+            )}
           </p>
 
           <p className="text-xs text-neutral-400 leading-relaxed">
-            Установка полностью автоматическая: приложение само скачает нужный пакет, проверит контрольную сумму,
-            распакует файлы и продолжит выполнение операции.{sizeText ? ` Размер загрузки: ~${sizeText}.` : ''}
+            Установка полностью автоматическая: приложение само скачает нужный архив, проверит контрольную сумму,
+            распакует файлы и продолжит работу.{sizeText ? ` Размер загрузки: ~${sizeText}.` : ''}
           </p>
+
+          {/* NVIDIA CUDA Detection & Optional Checkbox */}
+          {!isCudaMode && canInstallCuda && (
+            <div className="p-3.5 rounded-lg bg-neutral-950 border border-neutral-800/80 space-y-2">
+              <label className="flex items-start gap-2.5 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={includeCuda}
+                  onChange={(e) => setIncludeCuda(e.target.checked)}
+                  disabled={isBusy}
+                  className="mt-0.5 w-4 h-4 rounded border-neutral-700 bg-neutral-900 text-emerald-500 focus:ring-emerald-500 focus:ring-offset-neutral-900"
+                />
+                <div className="space-y-0.5">
+                  <div className="text-xs font-semibold text-white flex items-center gap-1.5">
+                    <Zap className="w-3.5 h-3.5 text-emerald-400" />
+                    <span>Подключить аппаратное ускорение NVIDIA GPU (CUDA)</span>
+                  </div>
+                  <div className="text-[11px] text-neutral-400">
+                    Обнаружена видеокарта {envStatus?.gpuName || 'NVIDIA'}. Аддон скачивается в отдельном пакете и
+                    существенно ускоряет обработку аудио.
+                  </div>
+                </div>
+              </label>
+            </div>
+          )}
 
           {stage === 'installing' && (
             <div className="space-y-2 pt-1">
@@ -148,7 +222,7 @@ export function AiEnvInstallModal() {
           {stage === 'done' && (
             <div className="flex items-center gap-2 text-sm text-emerald-400 pt-1">
               <CheckCircle2 className="w-4 h-4 shrink-0" />
-              <span>AI-окружение установлено и проверено. Запускаем задачу...</span>
+              <span>Пакет успешно установлен и готов к работе. Запускаем задачу...</span>
             </div>
           )}
 
@@ -184,6 +258,11 @@ export function AiEnvInstallModal() {
               <>
                 <Download className="w-3.5 h-3.5" />
                 <span>Повторить установку</span>
+              </>
+            ) : isCudaMode ? (
+              <>
+                <Download className="w-3.5 h-3.5" />
+                <span>Установить CUDA аддон</span>
               </>
             ) : (
               <>

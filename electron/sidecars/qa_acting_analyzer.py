@@ -29,11 +29,11 @@ if hasattr(sys.stdout, 'reconfigure'):
 
 MODEL_SPECS = [
     {
-        "id": "faster_whisper_small",
-        "repo": "Systran/faster-whisper-small",
-        "title": "Faster-Whisper Small (сбивки и тайминги слов)",
+        "id": "whisper_small",
+        "repo": "openai/whisper-small",
+        "title": "Whisper Small (сбивки и тайминги слов)",
         "profile": "fast_diction",
-        "sizeMb": 480,
+        "sizeMb": 960,
         "kind": "hf_snapshot",
     },
     {
@@ -139,7 +139,7 @@ def _hf_repo_cached(repo_id: str) -> bool:
                 for pat in ("*.safetensors", "*.bin", "*.onnx", "*.ckpt", "model.bin")
             )
             if has_weights or any(snap.glob("config.json")):
-                # Ensure config + weights or ctranslate2 model.bin exist
+                # Ensure config + weights exist
                 if any(snap.glob("model.bin")) or any(snap.glob("*.safetensors")) or any(snap.glob("*.bin")) or any(snap.glob("*.ckpt")):
                     return True
     return False
@@ -437,17 +437,21 @@ def run_stage1_asr_and_diction(lines: list, settings: dict, profile: str, issues
 
     emit_progress(10.0, "Этап 1/4: Анализ сбивок, пауз и разборчивости дикции (Whisper + Wav2Vec2 CTC)...")
 
-    # 1A. Faster-Whisper word-level ASR for disfluencies & pauses
-    whisper_model = None
+    # 1A. Transformers Whisper word-level ASR for disfluencies & pauses (100% local, zero ctranslate2 CUDA bloat)
+    whisper_pipe = None
     if scan_disfluency:
         try:
-            from faster_whisper import WhisperModel
+            from transformers import pipeline as hf_pipeline
             whisper_size = str(settings.get("whisperModel", "small") or "small")
             if whisper_size not in ("tiny", "base", "small", "medium"):
                 whisper_size = "small"
-            whisper_model = WhisperModel(whisper_size, device="cpu", compute_type="int8")
+            whisper_pipe = hf_pipeline(
+                "automatic-speech-recognition",
+                model=f"openai/whisper-{whisper_size}",
+                device="cpu",
+            )
         except Exception as e:
-            print(f"LOG: Faster-Whisper unavailable in Stage 1: {e}", flush=True)
+            print(f"LOG: Transformers Whisper unavailable in Stage 1: {e}", flush=True)
 
     for line in lines:
         lid = line["id"]
@@ -465,25 +469,45 @@ def run_stage1_asr_and_diction(lines: list, settings: dict, profile: str, issues
             continue
 
         # Run Whisper word timestamps
-        if whisper_model is not None:
+        if whisper_pipe is not None:
             try:
-                segments, _ = whisper_model.transcribe(
-                    dub_audio,
-                    language="ru",
-                    word_timestamps=True,
-                    vad_filter=False,
-                    beam_size=2,
-                )
+                audio_dur = len(dub_audio) / float(sr)
+                try:
+                    asr_res = whisper_pipe(
+                        {"array": dub_audio, "sampling_rate": 16000},
+                        return_timestamps="word",
+                        generate_kwargs={"language": "russian", "task": "transcribe"},
+                    )
+                except Exception:
+                    asr_res = whisper_pipe(
+                        {"array": dub_audio, "sampling_rate": 16000},
+                        generate_kwargs={"language": "russian", "task": "transcribe"},
+                    )
                 words = []
-                for seg in segments:
-                    if getattr(seg, "words", None):
-                        for w in seg.words:
+                chunks = asr_res.get("chunks") if isinstance(asr_res, dict) else None
+                if chunks:
+                    for ch in chunks:
+                        w_txt = (ch.get("text") or "").strip()
+                        ts = ch.get("timestamp") or (0.0, 0.0)
+                        s_t = float(ts[0] if ts and ts[0] is not None else 0.0)
+                        e_t = float(ts[1] if ts and len(ts) > 1 and ts[1] is not None else s_t)
+                        if w_txt:
                             words.append({
-                                "word": (w.word or "").strip(),
-                                "start": float(w.start or 0.0),
-                                "end": float(w.end or 0.0),
-                                "prob": float(getattr(w, "probability", 1.0) or 1.0),
+                                "word": w_txt,
+                                "start": s_t,
+                                "end": max(s_t, e_t),
+                                "prob": 1.0,
                             })
+                elif isinstance(asr_res, dict) and asr_res.get("text"):
+                    raw_toks = [t.strip() for t in str(asr_res["text"]).split() if t.strip()]
+                    step = audio_dur / max(1, len(raw_toks))
+                    for idx_t, tok in enumerate(raw_toks):
+                        words.append({
+                            "word": tok,
+                            "start": idx_t * step,
+                            "end": (idx_t + 1) * step,
+                            "prob": 1.0,
+                        })
                 per_line_cache[lid]["words"] = words
 
                 # Check stutter / repeat
@@ -539,8 +563,8 @@ def run_stage1_asr_and_diction(lines: list, settings: dict, profile: str, issues
             except Exception as w_err:
                 print(f"LOG: Whisper word pass failed for line {lid}: {w_err}", flush=True)
 
-    if whisper_model is not None:
-        del whisper_model
+    if whisper_pipe is not None:
+        del whisper_pipe
         gc.collect()
 
     emit_progress(24.0, "Этап 1/4: Проверка артикуляции, CTC-уверенности и темпа речи (Wav2Vec2 Russian)...")
