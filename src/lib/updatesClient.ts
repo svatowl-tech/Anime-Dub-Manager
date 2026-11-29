@@ -27,6 +27,8 @@ export interface AiEnvStatusDto {
   cudaAssetUrl?: string | null;
   cudaAssetSize?: number | null;
   cudaSha256?: string | null;
+  cudaMultipart?: boolean;
+  cudaParts?: Array<{ name: string; url: string; size?: number | null }> | null;
 }
 
 export interface UnifiedUpdateStatus {

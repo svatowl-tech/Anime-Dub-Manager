@@ -394,7 +394,8 @@ export function SystemUpdatesCard() {
                     </span>
                   ) : (
                     <span>
-                      Обнаружен {ai.gpuName || 'NVIDIA GPU'} · доступен отдельный архив с CUDA-библиотеками (~1.2 ГБ)
+                      Обнаружен {ai.gpuName || 'NVIDIA GPU'} · доступен отдельный пакет с CUDA-библиотеками
+                      {ai?.cudaAssetSize ? ` (${formatBytesMb(ai.cudaAssetSize)})` : ''}
                     </span>
                   )
                 ) : (

@@ -1284,10 +1284,19 @@ amp = _Amp()
     const remoteHash = remoteManifest?.aiEnvDepsHash || null;
     const targetHash = remoteHash || expectedHash;
 
-    // CUDA Addon manifest data
+    // CUDA Addon manifest data (single or multi-part <2GB chunks)
     const remoteCudaAsset = remoteManifest?.cudaAssets?.[platformTag] || null;
     const fallbackCudaUrl = `https://github.com/svatowl-tech/Anime-Dub-Manager/releases/download/ai-env-runtime/ai_env_cuda_${platformTag}.zip`;
-    const cudaAssetUrl = remoteCudaAsset?.url || (platformTag.includes('linux_x64') || platformTag.includes('windows_x64') ? fallbackCudaUrl : null);
+    const cudaParts = Array.isArray(remoteCudaAsset?.parts) && remoteCudaAsset.parts.length > 0
+      ? remoteCudaAsset.parts
+      : null;
+    const cudaAssetUrl =
+      remoteCudaAsset?.url ||
+      cudaParts?.[0]?.url ||
+      (platformTag.includes('linux_x64') || platformTag.includes('windows_x64') ? fallbackCudaUrl : null);
+    const cudaAssetSize =
+      remoteCudaAsset?.size ||
+      (cudaParts ? cudaParts.reduce((sum, p) => sum + (Number(p.size) || 0), 0) : null);
 
     const gpuInfo = this.detectNvidiaGpu();
     const cudaInstalled = Boolean(installedInfo?.cuda || fs.existsSync(path.join(activeDir, 'cuda_addon_info.json')));
@@ -1325,13 +1334,15 @@ amp = _Amp()
       cudaInstalled,
       cudaAddonAvailable: Boolean(cudaAssetUrl),
       cudaAssetUrl,
-      cudaAssetSize: remoteCudaAsset?.size || null,
+      cudaAssetSize,
       cudaSha256: remoteCudaAsset?.sha256 || null,
+      cudaMultipart: Boolean(remoteCudaAsset?.multipart || cudaParts),
+      cudaParts,
     };
   }
 
   /**
-   * Скачивает и активирует отдельный аддон NVIDIA CUDA ускорения (ai_env_cuda_<platformTag>.zip).
+   * Скачивает и активирует отдельный аддон NVIDIA CUDA ускорения (целиком или по частям .part1, .part2...).
    * Автоматически устанавливает базовый AI_env, если он еще не установлен.
    */
   async downloadAndInstallCudaAddon(window, options = {}) {
@@ -1350,7 +1361,7 @@ amp = _Amp()
       if (!currentStatus.ready) {
         log.info('[EnvironmentManager] Базовая среда не установлена. Сначала устанавливаем базовую AI_env...');
         await this.installOrUpdateFromManifest(window);
-        currentStatus = await this.getAiEnvStatus(false);
+        currentStatus = await this.getAiEnvStatus(true);
       }
 
       const targetDir = currentStatus.activeDir || this.getTargetDir();
@@ -1362,7 +1373,8 @@ amp = _Amp()
         (typeof app !== 'undefined' && app.getPath ? app.getPath('userData') : process.cwd());
       const zipPath = path.join(userDataPath, 'ai_env_cuda_temp.zip');
 
-      const cudaUrl = options.customUrl || currentStatus.cudaAssetUrl || `https://github.com/svatowl-tech/Anime-Dub-Manager/releases/download/ai-env-runtime/ai_env_cuda_${platformTag}.zip`;
+      const fallbackBaseUrl = `https://github.com/svatowl-tech/Anime-Dub-Manager/releases/download/ai-env-runtime/ai_env_cuda_${platformTag}.zip`;
+      const cudaUrl = options.customUrl || currentStatus.cudaAssetUrl || fallbackBaseUrl;
       const expectedSha256 = options.expectedSha256 || currentStatus.cudaSha256 || null;
 
       let axios;
@@ -1373,6 +1385,61 @@ amp = _Amp()
       } catch (reqErr) {
         throw new Error('Отсутствуют зависимости (axios/extract-zip). Выполните npm install.');
       }
+
+      const streamPartToFile = async (partUrl, append, partIdx, totalParts, baseOffset, knownTotalBytes) => {
+        const response = await axios({
+          method: 'GET',
+          url: partUrl,
+          responseType: 'stream',
+          maxRedirects: 8,
+          timeout: 60000,
+          headers: { 'User-Agent': 'AnimeDubManager-CudaUpdater' }
+        });
+
+        const partLength = parseInt(response.headers['content-length'], 10) || 0;
+        const effectiveTotal = knownTotalBytes > 0 ? knownTotalBytes : partLength;
+        let partDownloaded = 0;
+        let lastSentAt = 0;
+
+        const writer = fs.createWriteStream(zipPath, { flags: append ? 'a' : 'w' });
+
+        await new Promise((resolve, reject) => {
+          response.data.on('data', (chunk) => {
+            partDownloaded += chunk.length;
+            const totalDownloaded = baseOffset + partDownloaded;
+            const now = Date.now();
+            if (now - lastSentAt < 250 && (!partLength || partDownloaded < partLength)) return;
+            lastSentAt = now;
+
+            const partLabel = totalParts > 1 ? ` (часть ${partIdx + 1}/${totalParts})` : '';
+            if (effectiveTotal > 0) {
+              const percent = Math.min(99, Math.round((totalDownloaded / effectiveTotal) * 100));
+              this._sendProgress(window, {
+                status: 'downloading',
+                percent,
+                downloadedBytes: totalDownloaded,
+                totalBytes: effectiveTotal,
+                message: `Скачивание пакета NVIDIA CUDA${partLabel}: ${percent}%`
+              });
+            } else {
+              const mb = (totalDownloaded / (1024 * 1024)).toFixed(1);
+              this._sendProgress(window, {
+                status: 'downloading',
+                percent: 0,
+                downloadedBytes: totalDownloaded,
+                message: `Скачивание пакета NVIDIA CUDA${partLabel}: ${mb} MB`
+              });
+            }
+          });
+
+          response.data.pipe(writer);
+          writer.on('finish', () => resolve());
+          writer.on('error', (err) => reject(err));
+          response.data.on('error', (err) => reject(err));
+        });
+
+        return partDownloaded;
+      };
 
       try {
         this._sendProgress(window, {
@@ -1388,55 +1455,62 @@ amp = _Amp()
           await fsPromises.rm(zipPath, { force: true });
         }
 
-        log.info(`[EnvironmentManager] Начинаем скачивание CUDA Addon из ${cudaUrl} в ${zipPath}`);
+        let partsToDownload = !options.customUrl && Array.isArray(currentStatus.cudaParts) && currentStatus.cudaParts.length > 0
+          ? currentStatus.cudaParts
+          : [{ url: cudaUrl, size: currentStatus.cudaAssetSize || 0, name: path.basename(cudaUrl) }];
 
-        const response = await axios({
-          method: 'GET',
-          url: cudaUrl,
-          responseType: 'stream',
-          maxRedirects: 8,
-          timeout: 60000,
-          headers: { 'User-Agent': 'AnimeDubManager-CudaUpdater' }
-        });
+        const totalExpectedBytes =
+          Number(currentStatus.cudaAssetSize) ||
+          partsToDownload.reduce((sum, p) => sum + (Number(p.size) || 0), 0);
 
-        const totalLength = parseInt(response.headers['content-length'], 10);
-        let downloadedLength = 0;
-        let lastSentAt = 0;
+        log.info(`[EnvironmentManager] Скачивание CUDA Addon (${partsToDownload.length} ч.) в ${zipPath}`);
 
-        const writer = fs.createWriteStream(zipPath);
-
-        await new Promise((resolve, reject) => {
-          response.data.on('data', (chunk) => {
-            downloadedLength += chunk.length;
-            const now = Date.now();
-            if (now - lastSentAt < 250 && (!totalLength || downloadedLength < totalLength)) return;
-            lastSentAt = now;
-
-            if (totalLength && totalLength > 0) {
-              const percent = Math.min(99, Math.round((downloadedLength / totalLength) * 100));
-              this._sendProgress(window, {
-                status: 'downloading',
-                percent,
-                downloadedBytes: downloadedLength,
-                totalBytes: totalLength,
-                message: `Скачивание пакета NVIDIA CUDA: ${percent}%`
-              });
-            } else {
-              const mb = (downloadedLength / (1024 * 1024)).toFixed(1);
-              this._sendProgress(window, {
-                status: 'downloading',
-                percent: 0,
-                downloadedBytes: downloadedLength,
-                message: `Скачивание пакета NVIDIA CUDA: ${mb} MB`
-              });
+        let cumulativeDownloaded = 0;
+        try {
+          for (let i = 0; i < partsToDownload.length; i++) {
+            const part = partsToDownload[i];
+            const bytes = await streamPartToFile(
+              part.url,
+              i > 0,
+              i,
+              partsToDownload.length,
+              cumulativeDownloaded,
+              totalExpectedBytes
+            );
+            cumulativeDownloaded += bytes;
+          }
+        } catch (downloadErr) {
+          // Fallback: if single fallback URL returned 404 without manifest, probe .part1, .part2...
+          const is404 = downloadErr?.response?.status === 404;
+          if (is404 && partsToDownload.length === 1 && !partsToDownload[0].url.includes('.part')) {
+            log.info('[EnvironmentManager] Одиночный CUDA-архив не найден (404), пробуем многотомные части (.part1, .part2...)');
+            if (fs.existsSync(zipPath)) {
+              await fsPromises.rm(zipPath, { force: true });
             }
-          });
-
-          response.data.pipe(writer);
-          writer.on('finish', () => resolve());
-          writer.on('error', (err) => reject(err));
-          response.data.on('error', (err) => reject(err));
-        });
+            cumulativeDownloaded = 0;
+            for (let partNum = 1; partNum <= 10; partNum++) {
+              const partUrl = `${partsToDownload[0].url}.part${partNum}`;
+              try {
+                const bytes = await streamPartToFile(
+                  partUrl,
+                  partNum > 1,
+                  partNum - 1,
+                  partNum + 1,
+                  cumulativeDownloaded,
+                  totalExpectedBytes
+                );
+                cumulativeDownloaded += bytes;
+              } catch (partErr) {
+                if (partNum > 1 && partErr?.response?.status === 404) {
+                  break;
+                }
+                throw partErr;
+              }
+            }
+          } else {
+            throw downloadErr;
+          }
+        }
 
         if (expectedSha256) {
           this._sendProgress(window, { status: 'verifying', percent: 100, message: 'Проверка контрольной суммы SHA-256 пакета CUDA...' });

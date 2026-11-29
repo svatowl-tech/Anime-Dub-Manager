@@ -200,31 +200,94 @@ def prune_unneeded_files(target_dir, strip_cuda=True):
     print(f"  [CLEANUP] Removed unneeded files and directories ({removed_count} items pruned).")
 
 
-def make_zip(source_dir, output_zip_path, root_folder_name="ai_env"):
-    print(f"  [ZIP] Packaging '{source_dir}' -> '{output_zip_path}' (Root: '{root_folder_name}')...")
-    os.makedirs(os.path.dirname(os.path.abspath(output_zip_path)), exist_ok=True)
-    
-    with zipfile.ZipFile(output_zip_path, 'w', zipfile.ZIP_DEFLATED, compresslevel=9) as zip_file:
+def compute_sha256_file(file_path):
+    h = hashlib.sha256()
+    with open(file_path, 'rb') as f:
+        while True:
+            chunk = f.read(4 * 1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def split_file_into_parts(file_path, max_part_bytes=1900 * 1024 * 1024):
+    parts = []
+    part_idx = 1
+    chunk_size = 8 * 1024 * 1024
+    with open(file_path, 'rb') as src:
+        while True:
+            written = 0
+            part_path = f"{file_path}.part{part_idx}"
+            with open(part_path, 'wb') as dst:
+                while written < max_part_bytes:
+                    to_read = min(chunk_size, max_part_bytes - written)
+                    data = src.read(to_read)
+                    if not data:
+                        break
+                    dst.write(data)
+                    written += len(data)
+            if written == 0:
+                try:
+                    os.remove(part_path)
+                except OSError:
+                    pass
+                break
+            part_mb = written / (1024 * 1024)
+            print(f"  [SPLIT] Created part {part_idx}: {os.path.basename(part_path)} ({part_mb:.2f} MB)")
+            parts.append(part_path)
+            part_idx += 1
+            if written < max_part_bytes:
+                break
+    return parts
+
+
+def make_zip(
+    source_dir,
+    output_zip_path,
+    root_folder_name="ai_env",
+    compresslevel=9,
+    allow_split=False,
+    max_part_bytes=1900 * 1024 * 1024
+):
+    print(f"  [ZIP] Packaging '{source_dir}' -> '{output_zip_path}' (Root: '{root_folder_name}', level={compresslevel})...")
+    abs_zip = os.path.abspath(output_zip_path)
+    out_parent = os.path.dirname(abs_zip)
+    os.makedirs(out_parent, exist_ok=True)
+
+    # Remove stale parts if re-building locally
+    base_name = os.path.basename(abs_zip)
+    for existing in os.listdir(out_parent):
+        if existing.startswith(base_name + ".part"):
+            try:
+                os.remove(os.path.join(out_parent, existing))
+            except OSError:
+                pass
+
+    with zipfile.ZipFile(abs_zip, 'w', zipfile.ZIP_DEFLATED, compresslevel=compresslevel, allowZip64=True) as zip_file:
         for root, dirs, files in os.walk(source_dir):
             for file in files:
                 file_path = os.path.join(root, file)
                 rel_path = os.path.relpath(file_path, source_dir)
                 archive_name = os.path.join(root_folder_name, rel_path).replace("\\", "/")
-                
-                # Preserve file permissions on POSIX
-                zip_info = zipfile.ZipInfo.from_file(file_path, archive_name)
-                if os.name != 'nt':
-                    st = os.stat(file_path)
-                    zip_info.external_attr = (st.st_mode & 0xFFFF) << 16
-                zip_file.writestr(zip_info, open(file_path, 'rb').read())
-    
-    size_bytes = os.path.getsize(output_zip_path)
+                zip_file.write(file_path, archive_name)
+
+    size_bytes = os.path.getsize(abs_zip)
     size_mb = size_bytes / (1024 * 1024)
-    print(f"  [ZIP OK] Archive created: {output_zip_path} ({size_mb:.2f} MB / {size_bytes} bytes)")
-    
-    # Assert size is within GitHub Release limit (2GB = 2147483648 bytes)
-    max_limit = 2147483648
-    if size_bytes >= max_limit:
+    print(f"  [ZIP OK] Archive created: {abs_zip} ({size_mb:.2f} MB / {size_bytes} bytes)")
+
+    sha256_hex = compute_sha256_file(abs_zip)
+    with open(abs_zip + ".sha256", "w", encoding="utf-8") as sf:
+        sf.write(f"{sha256_hex}  {base_name}\n")
+    print(f"  [SHA256] {sha256_hex}  {base_name}")
+
+    max_github_limit = 2147483648
+    if allow_split and size_bytes >= max_part_bytes:
+        print(f"  [SPLIT] Archive {size_mb:.2f} MB exceeds single-part threshold ({max_part_bytes / (1024 * 1024):.0f} MB). Splitting for GitHub Releases...")
+        parts = split_file_into_parts(abs_zip, max_part_bytes=max_part_bytes)
+        os.remove(abs_zip)
+        print(f"  [SPLIT OK] Removed unsplit archive; generated {len(parts)} part files under 2GB limit.")
+    elif size_bytes >= max_github_limit:
         raise ValueError(f"CRITICAL: Archive size {size_mb:.2f} MB exceeds GitHub Release 2GB limit!")
 
 
@@ -1121,17 +1184,49 @@ def build_cuda_addon(output_dir="out", custom_tag=None):
     (build_temp_cuda / "cuda_addon_info.json").write_text(json.dumps(addon_info, indent=2) + "\n", encoding="utf-8")
     (build_temp_cuda / "env_info.json").write_text(json.dumps(addon_info, indent=2) + "\n", encoding="utf-8")
 
+    # Strip redundant base venv wrappers (Scripts/bin/include/pyvenv.cfg/pip/setuptools/wheel)
+    # because the CUDA addon overlays strictly onto site-packages of an existing base AI_env.
+    for redundant_sub in ["Scripts", "bin", "include", "Include", "share", "pyvenv.cfg", "lib64"]:
+        p = env_dir / redundant_sub
+        if p.exists():
+            if p.is_dir() or p.is_symlink():
+                shutil.rmtree(p, ignore_errors=True)
+            else:
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
+
+    site_pkg_dirs = list(env_dir.glob("Lib/site-packages")) + list(env_dir.glob("lib/python*/site-packages"))
+    for sp in site_pkg_dirs:
+        for pattern in ["pip", "pip-*", "setuptools", "setuptools-*", "wheel", "wheel-*", "pkg_resources", "_distutils_hack", "distutils-precedence.pth"]:
+            for match in sp.glob(pattern):
+                if match.is_dir():
+                    shutil.rmtree(match, ignore_errors=True)
+                else:
+                    try:
+                        match.unlink()
+                    except OSError:
+                        pass
+
     # Prune unneeded (.pyc, tests, docs) while strictly keeping CUDA libs!
     prune_unneeded_files(build_temp_cuda, strip_cuda=False)
     if is_linux:
         clear_linux_elf_execstack(build_temp_cuda)
 
-    # 6. Archive standalone CUDA addon
+    # 6. Archive standalone CUDA addon (automatically split into <1900MB parts if >1900MB)
     zip_name = f"ai_env_cuda_{tag}.zip"
     zip_path = out_dir / zip_name
     print(f"\n[STEP 4] Archiving CUDA Addon package to '{zip_path}'...")
-    make_zip(str(build_temp_cuda), str(zip_path), root_folder_name="ai_env")
-    print(f"\n[SUCCESS] CUDA Addon created successfully: {zip_path}")
+    make_zip(
+        str(build_temp_cuda),
+        str(zip_path),
+        root_folder_name="ai_env",
+        compresslevel=6,
+        allow_split=True,
+        max_part_bytes=1900 * 1024 * 1024
+    )
+    print(f"\n[SUCCESS] CUDA Addon created successfully: {zip_path} (or split .part* files)")
     shutil.rmtree(build_temp_cuda, ignore_errors=True)
 
 

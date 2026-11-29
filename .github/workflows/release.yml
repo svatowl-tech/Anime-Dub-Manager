@@ -190,23 +190,31 @@ jobs:
             let changed = true;
             if (!forceRebuild) {
               const rel = await getJson(`https://api.github.com/repos/${repo}/releases/tags/ai-env-runtime`);
-              const expectedAssets = [
+              const expectedBaseAssets = [
                 'ai_env_windows_x64.zip',
                 'ai_env_macos_arm64.zip',
                 'ai_env_macos_x64.zip',
                 'ai_env_linux_x64.zip',
                 'ai_env_linux_arm64.zip',
-                'ai_env_cuda_windows_x64.zip',
-                'ai_env_cuda_linux_x64.zip',
                 'ai_env_manifest.json',
               ];
               const existingNames = new Set((rel?.assets || []).map(a => a.name));
-              const hasAllAssets = expectedAssets.every(name => existingNames.has(name));
+              const hasBaseAssets = expectedBaseAssets.every(name => existingNames.has(name));
               const manifestAsset = (rel?.assets || []).find(a => a.name === 'ai_env_manifest.json');
               let manifest = null;
               if (manifestAsset?.browser_download_url) {
                 manifest = await getJson(manifestAsset.browser_download_url);
               }
+              const hasCudaAssets = ['windows_x64', 'linux_x64'].every(tag => {
+                if (existingNames.has(`ai_env_cuda_${tag}.zip`)) return true;
+                if (!existingNames.has(`ai_env_cuda_${tag}.zip.part1`)) return false;
+                const listedParts = manifest?.cudaAssets?.[tag]?.parts;
+                if (Array.isArray(listedParts) && listedParts.length > 0) {
+                  return listedParts.every(p => existingNames.has(p.name));
+                }
+                return true;
+              });
+              const hasAllAssets = hasBaseAssets && hasCudaAssets;
               if (hasAllAssets && manifest?.aiEnvDepsHash === hash) {
                 changed = false;
               }
@@ -281,8 +289,7 @@ jobs:
             release_files: |
               out/ai_env_windows_x64.zip
               out/ai_env_windows_x64.zip.sha256
-              out/ai_env_cuda_windows_x64.zip
-              out/ai_env_cuda_windows_x64.zip.sha256
+              out/ai_env_cuda_windows_x64.zip*
               out/ai_env.zip
             artifact_name: AI_env-Windows-x64
           - name: macOS (Apple Silicon arm64)
@@ -305,8 +312,7 @@ jobs:
             release_files: |
               out/ai_env_linux_x64.zip
               out/ai_env_linux_x64.zip.sha256
-              out/ai_env_cuda_linux_x64.zip
-              out/ai_env_cuda_linux_x64.zip.sha256
+              out/ai_env_cuda_linux_x64.zip*
             artifact_name: AI_env-Linux-x64
           - name: Linux (ARM64)
             os: ubuntu-24.04-arm
@@ -373,7 +379,7 @@ jobs:
             ];
             for (const name of names) {
               const zipPath = path.join('out', name);
-              if (fs.existsSync(zipPath)) {
+              if (fs.existsSync(zipPath) && !fs.existsSync(zipPath + '.sha256')) {
                 const sha = computeFileSha256(zipPath);
                 fs.writeFileSync(zipPath + '.sha256', sha + '  ' + name + '\n', 'utf8');
               }
@@ -494,20 +500,43 @@ jobs:
                 };
               }
 
+              let cudaSha256 = null;
+              const cudaShaAsset = assets.find(a => a.name === `ai_env_cuda_${tag}.zip.sha256`);
+              if (cudaShaAsset?.browser_download_url) {
+                try {
+                  const shaText = await getRaw(cudaShaAsset.browser_download_url);
+                  cudaSha256 = shaText.trim().split(/\s+/)[0].toLowerCase();
+                } catch {}
+              }
+
               const cudaAsset = assets.find(a => a.name === `ai_env_cuda_${tag}.zip`);
+              const partRegex = new RegExp(`^ai_env_cuda_${tag}\\.zip\\.part(\\d+)$`);
+              const partAssets = assets
+                .filter(a => partRegex.test(a.name))
+                .sort((a, b) => {
+                  const na = parseInt(a.name.match(partRegex)[1], 10);
+                  const nb = parseInt(b.name.match(partRegex)[1], 10);
+                  return na - nb;
+                });
+
               if (cudaAsset) {
-                let cudaSha256 = null;
-                const cudaShaAsset = assets.find(a => a.name === `ai_env_cuda_${tag}.zip.sha256`);
-                if (cudaShaAsset?.browser_download_url) {
-                  try {
-                    const shaText = await getRaw(cudaShaAsset.browser_download_url);
-                    cudaSha256 = shaText.trim().split(/\s+/)[0].toLowerCase();
-                  } catch {}
-                }
                 cudaMap[tag] = {
                   url: cudaAsset.browser_download_url,
                   size: cudaAsset.size,
                   sha256: cudaSha256,
+                  multipart: false,
+                };
+              } else if (partAssets.length > 0) {
+                cudaMap[tag] = {
+                  url: partAssets[0].browser_download_url,
+                  size: partAssets.reduce((sum, p) => sum + (p.size || 0), 0),
+                  sha256: cudaSha256,
+                  multipart: true,
+                  parts: partAssets.map(p => ({
+                    name: p.name,
+                    url: p.browser_download_url,
+                    size: p.size,
+                  })),
                 };
               }
             }
