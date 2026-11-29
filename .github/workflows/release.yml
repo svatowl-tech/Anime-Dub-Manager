@@ -112,7 +112,7 @@ jobs:
 
             if (needCommit) {
               execFileSync('npm', ['version', targetVer, '--no-git-tag-version', '--allow-same-version'], { stdio: 'inherit' });
-              const ymlPath = 'umbrel-app-store/anime-dub-manager/umbrel-app.yml';
+              const ymlPath = 'svatowl-anime-dub-manager/umbrel-app.yml';
               if (fs.existsSync(ymlPath)) {
                 const yml = fs.readFileSync(ymlPath, 'utf8');
                 const nextYml = yml.replace(/^version:\s*["']?[^"'\n]+["']?/m, `version: "${targetVer}"`);

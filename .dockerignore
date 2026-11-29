@@ -16,3 +16,5 @@ build_temp_ai_env
 *.mp3
 *.log
 .env
+umbrel-app-store.yml
+svatowl-anime-dub-manager

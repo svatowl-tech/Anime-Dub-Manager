@@ -9,11 +9,11 @@
 ## Вариант 1: Установка на Umbrel OS (Custom App Store)
 
 1. Откройте веб-интерфейс Umbrel OS -> **App Store** -> нажмите **⋮** (в правом верхнем углу) -> **Community App Stores**.
-2. Добавьте URL репозитория вашего магазина приложений (содержащего папку `umbrel-app-store/`):
+2. Вставьте URL этого репозитория (в корне которого уже расположены `umbrel-app-store.yml` и папка `svatowl-anime-dub-manager/`):
    ```
-   https://github.com/SvatOwl/anime-dub-manager
+   https://github.com/svatowl-tech/Anime-Dub-Manager
    ```
-3. Найдите **Anime Dub Manager** и нажмите **Install**.
+3. Найдите **Anime Dub Manager** в добавленном магазине **SvatOwl** и нажмите **Install**.
 4. Все проекты, серии, модели ИИ и файлы будут храниться в постоянном томе `${APP_DATA_DIR}/data` (внутри контейнера `/data`).
 
 ---

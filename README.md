@@ -4,7 +4,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://opensource.org/licenses/MIT)
 [![Version](https://img.shields.io/badge/version-1.2.0-purple.svg)](https://github.com/svatowl-tech/Anime-Dub-Manager/releases)
-[![Umbrel OS](https://img.shields.io/badge/Umbrel%20OS-amd64%20%7C%20arm64-6366f1.svg)](./umbrel-app-store/anime-dub-manager/umbrel-app.yml)
+[![Umbrel OS](https://img.shields.io/badge/Umbrel%20OS-amd64%20%7C%20arm64-6366f1.svg)](./svatowl-anime-dub-manager/umbrel-app.yml)
 [![MCP Ready](https://img.shields.io/badge/AI%20Agent-MCP%20%7C%20REST%20%7C%20CLI-10b981.svg)](./docs/AI_AGENT_PLAYBOOK.md)
 [![CI/CD Release](https://github.com/svatowl-tech/Anime-Dub-Manager/actions/workflows/release.yml/badge.svg)](https://github.com/svatowl-tech/Anime-Dub-Manager/actions/workflows/release.yml)
 
