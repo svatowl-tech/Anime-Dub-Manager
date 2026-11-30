@@ -1182,7 +1182,6 @@ def build_cuda_addon(output_dir="out", custom_tag=None):
         "builtAt": datetime.now(timezone.utc).isoformat()
     }
     (build_temp_cuda / "cuda_addon_info.json").write_text(json.dumps(addon_info, indent=2) + "\n", encoding="utf-8")
-    (build_temp_cuda / "env_info.json").write_text(json.dumps(addon_info, indent=2) + "\n", encoding="utf-8")
 
     # Strip redundant base venv wrappers (Scripts/bin/include/pyvenv.cfg/pip/setuptools/wheel)
     # because the CUDA addon overlays strictly onto site-packages of an existing base AI_env.

@@ -24,9 +24,14 @@ import {
   UserCheck,
   ChevronDown,
   ChevronRight,
+  ChevronUp,
   Download,
   RotateCcw,
   Save,
+  Terminal,
+  Copy,
+  Loader2,
+  XCircle,
 } from 'lucide-react';
 import { toast } from 'sonner';
 import {
@@ -44,7 +49,9 @@ import {
   StressCheckMode,
 } from '../../lib/qa/detector/missingLinesTypes';
 import { checkWhisperSystemReadiness, WhisperReadinessResult } from '../../lib/qa/whisperTextChecker';
-import { qaActingService } from '../../services/qaActingService';
+import { qaActingService, QAActingLogEntry } from '../../services/qaActingService';
+import { appLogger } from '../../lib/appLogger';
+import { safeCopyToClipboard } from '../../lib/clipboard';
 
 interface QAScanConfigModalProps {
   isOpen: boolean;
@@ -271,6 +278,9 @@ export const QAScanConfigModal: React.FC<QAScanConfigModalProps> = ({
   const [actingStatus, setActingStatus] = useState<(ActingModelsStatus & { loading?: boolean }) | null>(null);
   const [isDownloadingModels, setIsDownloadingModels] = useState(false);
   const [downloadProgress, setDownloadProgress] = useState<{ percent: number; message: string } | null>(null);
+  const [downloadLogs, setDownloadLogs] = useState<QAActingLogEntry[]>([]);
+  const [showDownloadConsole, setShowDownloadConsole] = useState(true);
+  const logsContainerRef = React.useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     if (isOpen) {
@@ -339,8 +349,45 @@ export const QAScanConfigModal: React.FC<QAScanConfigModalProps> = ({
   useEffect(() => {
     if (isOpen) {
       refreshActingModels(settings.actingResourceProfile);
+      // Проверяем, не идет ли уже загрузка моделей в фоне
+      void qaActingService.getDownloadState().then((st) => {
+        if (st && st.isDownloading) {
+          setIsDownloadingModels(true);
+          setDownloadProgress({ percent: st.percent || 1, message: st.message || 'Загрузка моделей в фоне...' });
+          if (Array.isArray(st.recentLogs) && st.recentLogs.length > 0) {
+            setDownloadLogs(st.recentLogs);
+          }
+        }
+      });
     }
   }, [isOpen, settings.actingResourceProfile, refreshActingModels]);
+
+  // Слушатель прогресса и подробных логов загрузки моделей в реальном времени
+  useEffect(() => {
+    const unsubProgress = qaActingService.subscribeProgress((prog) => {
+      if (prog && prog.stage === 'models') {
+        setIsDownloadingModels(true);
+        setDownloadProgress({ percent: prog.percent, message: prog.message });
+      }
+    });
+
+    const unsubLogs = qaActingService.subscribeLogs((logEntry) => {
+      appLogger[logEntry.level === 'warn' ? 'warn' : logEntry.level === 'error' ? 'error' : 'info']('QA-MODELS', logEntry.message);
+      setDownloadLogs((prev) => {
+        const next = [...prev.slice(-140), logEntry];
+        return next;
+      });
+      // Авто-прокрутка консоли вниз при поступлении новых строк
+      if (logsContainerRef.current) {
+        logsContainerRef.current.scrollTop = logsContainerRef.current.scrollHeight;
+      }
+    });
+
+    return () => {
+      unsubProgress();
+      unsubLogs();
+    };
+  }, []);
 
   if (!isOpen) return null;
 
@@ -387,27 +434,58 @@ export const QAScanConfigModal: React.FC<QAScanConfigModalProps> = ({
 
   const handleDownloadModels = async () => {
     setIsDownloadingModels(true);
-    setDownloadProgress({ percent: 0, message: 'Запуск загрузки локальных моделей AI_env...' });
-    const unsub = qaActingService.subscribeProgress((prog) => {
-      if (prog.stage === 'models') {
-        setDownloadProgress({ percent: prog.percent, message: prog.message });
+    const estMb = actingStatus?.totalMissingMb || (settings.actingResourceProfile === 'full_acting' ? 5920 : 2370);
+    const estStr = estMb >= 1024 ? `${(estMb / 1024).toFixed(1)} ГБ` : `${estMb} МБ`;
+    setDownloadProgress({ percent: 1, message: `Подготовка к загрузке стека моделей (${estStr})...` });
+    setDownloadLogs([
+      {
+        message: `Запуск загрузки локальных моделей AI QA (${settings.actingResourceProfile === 'full_acting' ? 'Полный стек ~5.8 ГБ, 8 моделей' : 'Быстрый стек ~2.3 ГБ, 3 модели'})...`,
+        level: 'info',
+        time: new Date().toLocaleTimeString()
       }
-    });
+    ]);
+    setShowDownloadConsole(true);
+
     try {
       const res = await qaActingService.downloadModels(settings.actingResourceProfile);
       setActingStatus({ ...res, loading: false });
       if (res.ready) {
-        toast.success('Все локальные модели актёрского QA загружены!');
+        toast.success('Все локальные модели актёрского QA загружены и готовы!');
       } else {
         toast.warning(res.error || 'Некоторые модели не загрузились');
       }
     } catch (e: any) {
-      toast.error(`Ошибка загрузки моделей: ${e?.message || e}`);
+      const msg = e?.message || String(e);
+      if (msg.includes('отменен') || msg.includes('abort') || msg.includes('Abort')) {
+        toast.info('Загрузка моделей была отменена пользователем');
+      } else {
+        toast.error(`Ошибка загрузки моделей: ${msg}`);
+      }
     } finally {
-      unsub();
       setIsDownloadingModels(false);
       setDownloadProgress(null);
+      void refreshActingModels(settings.actingResourceProfile);
     }
+  };
+
+  const handleCancelDownload = async () => {
+    try {
+      await qaActingService.cancelDownload();
+      toast.info('Запрос на отмену загрузки отправлен...');
+    } catch (err: any) {
+      toast.error(`Не удалось отменить загрузку: ${err?.message || err}`);
+    }
+  };
+
+  const handleCopyLogs = () => {
+    const text = downloadLogs
+      .map((l) => {
+        const t = l.time || (l.timestamp ? new Date(l.timestamp).toLocaleTimeString() : '');
+        return `[${t}] [${l.level.toUpperCase()}] ${l.message}`;
+      })
+      .join('\n');
+    safeCopyToClipboard(text);
+    toast.success('Лог загрузки скопирован в буфер обмена');
   };
 
   const handleSaveOnly = async () => {
@@ -1186,18 +1264,19 @@ export const QAScanConfigModal: React.FC<QAScanConfigModalProps> = ({
                 </label>
                 <div className="grid grid-cols-2 gap-2">
                   {[
-                    { id: 'fast_diction' as ActingResourceProfile, title: 'Быстрый (Дикция)', desc: 'Дикция + ударения (~720 МБ)' },
-                    { id: 'full_acting' as ActingResourceProfile, title: 'Полный (Актёрка)', desc: 'Все 5 моделей (~2.8 ГБ)' },
+                    { id: 'fast_diction' as ActingResourceProfile, title: 'Быстрый (Дикция)', desc: '3 модели: дикция, ударения и Whisper (~2.3 ГБ)' },
+                    { id: 'full_acting' as ActingResourceProfile, title: 'Полный стек (Актёрка)', desc: 'Все 8 моделей: эмоции, тембр, возраст, дикция (~5.8 ГБ)' },
                   ].map((p) => (
                     <button
                       key={p.id}
                       type="button"
+                      disabled={isDownloadingModels}
                       onClick={() => updateField('actingResourceProfile', p.id)}
                       className={`px-2.5 py-1.5 rounded-lg border text-left text-xs transition-colors ${
                         settings.actingResourceProfile === p.id
                           ? 'bg-cyan-500/15 border-cyan-500/50 text-cyan-200 font-semibold'
                           : 'bg-neutral-900 border-neutral-800 text-neutral-400 hover:text-neutral-200'
-                      }`}
+                      } ${isDownloadingModels ? 'opacity-60 cursor-not-allowed' : ''}`}
                     >
                       <div>{p.title}</div>
                       <div className="text-[10px] text-neutral-400 font-normal">{p.desc}</div>
@@ -1209,66 +1288,156 @@ export const QAScanConfigModal: React.FC<QAScanConfigModalProps> = ({
 
             {/* Acting AI Models Readiness Status */}
             {anyActingSelected && (
-              <div className="pt-2.5 border-t border-neutral-800 flex flex-wrap items-center justify-between gap-2 text-xs">
-                <div className="flex items-center gap-2 min-w-0">
-                  {actingStatus?.loading ? (
-                    <span className="text-neutral-400 inline-flex items-center gap-1.5">
-                      <RefreshCw className="w-3.5 h-3.5 animate-spin" /> Проверка кэша моделей AI_env...
-                    </span>
-                  ) : actingStatus?.ready ? (
-                    <span className="text-emerald-400 inline-flex items-center gap-1.5 font-medium">
-                      <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-                      Локальные модели ({settings.actingResourceProfile}) готовы на диске
-                    </span>
-                  ) : (
-                    <span className="text-amber-300 inline-flex items-center gap-1.5 font-medium">
-                      <AlertCircle className="w-3.5 h-3.5 shrink-0" />
-                      {actingStatus?.error
-                        ? `Проверка моделей: ${actingStatus.error}`
-                        : `Необходимо докачать ${actingStatus?.missingCount || 0} мод. (~${actingStatus?.totalMissingMb || 0} МБ)`}
-                    </span>
-                  )}
-                </div>
+              <div className="pt-2.5 border-t border-neutral-800 space-y-3 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    {actingStatus?.loading ? (
+                      <span className="text-neutral-400 inline-flex items-center gap-1.5">
+                        <RefreshCw className="w-3.5 h-3.5 animate-spin" /> Проверка кэша моделей AI_env...
+                      </span>
+                    ) : actingStatus?.ready ? (
+                      <span className="text-emerald-400 inline-flex items-center gap-1.5 font-medium">
+                        <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                        Локальные модели ({settings.actingResourceProfile === 'full_acting' ? 'Полный стек 8 моделей' : 'Быстрый стек 3 модели'}) готовы на диске
+                      </span>
+                    ) : (
+                      <span className="text-amber-300 inline-flex items-center gap-1.5 font-medium">
+                        <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                        {actingStatus?.error
+                          ? `Проверка моделей: ${actingStatus.error}`
+                          : `Необходимо докачать ${actingStatus?.missingCount || 0} мод. (~${
+                              (actingStatus?.totalMissingMb || 0) >= 1024
+                                ? `${((actingStatus?.totalMissingMb || 0) / 1024).toFixed(1)} ГБ`
+                                : `${actingStatus?.totalMissingMb || 0} МБ`
+                            })`}
+                      </span>
+                    )}
+                  </div>
 
-                <div className="flex items-center gap-2 shrink-0">
-                  <button
-                    type="button"
-                    onClick={() => refreshActingModels(settings.actingResourceProfile)}
-                    disabled={actingStatus?.loading || isDownloadingModels}
-                    className="px-2.5 py-1 rounded border border-neutral-700 bg-neutral-900 text-neutral-300 hover:text-white text-[11px] inline-flex items-center gap-1 whitespace-nowrap"
-                  >
-                    <RefreshCw className={`w-3 h-3 ${actingStatus?.loading ? 'animate-spin' : ''}`} />
-                    Проверить кэш
-                  </button>
-
-                  {actingStatus && !actingStatus.ready && (
+                  <div className="flex items-center gap-2 shrink-0">
                     <button
                       type="button"
-                      onClick={handleDownloadModels}
-                      disabled={isDownloadingModels}
-                      className="px-3 py-1 rounded bg-cyan-600 hover:bg-cyan-500 text-white text-[11px] font-semibold inline-flex items-center gap-1.5 whitespace-nowrap disabled:opacity-50"
+                      onClick={() => refreshActingModels(settings.actingResourceProfile)}
+                      disabled={actingStatus?.loading || isDownloadingModels}
+                      className="px-2.5 py-1 rounded border border-neutral-700 bg-neutral-900 text-neutral-300 hover:text-white text-[11px] inline-flex items-center gap-1 whitespace-nowrap disabled:opacity-50"
                     >
-                      <Download className="w-3 h-3" />
-                      <span>
-                        {isDownloadingModels
-                          ? `Загрузка ${downloadProgress?.percent ?? 0}%...`
-                          : `Скачать модели (~${actingStatus.totalMissingMb || 0} МБ)`}
-                      </span>
+                      <RefreshCw className={`w-3 h-3 ${actingStatus?.loading ? 'animate-spin' : ''}`} />
+                      Проверить кэш
                     </button>
-                  )}
+
+                    {actingStatus && !actingStatus.ready && !isDownloadingModels && (
+                      <button
+                        type="button"
+                        onClick={handleDownloadModels}
+                        className="px-3.5 py-1.5 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shadow-sm transition-all"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        <span>
+                          Скачать {settings.actingResourceProfile === 'full_acting' ? 'полный стек' : 'модели'} (~{
+                            (actingStatus.totalMissingMb || 0) >= 1024
+                              ? `${((actingStatus.totalMissingMb || 0) / 1024).toFixed(1)} ГБ`
+                              : `${actingStatus.totalMissingMb || 0} МБ`
+                          })
+                        </span>
+                      </button>
+                    )}
+
+                    {isDownloadingModels && (
+                      <button
+                        type="button"
+                        onClick={handleCancelDownload}
+                        className="px-3 py-1 rounded border border-red-800 bg-red-950/40 hover:bg-red-900 text-red-300 text-[11px] font-medium inline-flex items-center gap-1 whitespace-nowrap transition-colors"
+                      >
+                        <XCircle className="w-3 h-3 text-red-400" />
+                        Отменить
+                      </button>
+                    )}
+                  </div>
                 </div>
 
-                {downloadProgress && (
-                  <div className="w-full space-y-1">
-                    <div className="flex justify-between text-[11px] text-cyan-300">
-                      <span>{downloadProgress.message}</span>
-                      <span className="font-mono tabular-nums">{downloadProgress.percent}%</span>
+                {/* Progress bar and real-time status */}
+                {(isDownloadingModels || downloadProgress) && (
+                  <div className="p-3 rounded-xl bg-neutral-950 border border-cyan-900/60 space-y-2">
+                    <div className="flex items-center justify-between text-xs">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <Loader2 className="w-4 h-4 text-cyan-400 animate-spin shrink-0" />
+                        <span className="text-cyan-200 font-medium truncate">
+                          {downloadProgress?.message || 'Загрузка моделей ИИ...'}
+                        </span>
+                      </div>
+                      <span className="font-mono tabular-nums text-cyan-400 font-bold shrink-0 ml-2">
+                        {downloadProgress?.percent ?? 1}%
+                      </span>
                     </div>
-                    <div className="w-full h-1.5 rounded-full bg-neutral-800 overflow-hidden">
+
+                    <div className="w-full h-2 rounded-full bg-neutral-900 overflow-hidden border border-neutral-800">
                       <div
-                        className="h-full bg-cyan-500 transition-all duration-300"
-                        style={{ width: `${downloadProgress.percent}%` }}
+                        className="h-full bg-gradient-to-r from-cyan-600 via-sky-500 to-indigo-500 transition-all duration-300"
+                        style={{ width: `${Math.max(downloadProgress?.percent ?? 1, 3)}%` }}
                       />
+                    </div>
+
+                    {/* Live Console Drawer */}
+                    <div className="pt-1">
+                      <div className="flex items-center justify-between text-[11px] text-neutral-400 pb-1">
+                        <div className="flex items-center gap-1.5 font-mono">
+                          <Terminal className="w-3.5 h-3.5 text-neutral-500" />
+                          <span>Консоль загрузки моделей (HuggingFace Hub)</span>
+                          {downloadLogs.length > 0 && (
+                            <span className="text-[10px] text-neutral-600">({downloadLogs.length} строк)</span>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={handleCopyLogs}
+                            className="text-neutral-400 hover:text-white inline-flex items-center gap-1 hover:underline"
+                            title="Скопировать лог в буфер"
+                          >
+                            <Copy className="w-3 h-3" />
+                            Копировать лог
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setShowDownloadConsole((prev) => !prev)}
+                            className="text-neutral-400 hover:text-white inline-flex items-center gap-0.5"
+                          >
+                            {showDownloadConsole ? <ChevronUp className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
+                            {showDownloadConsole ? 'Свернуть' : 'Развернуть'}
+                          </button>
+                        </div>
+                      </div>
+
+                      {showDownloadConsole && (
+                        <div
+                          ref={logsContainerRef}
+                          className="w-full h-36 overflow-y-auto bg-black/95 rounded-lg border border-neutral-800/80 p-2 font-mono text-[10px] leading-relaxed space-y-0.5 select-text"
+                        >
+                          {downloadLogs.length === 0 ? (
+                            <div className="text-neutral-600 italic">Ожидание сообщений от процесса загрузки...</div>
+                          ) : (
+                            downloadLogs.map((item, idx) => (
+                              <div
+                                key={item.id || idx}
+                                className={`flex items-start gap-1.5 break-all ${
+                                  item.level === 'warn'
+                                    ? 'text-amber-400'
+                                    : item.level === 'error'
+                                    ? 'text-red-400 font-semibold'
+                                    : 'text-neutral-300'
+                                }`}
+                              >
+                                {(item.time || item.timestamp) && (
+                                  <span className="text-neutral-600 shrink-0">
+                                    [{item.time || (item.timestamp ? new Date(item.timestamp).toLocaleTimeString() : '')}]
+                                  </span>
+                                )}
+                                <span>{item.message}</span>
+                              </div>
+                            ))
+                          )}
+                        </div>
+                      )}
                     </div>
                   </div>
                 )}

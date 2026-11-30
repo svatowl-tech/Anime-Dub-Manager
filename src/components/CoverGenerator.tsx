@@ -20,7 +20,12 @@ import { CoverTabText } from './cover/CoverTabText';
 import { CoverTabEffects } from './cover/CoverTabEffects';
 import { CoverTabBacking } from './cover/CoverTabBacking';
 import { CoverTabLogo } from './cover/CoverTabLogo';
-import { resolveLocalPath } from '../lib/webFileSystem';
+import { resolveLocalPath, getFileFromCache } from '../lib/webFileSystem';
+import { ipcSafe } from '../lib/ipcSafe';
+import { emitStandaloneEpisodeUpdate, isStandaloneEpisodeClient } from '../lib/standalone/standaloneSessionManager';
+import { classifyFileKind, getElectronFilePath } from '../lib/standalone/standaloneUploadService';
+
+const STANDALONE_COVER_SETTINGS_KEY = 'standalone_cover_settings';
 
 interface CoverGeneratorProps {
   currentEpisode: Episode | null;
@@ -103,6 +108,7 @@ export default function CoverGenerator({ currentEpisode, onRefresh }: CoverGener
   const [videoDuration, setVideoDuration] = useState(0);
   const [videoTime, setVideoTime] = useState(120);
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const [isDragOverCanvas, setIsDragOverCanvas] = useState(false);
 
   // Load Saved Watermark from LocalStorage on mount
   useEffect(() => {
@@ -124,15 +130,7 @@ export default function CoverGenerator({ currentEpisode, onRefresh }: CoverGener
     });
   }, [watermarkX, watermarkY, watermarkSize, watermarkOpacity]);
 
-  // Load Project Cover Settings on project/episode change
-  useEffect(() => {
-    if (!currentEpisode) return;
-
-    let baseTitle = currentEpisode.project?.title || 'ТАЙТЛ';
-
-    // Parse and apply cover settings
-    const { settings, loadedTitle } = parseCoverSettings(currentEpisode.project?.coverSettings);
-
+  const applyLoadedSettings = useCallback((settings: CoverSettings) => {
     setFontFamily(settings.fontFamily);
     setTitleSize(settings.titleSize);
     setEpisodeSize(settings.episodeSize);
@@ -158,6 +156,50 @@ export default function CoverGenerator({ currentEpisode, onRefresh }: CoverGener
     setLogoY(settings.logoY);
     setLogoWidth(settings.logoWidth);
     setLogoRotation(settings.logoRotation);
+    setTextX(settings.textX);
+    setTextY(settings.textY);
+    setLineSpacing(settings.lineSpacing);
+    setHideTitleWhenLogoPresent(
+      settings.hideTitleWhenLogoPresent !== undefined ? settings.hideTitleWhenLogoPresent : true
+    );
+    if (settings.customTitleLogoData) {
+      setCustomTitleLogoData(settings.customTitleLogoData);
+      loadImageFromDataUrl(settings.customTitleLogoData)
+        .then((img) => setCustomTitleLogo(img))
+        .catch(() => setCustomTitleLogo(null));
+    } else {
+      setCustomTitleLogo(null);
+      setCustomTitleLogoData(null);
+    }
+  }, []);
+
+  // Load Project or Standalone Cover Settings on episode change
+  useEffect(() => {
+    if (!currentEpisode || isStandaloneEpisodeClient(currentEpisode)) {
+      const savedRaw = localStorage.getItem(STANDALONE_COVER_SETTINGS_KEY);
+      if (savedRaw) {
+        const { settings, loadedTitle } = parseCoverSettings(savedRaw);
+        applyLoadedSettings(settings);
+        if (loadedTitle && !currentEpisode?.title) {
+          setTitle(loadedTitle);
+        }
+      }
+      if (currentEpisode) {
+        setTitle(currentEpisode.title || currentEpisode.project?.title || 'ТАЙТЛ');
+        setEpisodeNumber(`${currentEpisode.number || 1} серия`);
+        if (currentEpisode.rawPath) {
+          extractFrameFromVideo(currentEpisode.rawPath, videoTime);
+        }
+      }
+      return;
+    }
+
+    let baseTitle = currentEpisode.project?.title || 'ТАЙТЛ';
+
+    // Parse and apply cover settings
+    const { settings, loadedTitle } = parseCoverSettings(currentEpisode.project?.coverSettings);
+    applyLoadedSettings(settings);
+
     if (currentEpisode.project?.coverSettings) {
       const savedTransform = getSavedWatermarkTransform();
       setWatermarkX(settings.watermarkX ?? savedTransform?.watermarkX ?? DEFAULT_COVER_SETTINGS.watermarkX);
@@ -165,12 +207,6 @@ export default function CoverGenerator({ currentEpisode, onRefresh }: CoverGener
       setWatermarkSize(settings.watermarkSize ?? savedTransform?.watermarkSize ?? DEFAULT_COVER_SETTINGS.watermarkSize);
       setWatermarkOpacity(settings.watermarkOpacity ?? savedTransform?.watermarkOpacity ?? DEFAULT_COVER_SETTINGS.watermarkOpacity);
     }
-    setTextX(settings.textX);
-    setTextY(settings.textY);
-    setLineSpacing(settings.lineSpacing);
-    setHideTitleWhenLogoPresent(
-      settings.hideTitleWhenLogoPresent !== undefined ? settings.hideTitleWhenLogoPresent : true
-    );
 
     if (loadedTitle) {
       baseTitle = loadedTitle;
@@ -178,24 +214,40 @@ export default function CoverGenerator({ currentEpisode, onRefresh }: CoverGener
     setTitle(baseTitle);
     setEpisodeNumber(`${currentEpisode.number} серия`);
 
-    // Restore custom title logo if saved in project template
-    if (settings.customTitleLogoData) {
-      setCustomTitleLogoData(settings.customTitleLogoData);
-      loadImageFromDataUrl(settings.customTitleLogoData)
-        .then((img) => setCustomTitleLogo(img))
-        .catch((err) => {
-          console.warn('Failed to restore custom title logo from template', err);
-          setCustomTitleLogo(null);
-        });
-    } else {
-      setCustomTitleLogo(null);
-      setCustomTitleLogoData(null);
-    }
-
     if (currentEpisode.rawPath) {
       extractFrameFromVideo(currentEpisode.rawPath, videoTime);
     }
-  }, [currentEpisode?.id, currentEpisode?.project?.id]);
+  }, [currentEpisode?.id, currentEpisode?.project?.id, currentEpisode?.rawPath, applyLoadedSettings]);
+
+  // Auto-load first dropped image in standalone mode
+  const standaloneBgPath = currentEpisode?.standaloneImagePaths?.[0];
+  useEffect(() => {
+    if (!standaloneBgPath) return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const fileName = standaloneBgPath.replace(/\\/g, '/').split('/').pop() || standaloneBgPath;
+        const cached = getFileFromCache(standaloneBgPath) || getFileFromCache(fileName);
+        let imgSrc = '';
+        if (cached) {
+          imgSrc = await fileToDataUrl(cached);
+        } else {
+          const resolved = await resolveLocalPath(standaloneBgPath);
+          imgSrc = resolved;
+        }
+        if (!imgSrc || cancelled) return;
+        const img = await loadImageFromDataUrl(imgSrc);
+        if (!cancelled) {
+          setBgImage(img);
+        }
+      } catch (err) {
+        console.warn('Could not load standalone cover background:', err);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [standaloneBgPath]);
 
   // Video Frame Extractor
   const extractFrameFromVideo = (videoPath: string, timeSec: number) => {
@@ -382,10 +434,18 @@ export default function CoverGenerator({ currentEpisode, onRefresh }: CoverGener
     return () => clearTimeout(t);
   }, [renderCanvas]);
 
-  // Save Settings as Project Template
+  // Save Settings as Project Template (or local standalone preset)
   const saveProjectSettings = async () => {
-    if (!currentEpisode?.project) {
-      toast.error('Проект не найден для сохранения шаблона');
+    if (!currentEpisode?.project || isStandaloneEpisodeClient(currentEpisode)) {
+      try {
+        localStorage.setItem(
+          STANDALONE_COVER_SETTINGS_KEY,
+          JSON.stringify({ ...currentSettings, savedTitle: title })
+        );
+        toast.success('✓ Шаблон обложки сохранен в быстрые настройки приложения!');
+      } catch (e: any) {
+        toast.error('Ошибка сохранения шаблона: ' + (e?.message || String(e)));
+      }
       return;
     }
 
@@ -464,20 +524,103 @@ export default function CoverGenerator({ currentEpisode, onRefresh }: CoverGener
     toast.info('Логотип удален. Текстовое название снова отображается на обложке.');
   };
 
-  // Download Cover (PNG HD)
-  const downloadImage = () => {
+  // Download Cover (PNG HD) & persist inside standalone session if active
+  const downloadImage = async () => {
     if (!canvasRef.current) return;
     const dataUrl = canvasRef.current.toDataURL('image/png');
+    const safeTitle = title.replace(/\n/g, '_').replace(/[^a-zA-Z0-9а-яА-ЯёЁ_ -]/g, '');
+    const fileName = `Cover_${safeTitle || 'Anime'}_${episodeNumber.replace(/[^a-zA-Z0-9а-яА-ЯёЁ]/g, '')}.png`;
+
     const a = document.createElement('a');
     a.href = dataUrl;
-    const safeTitle = title.replace(/\n/g, '_').replace(/[^a-zA-Z0-9а-яА-ЯёЁ_ -]/g, '');
-    a.download = `Cover_${safeTitle || 'Anime'}_${episodeNumber.replace(/[^a-zA-Z0-9а-яА-ЯёЁ]/g, '')}.png`;
+    a.download = fileName;
     a.click();
+
+    if (isStandaloneEpisodeClient(currentEpisode) && currentEpisode) {
+      try {
+        const res: any = await ipcSafe.invoke('standalone-save-cover-png', {
+          dataUrl,
+          targetDir: currentEpisode.standaloneWorkingDir || currentEpisode.standaloneSourceDir,
+          fileName,
+          sessionId: currentEpisode.id.replace(/^standalone-/, '')
+        });
+        if (res?.path) {
+          const updated: Episode = {
+            ...currentEpisode,
+            standaloneImagePaths: Array.from(new Set([...(currentEpisode.standaloneImagePaths || []), res.path])),
+            updatedAt: new Date().toISOString()
+          };
+          await emitStandaloneEpisodeUpdate(updated, 'cover');
+        }
+      } catch (err) {
+        console.warn('Could not save cover PNG into standalone session:', err);
+      }
+    }
+
     toast.success('Обложка экспортирована в формате PNG (1920x1080)');
   };
 
+  // Direct drag-and-drop on Cover Generator canvas/panel
+  const handleDirectDrop = async (e: React.DragEvent) => {
+    const list = e.dataTransfer?.files ? Array.from(e.dataTransfer.files) : [];
+    const relevant = list.filter((f) => {
+      const k = classifyFileKind(f.name);
+      return k === 'image' || k === 'video';
+    });
+    if (relevant.length === 0) return;
+
+    e.preventDefault();
+    e.stopPropagation();
+    setIsDragOverCanvas(false);
+
+    for (const file of relevant) {
+      const kind = classifyFileKind(file.name);
+      if (kind === 'image') {
+        try {
+          const dataUrl = await fileToDataUrl(file);
+          const img = await loadImageFromDataUrl(dataUrl);
+          if (activeTab === 'logo') {
+            setCustomTitleLogo(img);
+            setCustomTitleLogoData(dataUrl);
+            toast.success(`Логотип «${file.name}» загружен`);
+          } else {
+            setBgImage(img);
+            toast.success(`Фон «${file.name}» загружен`);
+          }
+        } catch {
+          toast.error(`Не удалось загрузить изображение ${file.name}`);
+        }
+      } else if (kind === 'video') {
+        const realPath = getElectronFilePath(file);
+        const videoSource = realPath || URL.createObjectURL(file);
+        if (videoRef.current) {
+          videoRef.current.src = '';
+        }
+        extractFrameFromVideo(videoSource, videoTime);
+        toast.success(`Извлечение кадра из «${file.name}»`);
+      }
+    }
+  };
+
   return (
-    <div className="p-4 md:p-6 h-full flex flex-col gap-4 md:gap-5 overflow-hidden" id="cover_generator_root">
+    <div
+      className={`p-4 md:p-6 h-full flex flex-col gap-4 md:gap-5 overflow-hidden relative ${
+        isDragOverCanvas ? 'ring-2 ring-inset ring-pink-500/80 bg-pink-950/10' : ''
+      }`}
+      id="cover_generator_root"
+      onDragOver={(e) => {
+        if (e.dataTransfer?.types?.includes('Files')) {
+          e.preventDefault();
+          setIsDragOverCanvas(true);
+        }
+      }}
+      onDragLeave={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget as Node)) {
+          setIsDragOverCanvas(false);
+        }
+      }}
+      onDrop={(e) => void handleDirectDrop(e)}
+    >
       {/* Header */}
       <div className="flex justify-between items-center bg-neutral-900 px-4 py-3 rounded-xl border border-neutral-800 shrink-0" id="cover_head">
         <h1 className="text-xl md:text-2xl font-bold text-white flex items-center gap-3">

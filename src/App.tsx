@@ -46,13 +46,27 @@ import { requestServerFilePicker } from './components/files/serverFilePickerBrid
 import { CuratorInboxPanel } from './components/inbox/CuratorInboxPanel';
 import { UpdateBanner } from './components/updates/UpdateBanner';
 import { AiEnvInstallModal } from './components/updates/AiEnvInstallModal';
-import { Project, Episode } from './types';
+import { StandaloneSessionBar } from './components/standalone/StandaloneSessionBar';
+import { StandaloneConflictModal } from './components/standalone/StandaloneConflictModal';
+import { StandaloneDropOverlay } from './components/standalone/StandaloneDropOverlay';
+import { Project, Episode, StandaloneTabMode } from './types';
 import { ipcSafe, isWeb } from './lib/ipcSafe';
 import { fetchCuratorInbox, probeServerCapabilities } from './lib/serverClient';
 import { appLogger } from './lib/appLogger';
-import { invalidateParticipantsCache } from './services/dbService';
+import { getParticipants, invalidateParticipantsCache } from './services/dbService';
+import { sanitizeFolderName } from './lib/pathUtils';
 import { VideoProvider } from './contexts/VideoContext';
 import { useGlobalKeyboard } from './hooks/useGlobalKeyboard';
+import {
+  classifyFileKind,
+  getElectronFilePath,
+  ingestStandaloneFiles
+} from './lib/standalone/standaloneUploadService';
+import {
+  emitStandaloneEpisodeUpdate,
+  mergeIngestedFilesIntoStandaloneEpisode
+} from './lib/standalone/standaloneSessionManager';
+import { parseTrackFilename } from './lib/standalone/trackFilenameParser';
  
 function AppContent() {
   type TabType =
@@ -128,10 +142,25 @@ function AppContent() {
     }
   };
   
+  const STANDALONE_ENABLED_TABS: ReadonlySet<TabType> = new Set<TabType>([
+    'mixing',
+    'cover',
+    'timing',
+    'qa',
+    'subtitles',
+    'video-editor',
+  ]);
+  const isStandaloneTab = (tab: TabType): tab is StandaloneTabMode =>
+    STANDALONE_ENABLED_TABS.has(tab);
+
   const [projects, setProjects] = useState<Project[]>([]);
   const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
   const [currentEpisode, setCurrentEpisode] = useState<Episode | null>(null);
   const [standaloneEpisode, setStandaloneEpisode] = useState<Episode | null>(null);
+  const [isGlobalDragOver, setIsGlobalDragOver] = useState(false);
+  const dragDepthRef = useRef(0);
+  const [conflictFiles, setConflictFiles] = useState<File[] | null>(null);
+  const [pendingDropFiles, setPendingDropFiles] = useState<File[] | null>(null);
 
   // Unsaved changes interception for navigation
   interface UnsavedHandler {
@@ -246,29 +275,6 @@ function AppContent() {
         } else {
           setCurrentEpisode(null);
         }
-
-        const currentStandalone = standaloneEpisodeRef.current;
-        if (currentStandalone) {
-          try {
-            // Retrieve the updated episode from local storage
-            // without losing the session file references
-            const epsRaw = localStorage.getItem('episodes');
-            if (epsRaw) {
-              const eps = JSON.parse(epsRaw);
-              const updatedStandalone = eps.find((e: any) => e.id === currentStandalone.id);
-              if (updatedStandalone) {
-                setStandaloneEpisode({
-                  ...updatedStandalone,
-                  // @ts-ignore
-                  project: currentStandalone.project,
-                  _standaloneVideoBuffer: (currentStandalone as any)._standaloneVideoBuffer,
-                  _standaloneVideoUrl: (currentStandalone as any)._standaloneVideoUrl,
-                  _standaloneSubText: (currentStandalone as any)._standaloneSubText
-                });
-              }
-            }
-          } catch (e) {}
-        }
       }
     } catch (error) {
       console.error("Failed to load projects:", error);
@@ -319,12 +325,235 @@ function AppContent() {
     };
   }, [loadProjects]);
 
+  useEffect(() => {
+    const onStandaloneUpdated = (ev: Event) => {
+      const updated = (ev as CustomEvent<Episode>).detail;
+      if (updated && updated.id) {
+        setStandaloneEpisode(updated);
+      }
+    };
+    const resetGlobalDrag = () => {
+      dragDepthRef.current = 0;
+      setIsGlobalDragOver(false);
+    };
+    window.addEventListener('standalone-episode-updated', onStandaloneUpdated);
+    window.addEventListener('drop', resetGlobalDrag, true);
+    window.addEventListener('dragend', resetGlobalDrag, true);
+    return () => {
+      window.removeEventListener('standalone-episode-updated', onStandaloneUpdated);
+      window.removeEventListener('drop', resetGlobalDrag, true);
+      window.removeEventListener('dragend', resetGlobalDrag, true);
+    };
+  }, []);
+
+  const handleAddFilesToStandalone = useCallback(
+    async (files: File[], mode: StandaloneTabMode) => {
+      const active = standaloneEpisodeRef.current;
+      if (!active || files.length === 0) return;
+
+      const supported = files.filter((f) => classifyFileKind(f.name) !== 'unknown');
+      if (supported.length === 0) {
+        toast.error('Поддерживаются видео, аудио, субтитры (.ass/.srt) и изображения');
+        return;
+      }
+
+      const toastId = toast.loading(`Добавление файлов (${supported.length})...`);
+      try {
+        const sessionId = active.id.replace(/^standalone-/, '');
+        const ingest = await ingestStandaloneFiles(supported, {
+          sessionId,
+          existingSessionDir: active.standaloneSessionDir
+            ? `_standalone_sessions/${sessionId}`
+            : undefined
+        });
+        const participants = await getParticipants().catch(() => []);
+        const merged = mergeIngestedFilesIntoStandaloneEpisode(active, ingest, undefined, participants);
+        await emitStandaloneEpisodeUpdate(merged, mode);
+        toast.success(`Добавлено файлов: ${ingest.files.length}`, { id: toastId });
+      } catch (err: any) {
+        toast.error(err?.message || 'Ошибка добавления файлов', { id: toastId });
+      }
+    },
+    []
+  );
+
+  const handleAddFilesToProjectEpisode = useCallback(
+    async (files: File[], targetEp: Episode) => {
+      const supported = files.filter((f) => classifyFileKind(f.name) !== 'unknown');
+      if (supported.length === 0) {
+        toast.error('Поддерживаются видео, аудио, субтитры (.ass/.srt) и изображения');
+        return;
+      }
+
+      const projectTitle = sanitizeFolderName(targetEp.project?.title || 'Project');
+      const episodeFolder = sanitizeFolderName(`Episode_${targetEp.number || 1}`);
+      const baseEpDir = `${projectTitle}/${episodeFolder}`;
+      const toastId = toast.loading(`Добавление в проект (${supported.length})...`);
+
+      try {
+        let updatedEp: Episode = { ...targetEp, uploads: [...(targetEp.uploads || [])] };
+        const participants = await getParticipants().catch(() => []);
+
+        for (const f of supported) {
+          const kind = classifyFileKind(f.name);
+          const electronPath = getElectronFilePath(f);
+          const ext = (f.name.match(/\.[a-z0-9]+$/i)?.[0] || '').toLowerCase();
+
+          if (kind === 'video') {
+            const targetFileName = `raw_video${ext || '.mp4'}`;
+            let savedPath = '';
+            if (!isWeb && electronPath) {
+              const res: any = await ipcSafe.invoke('copy-file', {
+                sourcePath: electronPath,
+                targetDir: baseEpDir,
+                fileName: targetFileName
+              });
+              savedPath = res?.path || '';
+            } else {
+              const ingest = await ingestStandaloneFiles([f], { existingSessionDir: baseEpDir });
+              savedPath = ingest.files[0]?.path || '';
+            }
+            if (savedPath) updatedEp.rawPath = savedPath;
+          } else if (kind === 'subtitle') {
+            let savedPath = '';
+            if (!isWeb && electronPath) {
+              const res: any = await ipcSafe.invoke('copy-file', {
+                sourcePath: electronPath,
+                targetDir: baseEpDir,
+                fileName: 'subtitles.ass'
+              });
+              savedPath = res?.path || '';
+            } else {
+              const ingest = await ingestStandaloneFiles([f], { existingSessionDir: baseEpDir });
+              savedPath = ingest.files[0]?.path || '';
+            }
+            if (savedPath) updatedEp.subPath = savedPath;
+          } else if (kind === 'audio') {
+            const parsed = parseTrackFilename({ name: f.name, size: f.size }, { participants });
+            const folderLabel = parsed.isFix ? 'Fixes' : 'Dubbers';
+            const subDir = `${baseEpDir}/${folderLabel}`;
+            let savedPath = '';
+            if (!isWeb && electronPath) {
+              const res: any = await ipcSafe.invoke('copy-file', {
+                sourcePath: electronPath,
+                targetDir: subDir,
+                fileName: f.name
+              });
+              savedPath = res?.path || '';
+            } else {
+              const ingest = await ingestStandaloneFiles([f], { existingSessionDir: subDir });
+              savedPath = ingest.files[0]?.path || '';
+            }
+            if (savedPath) {
+              const matchedAssign = updatedEp.assignments?.find(
+                (a) =>
+                  parsed.matchedParticipantId &&
+                  (a.dubberId === parsed.matchedParticipantId || a.substituteId === parsed.matchedParticipantId)
+              );
+              updatedEp.uploads = [
+                ...(updatedEp.uploads || []),
+                {
+                  id: `up_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+                  episodeId: updatedEp.id,
+                  type: parsed.isFix ? 'FIXES' : 'DUBBER_FILE',
+                  isFix: parsed.isFix,
+                  path: savedPath,
+                  uploadedById: parsed.matchedParticipantId || parsed.dubberNick,
+                  dubberNick: parsed.dubberNick,
+                  dubberName: parsed.dubberNick,
+                  assignmentId: matchedAssign?.id,
+                  createdAt: new Date().toISOString(),
+                  size: f.size
+                }
+              ];
+            }
+          }
+        }
+
+        await ipcSafe.invoke('save-episode', updatedEp);
+        await loadProjects();
+        toast.success(`Файлы добавлены в «${targetEp.project?.title || 'проект'}»`, { id: toastId });
+      } catch (err: any) {
+        toast.error(err?.message || 'Ошибка добавления файлов в проект', { id: toastId });
+      }
+    },
+    [loadProjects]
+  );
+
+  const handleOpenBlankCover = useCallback(() => {
+    const now = new Date().toISOString();
+    const id = `standalone-cover_${Date.now()}`;
+    setStandaloneEpisode({
+      id,
+      projectId: 'standalone',
+      number: 1,
+      title: 'Новая обложка',
+      status: 'ROLES',
+      rawPath: '',
+      subPath: '',
+      assignments: [],
+      uploads: [],
+      createdAt: now,
+      updatedAt: now,
+      isStandalone: true,
+      standaloneMode: 'cover'
+    });
+  }, []);
+
+  const handleMainDragEnter = (e: React.DragEvent<HTMLElement>) => {
+    if (!isStandaloneTab(activeTab)) return;
+    if (!e.dataTransfer?.types?.includes('Files')) return;
+    e.preventDefault();
+    dragDepthRef.current += 1;
+    setIsGlobalDragOver(true);
+  };
+
+  const handleMainDragOver = (e: React.DragEvent<HTMLElement>) => {
+    if (!isStandaloneTab(activeTab)) return;
+    if (!e.dataTransfer?.types?.includes('Files')) return;
+    e.preventDefault();
+  };
+
+  const handleMainDragLeave = () => {
+    if (!isStandaloneTab(activeTab)) return;
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0) {
+      setIsGlobalDragOver(false);
+    }
+  };
+
+  const handleMainDrop = (e: React.DragEvent<HTMLElement>) => {
+    dragDepthRef.current = 0;
+    setIsGlobalDragOver(false);
+    if (!isStandaloneTab(activeTab)) return;
+
+    const list = e.dataTransfer?.files ? Array.from(e.dataTransfer.files) : [];
+    const supported = list.filter((f) => classifyFileKind(f.name) !== 'unknown');
+    if (supported.length === 0) return;
+
+    e.preventDefault();
+
+    if (currentEpisode) {
+      setConflictFiles(supported);
+      return;
+    }
+
+    if (standaloneEpisode) {
+      void handleAddFilesToStandalone(supported, activeTab);
+    } else {
+      setPendingDropFiles(supported);
+    }
+  };
+
   const handleNavigate = (tab: TabType | string) => {
     setIsMobileMenuOpen(false);
     const nextTab = tab as TabType;
     if (nextTab === activeTab) return;
     appLogger.info('NAV', `Переключение вкладки: "${activeTab}" ➔ "${nextTab}"`);
-    confirmIfUnsaved(() => setActiveTab(nextTab));
+    confirmIfUnsaved(() => {
+      setPendingDropFiles(null);
+      setActiveTab(nextTab);
+    });
   };
 
   const handleOpenInboxTarget = (params: { projectId?: string; episodeNumber?: number; targetTab?: string }) => {
@@ -755,78 +984,197 @@ function AppContent() {
       </aside>
 
       {/* Main Content */}
-      <main className={`flex-1 min-h-0 bg-neutral-950 flex flex-col ${['subtitles', 'qa', 'timing', 'mixing', 'telegram', 'inbox'].includes(activeTab) ? 'overflow-hidden' : 'overflow-y-auto'}`}>
+      <main
+        onDragEnter={handleMainDragEnter}
+        onDragOver={handleMainDragOver}
+        onDragLeave={handleMainDragLeave}
+        onDrop={handleMainDrop}
+        className="flex-1 min-h-0 bg-neutral-950 flex flex-col overflow-hidden relative"
+      >
         <UpdateBanner
           onOpenSettings={() => handleNavigate('settings')}
           onOpenInbox={() => handleNavigate('inbox')}
         />
-        {activeTab === 'dashboard' && (
-          <Dashboard 
-            onNavigate={handleNavigate} 
-            projects={projects}
-            selectedProjectId={selectedProjectId}
-            currentEpisode={currentEpisode}
-            onProjectSelect={handleProjectSelect}
-            onEpisodeSelect={handleEpisodeSelect}
-            onRefresh={loadProjects}
+
+        {!currentEpisode && standaloneEpisode && isStandaloneTab(activeTab) && (
+          <StandaloneSessionBar
+            episode={standaloneEpisode}
+            mode={activeTab}
+            onAddFiles={(files) => void handleAddFilesToStandalone(files, activeTab)}
+            onCloseSession={() => confirmIfUnsaved(() => setStandaloneEpisode(null))}
           />
         )}
-        {activeTab === 'inbox' && (
-          <CuratorInboxPanel
-            onOpenTarget={handleOpenInboxTarget}
-            onOpenSettings={() => handleNavigate('settings')}
-            onSummaryChange={(s) => setInboxPendingCount(s.pendingCount)}
-          />
-        )}
-        {activeTab === 'video-editor' && (
-          <div className="p-4 sm:p-6">
-            {!activeEpisodeToPass ? (
-              <StandaloneMediaSelector title="Редактирование видео" onApply={setStandaloneEpisode} />
+
+        <div
+          className={`flex-1 min-h-0 flex flex-col ${
+            ['subtitles', 'qa', 'timing', 'mixing', 'cover', 'telegram', 'inbox'].includes(activeTab)
+              ? 'overflow-hidden'
+              : 'overflow-y-auto'
+          }`}
+        >
+          {activeTab === 'dashboard' && (
+            <Dashboard 
+              onNavigate={handleNavigate} 
+              projects={projects}
+              selectedProjectId={selectedProjectId}
+              currentEpisode={currentEpisode}
+              onProjectSelect={handleProjectSelect}
+              onEpisodeSelect={handleEpisodeSelect}
+              onRefresh={loadProjects}
+            />
+          )}
+          {activeTab === 'inbox' && (
+            <CuratorInboxPanel
+              onOpenTarget={handleOpenInboxTarget}
+              onOpenSettings={() => handleNavigate('settings')}
+              onSummaryChange={(s) => setInboxPendingCount(s.pendingCount)}
+            />
+          )}
+          {activeTab === 'video-editor' && (
+            !activeEpisodeToPass ? (
+              <StandaloneMediaSelector
+                mode="video-editor"
+                title="Редактирование видео"
+                onApply={setStandaloneEpisode}
+                pendingFiles={pendingDropFiles}
+                onConsumePendingFiles={() => setPendingDropFiles(null)}
+              />
             ) : (
-              <VideoEditorPanel
+              <div className="p-4 sm:p-6">
+                <VideoEditorPanel
+                  currentEpisode={activeEpisodeToPass}
+                  onRefresh={loadProjects}
+                  onOpenAssUtilities={() => handleNavigate('subtitles')}
+                />
+              </div>
+            )
+          )}
+          {activeTab === 'telegram' && (
+            <div className="p-3 sm:p-5 h-full flex flex-col overflow-hidden">
+              <TelegramClientPanel
+                currentEpisode={activeEpisodeToPass}
+                currentProject={currentEpisode?.project || (projects && projects.length > 0 ? projects[0] : null)}
+                allProjects={projects}
+                onRefreshProjects={loadProjects}
+              />
+            </div>
+          )}
+          {activeTab === 'archive' && (
+            <ArchivePanel 
+              projects={projects}
+              onProjectSelect={handleProjectSelect}
+              onNavigate={handleNavigate}
+              onRefresh={loadProjects}
+            />
+          )}
+          {activeTab === 'subtitles' && (
+            !activeEpisodeToPass ? (
+              <StandaloneMediaSelector
+                mode="subtitles"
+                title="Утилиты субтитров"
+                onApply={setStandaloneEpisode}
+                pendingFiles={pendingDropFiles}
+                onConsumePendingFiles={() => setPendingDropFiles(null)}
+              />
+            ) : (
+              <AssEditor
                 currentEpisode={activeEpisodeToPass}
                 onRefresh={loadProjects}
-                onOpenAssUtilities={() => handleNavigate('subtitles')}
+                onRegisterUnsavedHandler={(h) => { unsavedHandlerRef.current = h; }}
               />
-            )}
-          </div>
-        )}
-        {activeTab === 'telegram' && (
-          <div className="p-3 sm:p-5 h-full flex flex-col overflow-hidden">
-            <TelegramClientPanel
-              currentEpisode={activeEpisodeToPass}
-              currentProject={currentEpisode?.project || (projects && projects.length > 0 ? projects[0] : null)}
-              allProjects={projects}
-              onRefreshProjects={loadProjects}
-            />
-          </div>
-        )}
-        {activeTab === 'archive' && (
-          <ArchivePanel 
-            projects={projects}
-            onProjectSelect={handleProjectSelect}
-            onNavigate={handleNavigate}
-            onRefresh={loadProjects}
-          />
-        )}
-        {activeTab === 'subtitles' && (!activeEpisodeToPass ? <StandaloneMediaSelector title="Утилиты субтитров" onApply={setStandaloneEpisode} /> : <AssEditor currentEpisode={activeEpisodeToPass} onRefresh={loadProjects} onRegisterUnsavedHandler={(h) => { unsavedHandlerRef.current = h; }} />)}
-        {activeTab === 'release' && (!activeEpisodeToPass ? <StandaloneMediaSelector title="Сборка релиза" onApply={setStandaloneEpisode} /> : <ReleasePanel currentEpisode={activeEpisodeToPass} onRefresh={loadProjects} />)}
-        {activeTab === 'database' && <DatabasePanel />}
-        {activeTab === 'stats' && <StatsPanel />}
-        {activeTab === 'settings' && <SettingsPanel />}
-        {activeTab === 'qa' && (!activeEpisodeToPass ? <StandaloneMediaSelector title="QA Проверка" onApply={setStandaloneEpisode} /> : <QAPanel currentEpisode={activeEpisodeToPass} onRefresh={loadProjects} onNavigate={handleNavigate} />)}
-        {activeTab === 'timing' && (!activeEpisodeToPass ? (
-          <StandaloneMediaSelector title="Тайминг видео" onApply={setStandaloneEpisode} />
-        ) : (
-          <TimingPanel
-            currentEpisode={activeEpisodeToPass}
-            onRefresh={loadProjects}
-            onNavigate={handleNavigate}
-          />
-        ))}
-        {activeTab === 'mixing' && (!activeEpisodeToPass ? <StandaloneMediaSelector title="Сведение видео" onApply={setStandaloneEpisode} /> : <MixingPanel currentEpisode={activeEpisodeToPass} onRefresh={loadProjects} />)}
-        {activeTab === 'cover' && (!activeEpisodeToPass ? <StandaloneMediaSelector title="Обложки серии" onApply={setStandaloneEpisode} /> : <CoverGenerator currentEpisode={activeEpisodeToPass} onRefresh={loadProjects} />)}
+            )
+          )}
+          {activeTab === 'release' && (
+            !activeEpisodeToPass ? (
+              <div className="flex-1 flex flex-col items-center justify-center p-8 text-center">
+                <PlaySquare className="w-12 h-12 text-neutral-600 mb-3" />
+                <h2 className="text-lg font-bold text-white mb-1">Сборка релиза</h2>
+                <p className="text-sm text-neutral-400 max-w-md mb-4">
+                  Сборка релиза привязана к структуре проекта. Выберите проект и серию на Дашборде.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => handleNavigate('dashboard')}
+                  className="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-500 text-sm font-semibold text-white transition-colors"
+                >
+                  Перейти в Дашборд
+                </button>
+              </div>
+            ) : (
+              <ReleasePanel currentEpisode={activeEpisodeToPass} onRefresh={loadProjects} />
+            )
+          )}
+          {activeTab === 'database' && <DatabasePanel />}
+          {activeTab === 'stats' && <StatsPanel />}
+          {activeTab === 'settings' && <SettingsPanel />}
+          {activeTab === 'qa' && (
+            !activeEpisodeToPass ? (
+              <StandaloneMediaSelector
+                mode="qa"
+                title="QA Проверка"
+                onApply={setStandaloneEpisode}
+                pendingFiles={pendingDropFiles}
+                onConsumePendingFiles={() => setPendingDropFiles(null)}
+              />
+            ) : (
+              <QAPanel currentEpisode={activeEpisodeToPass} onRefresh={loadProjects} onNavigate={handleNavigate} />
+            )
+          )}
+          {activeTab === 'timing' && (
+            !activeEpisodeToPass ? (
+              <StandaloneMediaSelector
+                mode="timing"
+                title="Тайминг видео"
+                onApply={setStandaloneEpisode}
+                pendingFiles={pendingDropFiles}
+                onConsumePendingFiles={() => setPendingDropFiles(null)}
+              />
+            ) : (
+              <TimingPanel
+                currentEpisode={activeEpisodeToPass}
+                onRefresh={loadProjects}
+                onNavigate={handleNavigate}
+              />
+            )
+          )}
+          {activeTab === 'mixing' && (
+            !activeEpisodeToPass ? (
+              <StandaloneMediaSelector
+                mode="mixing"
+                title="Сведение видео"
+                onApply={setStandaloneEpisode}
+                pendingFiles={pendingDropFiles}
+                onConsumePendingFiles={() => setPendingDropFiles(null)}
+              />
+            ) : (
+              <MixingPanel currentEpisode={activeEpisodeToPass} onRefresh={loadProjects} />
+            )
+          )}
+          {activeTab === 'cover' && (
+            !activeEpisodeToPass ? (
+              <StandaloneMediaSelector
+                mode="cover"
+                title="Обложки серии"
+                onApply={setStandaloneEpisode}
+                pendingFiles={pendingDropFiles}
+                onConsumePendingFiles={() => setPendingDropFiles(null)}
+                onOpenBlank={handleOpenBlankCover}
+              />
+            ) : (
+              <CoverGenerator currentEpisode={activeEpisodeToPass} onRefresh={loadProjects} />
+            )
+          )}
+        </div>
+
         {(!isWeb || isLiveServer) && <TaskQueuePanel />}
+
+        {isStandaloneTab(activeTab) && (
+          <StandaloneDropOverlay
+            visible={isGlobalDragOver}
+            mode={activeTab}
+            hasActiveSession={Boolean(activeEpisodeToPass)}
+          />
+        )}
       </main>
 
       {/* Mobile Bottom Navigation Bar (5 touch targets >=44px) */}
@@ -957,6 +1305,31 @@ function AppContent() {
         onDiscardAndProceed={handleDiscardAndProceed}
         onCancel={handleCancelModal}
         isSaving={isSavingPending}
+      />
+
+      <StandaloneConflictModal
+        isOpen={Boolean(conflictFiles && conflictFiles.length > 0)}
+        files={conflictFiles || []}
+        activeProjectEpisode={currentEpisode}
+        onAddToProject={() => {
+          const files = conflictFiles || [];
+          const ep = currentEpisode;
+          setConflictFiles(null);
+          if (ep && files.length > 0) {
+            void handleAddFilesToProjectEpisode(files, ep);
+          }
+        }}
+        onOpenStandalone={() => {
+          const files = conflictFiles || [];
+          setConflictFiles(null);
+          confirmIfUnsaved(() => {
+            setSelectedProjectId(null);
+            setCurrentEpisode(null);
+            setStandaloneEpisode(null);
+            setPendingDropFiles(files);
+          });
+        }}
+        onCancel={() => setConflictFiles(null)}
       />
     </div>
   );

@@ -5,6 +5,7 @@ import { exportMappingToJson, importMappingFromJson } from "../../lib/mappingExp
 import { ipcSafe } from "../../lib/ipcSafe";
 import { generateStartEpisodeMessage } from "../../lib/templates";
 import { toast } from 'sonner';
+import { isStandaloneEpisodeClient } from "../../lib/standalone/standaloneSessionManager";
 
 export interface UseAssSplitterProps {
   currentEpisode: Episode | null;
@@ -164,13 +165,19 @@ export function useAssSplitter({
     setStatus("Генерация разделенных файлов...");
 
     try {
-      const projectTitle = sanitizeFolderName(currentEpisode.project?.title || "Project");
-      const episodeFolder = sanitizeFolderName(`Episode_${currentEpisode.number || "0"}`);
-      const subDir = `${projectTitle}/${episodeFolder}/Subtitles/output_dubbers`;
-
-      const config = await ipcSafe.invoke('get-config');
-      const baseDir = config.baseDir || '';
-      const outputDirectory = `${baseDir}/${subDir}`;
+      let outputDirectory: string;
+      const standaloneBase = currentEpisode.standaloneWorkingDir || currentEpisode.standaloneSourceDir || '';
+      if (isStandaloneEpisodeClient(currentEpisode) && standaloneBase) {
+        const sep = standaloneBase.includes('\\') && !standaloneBase.includes('/') ? '\\' : '/';
+        outputDirectory = `${standaloneBase.replace(/[\\/]+$/, '')}${sep}output_dubbers`;
+      } else {
+        const projectTitle = sanitizeFolderName(currentEpisode.project?.title || "Project");
+        const episodeFolder = sanitizeFolderName(`Episode_${currentEpisode.number || "0"}`);
+        const subDir = `${projectTitle}/${episodeFolder}/Subtitles/output_dubbers`;
+        const config = await ipcSafe.invoke('get-config');
+        const baseDir = config.baseDir || '';
+        outputDirectory = `${baseDir}/${subDir}`;
+      }
 
       const options = {
         distributeGroups,
@@ -302,13 +309,20 @@ export function useAssSplitter({
     setStatus("Экспорт полного файла с ролями...");
 
     try {
-      const projectTitle = sanitizeFolderName(currentEpisode.project?.title || "Project");
-      const episodeFolder = sanitizeFolderName(`Episode_${currentEpisode.number || "0"}`);
-      const subDir = `${projectTitle}/${episodeFolder}/Subtitles`;
-
-      const config = await ipcSafe.invoke('get-config');
-      const baseDir = config.baseDir || '';
-      const outputPath = `${baseDir}/${subDir}/${projectTitle}_Ep${currentEpisode.number}_Full_Roles.ass`;
+      let outputPath: string;
+      const standaloneBase = currentEpisode.standaloneWorkingDir || currentEpisode.standaloneSourceDir || '';
+      if (isStandaloneEpisodeClient(currentEpisode) && standaloneBase) {
+        const sep = standaloneBase.includes('\\') && !standaloneBase.includes('/') ? '\\' : '/';
+        const safeTitle = sanitizeFolderName(currentEpisode.title || currentEpisode.project?.title || "Subtitles");
+        outputPath = `${standaloneBase.replace(/[\\/]+$/, '')}${sep}${safeTitle}_Full_Roles.ass`;
+      } else {
+        const projectTitle = sanitizeFolderName(currentEpisode.project?.title || "Project");
+        const episodeFolder = sanitizeFolderName(`Episode_${currentEpisode.number || "0"}`);
+        const subDir = `${projectTitle}/${episodeFolder}/Subtitles`;
+        const config = await ipcSafe.invoke('get-config');
+        const baseDir = config.baseDir || '';
+        outputPath = `${baseDir}/${subDir}/${projectTitle}_Ep${currentEpisode.number}_Full_Roles.ass`;
+      }
 
       const result = await ipcSafe.invoke('export-full-ass-with-roles', {
         assFilePath: currentEpisode.subPath,

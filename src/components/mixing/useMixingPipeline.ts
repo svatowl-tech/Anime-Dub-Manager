@@ -200,6 +200,15 @@ export function useMixingPipeline({ currentEpisode, onRefresh }: UseMixingPipeli
     }
   }, [currentEpisode, customTargetDir, mixLog]);
 
+  const prevEpisodeIdRef = useRef<string | null>(null);
+  useEffect(() => {
+    const nextId = currentEpisode?.id || null;
+    if (prevEpisodeIdRef.current !== null && prevEpisodeIdRef.current !== nextId) {
+      setCustomTargetDir('');
+    }
+    prevEpisodeIdRef.current = nextId;
+  }, [currentEpisode?.id]);
+
   useEffect(() => {
     loadStatus();
   }, [loadStatus]);

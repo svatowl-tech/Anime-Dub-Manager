@@ -319,12 +319,6 @@ class EnvironmentManager {
         this._fixPosixPermissions(stagingDir);
       }
 
-      const stagingPython = this._resolvePythonInDir(stagingDir);
-      if (stagingPython) {
-        const pyEnvDir = path.dirname(path.dirname(stagingPython));
-        this._autoRepairPyvenvCfg(pyEnvDir);
-      }
-
       // Atomic swap with rollback safety
       this._sendProgress(window, { status: 'verifying', percent: 95, message: 'Активация и проверка Python AI-окружения...' });
       let hadPrevious = false;
@@ -339,9 +333,20 @@ class EnvironmentManager {
       try {
         await this._moveDirectorySafe(stagingDir, targetDir);
         const installedPy = this._resolvePythonInDir(targetDir);
-        const works = installedPy ? this._isPythonExecutableWorking(installedPy) : false;
-        if (!works) {
-          throw new Error('Установленный Python-интерпретатор не прошёл проверку запуска');
+        if (installedPy) {
+          const pyEnvDir = installedPy.includes('Scripts') || installedPy.includes('bin')
+            ? path.dirname(path.dirname(installedPy))
+            : path.dirname(installedPy);
+          this._autoRepairPyvenvCfg(pyEnvDir);
+        }
+        const diag = installedPy
+          ? this._diagnosePythonExecutable(installedPy)
+          : { ok: false, reason: 'python executable not found inside targetDir' };
+        if (!diag.ok) {
+          log.error('[EnvironmentManager] Python startup check failed after install:', diag);
+          throw new Error(
+            `Установленный Python-интерпретатор не прошёл проверку запуска${diag.reason ? ` (${diag.reason})` : ''}`
+          );
         }
       } catch (swapErr) {
         log.error('[EnvironmentManager] Ошибка при активации нового AI_env, выполняем откат:', swapErr);
@@ -401,33 +406,100 @@ class EnvironmentManager {
     }
   }
 
+  _collectCudaDllDirs(executablePath) {
+    const dirs = [];
+    if (!executablePath) return dirs;
+    const siteDirs = this.getPythonSitePackagesDirs(executablePath);
+    for (const sp of siteDirs) {
+      const torchLib = path.join(sp, 'torch', 'lib');
+      if (fs.existsSync(torchLib)) dirs.push(torchLib);
+      const nvidiaDir = path.join(sp, 'nvidia');
+      if (fs.existsSync(nvidiaDir)) {
+        try {
+          const entries = fs.readdirSync(nvidiaDir, { withFileTypes: true });
+          for (const entry of entries) {
+            if (!entry.isDirectory()) continue;
+            const binDir = path.join(nvidiaDir, entry.name, 'bin');
+            const libDir = path.join(nvidiaDir, entry.name, 'lib');
+            if (fs.existsSync(binDir)) dirs.push(binDir);
+            if (fs.existsSync(libDir)) dirs.push(libDir);
+          }
+        } catch {}
+      }
+    }
+    return [...new Set(dirs)];
+  }
+
+  _buildCleanPythonEnv(executablePath, baseEnv = process.env) {
+    const cleanEnv = { ...baseEnv };
+    delete cleanEnv.PYTHONHOME;
+    delete cleanEnv.VIRTUAL_ENV;
+
+    const dir = path.dirname(executablePath);
+    const parentDir = path.dirname(dir);
+    const delimiter = path.delimiter || (process.platform === 'win32' ? ';' : ':');
+    const extraPaths = [dir, parentDir];
+    if (process.platform === 'win32') {
+      extraPaths.push(path.join(parentDir, 'Library', 'bin'));
+    }
+    extraPaths.push(...this._collectCudaDllDirs(executablePath));
+
+    cleanEnv.PATH = `${extraPaths.filter(Boolean).join(delimiter)}${delimiter}${baseEnv.PATH || ''}`;
+    cleanEnv.PYTHONIOENCODING = cleanEnv.PYTHONIOENCODING || 'utf-8';
+    cleanEnv.PYTHONUTF8 = cleanEnv.PYTHONUTF8 || '1';
+    return cleanEnv;
+  }
+
+  _diagnosePythonExecutable(executablePath, timeoutMs = 15000) {
+    if (!executablePath) return { ok: false, reason: 'empty executable path' };
+    const isBareCommand = !executablePath.includes(path.sep) && !executablePath.includes('/');
+    if (!isBareCommand && !fs.existsSync(executablePath)) {
+      return { ok: false, reason: 'file missing' };
+    }
+    try {
+      const { spawnSync } = require('child_process');
+      const env = this._buildCleanPythonEnv(executablePath);
+      const runCheck = (ms) =>
+        spawnSync(executablePath, ['-c', 'import sys; sys.exit(0)'], {
+          timeout: ms,
+          encoding: 'utf8',
+          windowsHide: true,
+          stdio: ['ignore', 'pipe', 'pipe'],
+          env,
+        });
+
+      let test = runCheck(timeoutMs);
+      if (test.status !== 0 && test.error?.code === 'ETIMEDOUT') {
+        log.warn(`[EnvironmentManager] Python startup probe timed out after ${timeoutMs}ms (cold AV/disk scan?), retrying once...`);
+        test = runCheck(20000);
+      }
+
+      if (test.status === 0) {
+        return { ok: true, reason: null };
+      }
+
+      const stderrTail = String(test.stderr || '').trim().slice(-300);
+      const errCode = test.error?.code || test.error?.message || null;
+      const reason = [
+        test.status !== null ? `exit=${test.status}` : null,
+        test.signal ? `signal=${test.signal}` : null,
+        errCode ? `err=${errCode}` : null,
+        stderrTail ? `stderr=${stderrTail}` : null,
+      ]
+        .filter(Boolean)
+        .join(', ');
+      return { ok: false, reason: reason || 'unknown startup failure' };
+    } catch (e) {
+      return { ok: false, reason: e?.message || String(e) };
+    }
+  }
+
   /**
    * Проверяет, действительно ли исполняемый файл Python запускается в системе (не битый симлинк/shim).
    * Обязательно передает PATH с папкой интерпретатора для загрузки зависимых DLL (python310.dll, vcruntime140.dll).
    */
   _isPythonExecutableWorking(executablePath) {
-    if (!executablePath) return false;
-    try {
-      if (!fs.existsSync(executablePath)) return false;
-      const { spawnSync } = require('child_process');
-      const dir = path.dirname(executablePath);
-      const parentDir = path.dirname(dir);
-      const delimiter = process.platform === 'win32' ? ';' : ':';
-      const customPath = `${dir}${delimiter}${parentDir}${delimiter}${process.env.PATH || ''}`;
-
-      const test = spawnSync(executablePath, ['-c', 'import sys; sys.exit(0)'], {
-        timeout: 4000,
-        windowsHide: true,
-        stdio: 'ignore',
-        env: {
-          ...process.env,
-          PATH: customPath
-        }
-      });
-      return test.status === 0;
-    } catch (e) {
-      return false;
-    }
+    return this._diagnosePythonExecutable(executablePath).ok;
   }
 
   /**
@@ -548,17 +620,38 @@ class EnvironmentManager {
       if (fs.existsSync(cfgPath)) {
         const content = fs.readFileSync(cfgPath, 'utf8');
         const lines = content.split(/\r?\n/);
+        const hasApplocal = lines.some((l) => l.trim().toLowerCase() === 'applocal = true');
+        const hasPortableStdlib = isWin
+          ? fs.existsSync(path.join(envDir, 'Lib', 'os.py'))
+          : fs.existsSync(path.join(envDir, 'lib'));
         let modified = false;
 
-        const newLines = lines.map(line => {
+        const newLines = lines.map((line) => {
           if (line.trim().startsWith('home =')) {
-            const oldHome = line.split('=')[1]?.trim();
-            // Если oldHome не существует или указывает на папку hostedtoolcache / CI
-            if (!oldHome || !fs.existsSync(oldHome) || oldHome.includes('hostedtoolcache') || oldHome === '.') {
-              let targetHome = workingPythonPath ? path.dirname(workingPythonPath) : envDir;
-              log.info(`[EnvironmentManager] Авто-ремонт pyvenv.cfg: ${oldHome} -> ${targetHome}`);
-              modified = true;
-              return `home = ${targetHome}`;
+            const oldHome = line.split('=')[1]?.trim() || '';
+            const isStaleStagingOrCi =
+              oldHome.includes('_ai_env_staging_') ||
+              oldHome.includes('_ai_env_prev_') ||
+              oldHome.includes('hostedtoolcache');
+            const isSelfContainedRelative =
+              (oldHome === '.' && isWin && hasApplocal && hasPortableStdlib) ||
+              (oldHome === 'bin' && !isWin && fs.existsSync(path.join(envDir, 'bin', 'python')));
+
+            if (isSelfContainedRelative && !workingPythonPath) {
+              return line;
+            }
+
+            if (isStaleStagingOrCi || !oldHome || oldHome === '.' || !fs.existsSync(oldHome)) {
+              const targetHome = workingPythonPath
+                ? path.dirname(workingPythonPath)
+                : isWin && hasApplocal && hasPortableStdlib
+                ? '.'
+                : envDir;
+              if (targetHome !== oldHome) {
+                log.info(`[EnvironmentManager] Авто-ремонт pyvenv.cfg: ${oldHome} -> ${targetHome}`);
+                modified = true;
+                return `home = ${targetHome}`;
+              }
             }
           }
           return line;
@@ -1006,14 +1099,8 @@ amp = _Amp()
       return Promise.reject(new Error(errMsg));
     }
 
-    const pythonDir = path.dirname(pythonPath);
-    const pythonBaseDir = path.dirname(pythonDir);
-    const extraPaths = [pythonDir, pythonBaseDir];
-    if (process.platform === 'win32') {
-      extraPaths.push(path.join(pythonBaseDir, 'Library', 'bin'));
-    }
     const delimiter = path.delimiter || (process.platform === 'win32' ? ';' : ':');
-    const updatedPath = `${extraPaths.join(delimiter)}${delimiter}${process.env.PATH || ''}`;
+    const cleanBaseEnv = this._buildCleanPythonEnv(pythonPath, process.env);
 
     const sitePackages = this.getPythonSitePackagesDirs(pythonPath);
     const existingPythonPath = process.env.PYTHONPATH || '';
@@ -1023,10 +1110,9 @@ amp = _Amp()
 
     const persistentModelsBase = process.env.ADM_DATA_DIR || (typeof app !== 'undefined' && app.getPath ? app.getPath('userData') : process.cwd());
     const env = {
-      ...process.env,
+      ...cleanBaseEnv,
       SystemRoot: process.env.SystemRoot || (process.platform === 'win32' ? 'C:\\Windows' : undefined),
       ComSpec: process.env.ComSpec || (process.platform === 'win32' ? 'C:\\Windows\\system32\\cmd.exe' : undefined),
-      PATH: updatedPath,
       PYTHONPATH: fullPythonPath,
       PYTHONUNBUFFERED: '1',
       PYTHONIOENCODING: 'utf-8',
@@ -1223,19 +1309,23 @@ amp = _Amp()
     }
     try {
       const { spawnSync } = require('child_process');
-      const test = spawnSync(py, ['-c', 'import torch; print("CUDA_AVAIL:" + str(getattr(torch, "cuda", None) and torch.cuda.is_available()))'], {
-        timeout: 5000,
-        encoding: 'utf8',
-        windowsHide: true,
-        stdio: ['ignore', 'pipe', 'ignore'],
-        env: {
-          ...process.env,
-          PYTHONIOENCODING: 'utf-8',
-          PYTHONUTF8: '1'
+      const env = this._buildCleanPythonEnv(py, process.env);
+      const test = spawnSync(
+        py,
+        ['-c', 'import torch; print("CUDA_AVAIL:" + str(bool(getattr(torch, "cuda", None) and torch.cuda.is_available())))'],
+        {
+          timeout: 20000,
+          encoding: 'utf8',
+          windowsHide: true,
+          stdio: ['ignore', 'pipe', 'pipe'],
+          env,
         }
-      });
+      );
       if (test.status === 0 && test.stdout) {
         return test.stdout.includes('CUDA_AVAIL:True');
+      }
+      if (test.stderr) {
+        log.warn('[EnvironmentManager] CUDA probe stderr:', String(test.stderr).trim().slice(-400));
       }
     } catch {}
     const info = this.readEnvInfo(dir);
@@ -1527,26 +1617,59 @@ amp = _Amp()
           this._fixPosixPermissions(stagingDir);
         }
 
+        // Снимаем копию базового env_info.json до слияния, чтобы CUDA-аддон не затер aiEnvDepsHash
+        const infoPath = path.join(targetDir, 'env_info.json');
+        let preservedInfo = {};
+        try {
+          if (fs.existsSync(infoPath)) {
+            preservedInfo = JSON.parse(fs.readFileSync(infoPath, 'utf8'));
+          }
+        } catch {}
+
+        const stagingInfoPath = path.join(stagingDir, 'env_info.json');
+        if (fs.existsSync(stagingInfoPath)) {
+          await fsPromises.rm(stagingInfoPath, { force: true }).catch(() => {});
+        }
+
         // Объединяем CUDA пакет с существующим AI_env
         this._sendProgress(window, { status: 'extracting', percent: 50, message: 'Интеграция библиотек CUDA в AI-окружение...' });
         await this._mergeDirectoryRecursive(stagingDir, targetDir);
 
-        // Обновляем env_info.json в целевом каталоге
+        // Обновляем env_info.json с сохранением базовых полей (aiEnvDepsHash, deepfilternet, demucs)
         try {
-          const infoPath = path.join(targetDir, 'env_info.json');
-          const existingInfo = fs.existsSync(infoPath) ? JSON.parse(fs.readFileSync(infoPath, 'utf8')) : {};
-          existingInfo.cuda = true;
-          existingInfo.cudaInstalledAt = new Date().toISOString();
-          fs.writeFileSync(infoPath, JSON.stringify(existingInfo, null, 2) + '\n', 'utf8');
+          const addonInfoPath = path.join(targetDir, 'cuda_addon_info.json');
+          const addonMeta = fs.existsSync(addonInfoPath) ? JSON.parse(fs.readFileSync(addonInfoPath, 'utf8')) : {};
+          const mergedInfo = {
+            ...preservedInfo,
+            cuda: true,
+            cudaInstalledAt: new Date().toISOString(),
+            cuda_version: addonMeta.cuda_version || preservedInfo.cuda_version || '12.1',
+            torch_version: addonMeta.torch_version || preservedInfo.torch_version,
+            torchaudio_version: addonMeta.torchaudio_version || preservedInfo.torchaudio_version,
+          };
+          fs.writeFileSync(infoPath, JSON.stringify(mergedInfo, null, 2) + '\n', 'utf8');
         } catch {}
 
         // Ремонт pyvenv.cfg и проверка целостности
         const installedPy = this._resolvePythonInDir(targetDir);
         if (installedPy) {
-          const pyEnvDir = path.dirname(path.dirname(installedPy));
+          const pyEnvDir = installedPy.includes('Scripts') || installedPy.includes('bin')
+            ? path.dirname(path.dirname(installedPy))
+            : path.dirname(installedPy);
           this._autoRepairPyvenvCfg(pyEnvDir);
         }
         this._ensureTorchTestingIntegrity(targetDir);
+        this._ensureDeepFilterIntegrity(targetDir);
+
+        const pyDiag = installedPy
+          ? this._diagnosePythonExecutable(installedPy)
+          : { ok: false, reason: 'python executable missing after CUDA merge' };
+        if (!pyDiag.ok) {
+          log.error('[EnvironmentManager] Python startup check failed after CUDA merge:', pyDiag);
+          throw new Error(
+            `Python-интерпретатор не запустился после установки CUDA${pyDiag.reason ? ` (${pyDiag.reason})` : ''}`
+          );
+        }
 
         // Проверка работы CUDA через Python
         this._sendProgress(window, { status: 'verifying', percent: 90, message: 'Тестирование видеокарты NVIDIA в Python...' });

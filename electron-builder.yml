@@ -39,6 +39,7 @@ win:
   icon: assets/icon.ico
 
 nsis:
+  artifactName: "Anime-Dub-Manager-Setup-${version}.${ext}"
   oneClick: false
   allowToChangeInstallationDirectory: true
   perMachine: true
@@ -52,9 +53,10 @@ nsis:
   # but here we'll stick to a standard NSIS installer as requested for "Web Setup" style.
 
 portable:
-  artifactName: "${productName} Portable ${version}.${ext}"
+  artifactName: "Anime-Dub-Manager-Portable-${version}.${ext}"
 
 mac:
+  artifactName: "Anime-Dub-Manager-${version}-${arch}.${ext}"
   target:
     - target: dmg
       arch:
@@ -71,6 +73,7 @@ mac:
   identity: null
 
 linux:
+  artifactName: "Anime-Dub-Manager-${version}-${arch}.${ext}"
   target:
     - AppImage
     - deb

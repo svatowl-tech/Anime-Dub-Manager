@@ -95,6 +95,7 @@ const { registerSyncHandlers } = require('./handlers/SyncController.cjs');
 const { registerYoutubeHandlers } = require('./handlers/YoutubeController.cjs');
 const { registerTelegramHandlers, cleanupTelegramHandlers } = require('./handlers/TelegramController.cjs');
 const { registerMixingHandlers } = require('./handlers/MixingController.cjs');
+const { registerStandaloneHandlers } = require('./handlers/StandaloneController.cjs');
 
 let WhisperLiveKitService = null;
 try {
@@ -681,6 +682,7 @@ app.whenReady().then(async () => {
     registerEnvironmentHandlers();
     registerAudioAnalysisHandlers();
     registerQAActingHandlers(getData, saveData, getMainWindow);
+    registerStandaloneHandlers(getData, saveData, getMainWindow);
     log.info('All IPC handlers registered successfully.');
   } catch (ipcErr) {
     log.error('Fatal error registering IPC handlers:', ipcErr);

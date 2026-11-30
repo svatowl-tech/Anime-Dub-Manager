@@ -15,6 +15,9 @@ import re
 import gc
 import json
 import math
+import time
+import inspect
+import threading
 import argparse
 import traceback
 from pathlib import Path
@@ -105,6 +108,12 @@ def emit_progress(percent: float, message: str):
     print(f"PROGRESS:{pct:.1f}:{message}", flush=True)
 
 
+def emit_log(message: str):
+    clean = str(message or "").replace("\r", " ").replace("\n", " ").strip()
+    if clean:
+        print(f"LOG:{clean}", flush=True)
+
+
 def emit_result(payload: dict):
     print("RESULT:" + json.dumps(payload, ensure_ascii=False), flush=True)
 
@@ -154,23 +163,29 @@ def _speechbrain_cached(repo_id: str) -> bool:
 
 def _ruaccent_cached() -> bool:
     try:
+        hub = get_hf_cache_dir()
+        if hub.exists():
+            for d in hub.glob("models--*ruaccent*"):
+                if (d / "snapshots").exists() and (
+                    any((d / "snapshots").rglob("*.onnx"))
+                    or any((d / "snapshots").rglob("*.bin"))
+                    or any((d / "snapshots").rglob("*.json"))
+                ):
+                    return True
+    except Exception:
+        pass
+
+    try:
         import ruaccent
         pkg_dir = Path(ruaccent.__file__).resolve().parent
-        # ruaccent downloads models inside package dir or HF/user cache
         for cand in [
             pkg_dir / "nn",
             pkg_dir / "dictionary",
             get_ruaccent_cache_dir(),
             Path.home() / ".cache" / "ruaccent",
         ]:
-            if cand.exists() and any(cand.rglob("*.onnx")):
+            if cand.exists() and (any(cand.rglob("*.onnx")) or any(cand.rglob("*.json"))):
                 return True
-        # Check huggingface hub cache used by newer ruaccent versions
-        hub = get_hf_cache_dir()
-        if hub.exists():
-            for d in hub.glob("models--*ruaccent*"):
-                if (d / "snapshots").exists() and any((d / "snapshots").rglob("*.onnx")):
-                    return True
     except Exception:
         pass
     return False
@@ -218,39 +233,315 @@ def cmd_check_models(profile: str):
     })
 
 
+def _dir_total_bytes(root: Path, recursive: bool = True) -> int:
+    total = 0
+    if not root or not root.exists():
+        return 0
+    try:
+        iterator = root.rglob("*") if recursive else root.iterdir()
+        for entry in iterator:
+            try:
+                if entry.is_file() and not entry.is_symlink():
+                    total += entry.stat().st_size
+            except Exception:
+                pass
+    except Exception:
+        pass
+    return total
+
+
+def _measure_model_download_bytes(spec: dict) -> tuple:
+    """
+    Returns (downloaded_bytes, active_file_name) for a model currently being downloaded.
+    Polls HuggingFace blobs (including .incomplete temp files), SpeechBrain local_dir, and RUAccent dirs.
+    """
+    kind = spec.get("kind")
+    repo = spec.get("repo", "")
+    dirs_to_scan = []
+
+    if kind == "speechbrain":
+        sb_dir = get_hf_cache_dir().parent / "speechbrain_ecapa"
+        dirs_to_scan.append(sb_dir)
+    elif kind == "ruaccent":
+        dirs_to_scan.append(get_ruaccent_cache_dir())
+        dirs_to_scan.append(Path.home() / ".cache" / "ruaccent")
+        try:
+            import ruaccent
+            pkg_dir = Path(ruaccent.__file__).resolve().parent
+            dirs_to_scan.append(pkg_dir / "nn")
+            dirs_to_scan.append(pkg_dir / "dictionary")
+        except Exception:
+            pass
+        hub = get_hf_cache_dir()
+        if hub.exists():
+            for d in hub.glob("models--*ruaccent*"):
+                dirs_to_scan.append(d / "blobs")
+    else:
+        slug = "models--" + repo.replace("/", "--")
+        repo_dir = get_hf_cache_dir() / slug
+        blobs_dir = repo_dir / "blobs"
+        if blobs_dir.exists():
+            dirs_to_scan.append(blobs_dir)
+        else:
+            dirs_to_scan.append(repo_dir)
+
+    total_bytes = 0
+    newest_incomplete = ""
+    newest_mtime = 0.0
+    for d in dirs_to_scan:
+        if not d or not d.exists():
+            continue
+        try:
+            for entry in d.rglob("*"):
+                try:
+                    if entry.is_file() and not entry.is_symlink():
+                        st = entry.stat()
+                        total_bytes += st.st_size
+                        if entry.name.endswith(".incomplete") or st.st_mtime > newest_mtime:
+                            if entry.name.endswith(".incomplete") or newest_mtime == 0.0:
+                                newest_mtime = st.st_mtime
+                                newest_incomplete = entry.name
+                except Exception:
+                    pass
+        except Exception:
+            pass
+    return total_bytes, newest_incomplete
+
+
+def _format_size_mb(size_mb: float) -> str:
+    if size_mb >= 1024:
+        return f"{size_mb / 1024.0:.2f} ГБ"
+    return f"{int(round(size_mb))} МБ"
+
+
 def cmd_download_models(profile: str):
+    os.environ["HF_HUB_DISABLE_PROGRESS_BARS"] = "0"
+    os.environ.setdefault("HF_HUB_ENABLE_HF_TRANSFER", "0")
+
+    emit_progress(0.5, "Проверка локального кэша моделей AI_env...")
+    emit_log(f"Запуск проверки и скачивания стека моделей (профиль: {profile})")
+
     specs = filter_specs_for_profile(profile)
     missing = [s for s in specs if not is_model_downloaded(s)]
     if not missing:
+        emit_log("Все необходимые локальные модели уже найдены на диске.")
         emit_progress(100.0, "Все локальные модели уже установлены.")
         cmd_check_models(profile)
         return
 
+    total = len(missing)
+    total_missing_mb = sum(max(1, int(s.get("sizeMb", 100))) for s in missing)
+    emit_log(
+        f"Необходимо скачать {total} моделей (суммарно ~{_format_size_mb(total_missing_mb)}). Инициализация HuggingFace Hub..."
+    )
+    emit_progress(1.0, f"Подготовка загрузки {total} моделей (~{_format_size_mb(total_missing_mb)})...")
+
     from huggingface_hub import snapshot_download
 
-    total = len(missing)
+    supports_tqdm_class = False
+    try:
+        supports_tqdm_class = "tqdm_class" in inspect.signature(snapshot_download).parameters
+    except Exception:
+        supports_tqdm_class = False
+
+    completed_mb = 0.0
+
     for idx, spec in enumerate(missing):
-        base_pct = (idx / total) * 95.0
-        emit_progress(base_pct, f"Загрузка модели ({idx + 1}/{total}): {spec['title']}...")
         kind = spec["kind"]
         repo = spec["repo"]
+        model_mb = float(max(1, int(spec.get("sizeMb", 100))))
+        model_bytes_expected = model_mb * 1024.0 * 1024.0
+        start_pct = 1.0 + (completed_mb / total_missing_mb) * 97.0
+        span_pct = (model_mb / total_missing_mb) * 97.0
+
+        emit_progress(
+            start_pct,
+            f"[{idx + 1}/{total}] Подключение к {repo} (~{_format_size_mb(model_mb)})...",
+        )
+        emit_log(f"[{idx + 1}/{total}] Начинаем загрузку: {spec['title']} [{repo}, ~{_format_size_mb(model_mb)}]")
+
+        base_disk_bytes, _ = _measure_model_download_bytes(spec)
+        state_lock = threading.Lock()
+        shared_state = {
+            "files_done": 0,
+            "files_total": 0,
+            "last_bytes": base_disk_bytes,
+            "last_time": time.time(),
+            "speed_mb_s": 0.0,
+            "started_at": time.time(),
+            "last_log_at": 0.0,
+            "last_pct": start_pct,
+        }
+        stop_event = threading.Event()
+
+        class BridgeTqdm:
+            def __init__(self, *args, **kwargs):
+                self.total = kwargs.get("total") or 0
+                self.n = kwargs.get("initial") or 0
+                self.desc = str(kwargs.get("desc") or "")
+                if "Fetching" in self.desc and self.total:
+                    with state_lock:
+                        shared_state["files_total"] = int(self.total)
+                        shared_state["files_done"] = int(self.n)
+                    emit_log(f"[{idx + 1}/{total}] {repo}: найдено {int(self.total)} файлов для скачивания")
+
+            def update(self, n=1):
+                self.n += n
+                if "Fetching" in self.desc and self.total:
+                    with state_lock:
+                        shared_state["files_total"] = int(self.total)
+                        shared_state["files_done"] = int(self.n)
+
+            def close(self):
+                pass
+
+            def refresh(self, *args, **kwargs):
+                pass
+
+            def reset(self, total=None):
+                self.n = 0
+                if total is not None:
+                    self.total = total
+
+            def clear(self, *args, **kwargs):
+                pass
+
+            def display(self, *args, **kwargs):
+                pass
+
+            def set_description(self, desc=None, refresh=True):
+                if desc:
+                    self.desc = str(desc)
+
+            def set_postfix(self, *args, **kwargs):
+                pass
+
+            def set_postfix_str(self, *args, **kwargs):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                self.close()
+
+        def watch_progress():
+            while not stop_event.wait(0.6):
+                now = time.time()
+                cur_bytes, _ = _measure_model_download_bytes(spec)
+                with state_lock:
+                    dt = max(0.1, now - shared_state["last_time"])
+                    delta = max(0, cur_bytes - shared_state["last_bytes"])
+                    inst_mb_s = (delta / (1024.0 * 1024.0)) / dt
+                    if delta > 0:
+                        shared_state["speed_mb_s"] = (
+                            inst_mb_s
+                            if shared_state["speed_mb_s"] <= 0
+                            else shared_state["speed_mb_s"] * 0.65 + inst_mb_s * 0.35
+                        )
+                    elif now - shared_state["last_time"] > 3.0:
+                        shared_state["speed_mb_s"] *= 0.5
+                    shared_state["last_bytes"] = cur_bytes
+                    shared_state["last_time"] = now
+
+                    dl_mb = cur_bytes / (1024.0 * 1024.0)
+                    byte_frac = min(0.98, cur_bytes / model_bytes_expected) if model_bytes_expected > 0 else 0.0
+                    ftot = shared_state["files_total"]
+                    fdone = shared_state["files_done"]
+                    file_frac = (fdone / ftot) * 0.95 if ftot > 0 else 0.0
+                    frac = max(byte_frac, file_frac * 0.5)
+                    pct = min(98.9, max(shared_state["last_pct"], start_pct + span_pct * frac))
+                    shared_state["last_pct"] = pct
+
+                    spd = shared_state["speed_mb_s"]
+                    elapsed = int(now - shared_state["started_at"])
+                    if dl_mb >= 1.0:
+                        spd_str = f" · {spd:.1f} МБ/с" if spd >= 0.1 else ""
+                        files_str = f" · файл {min(fdone + 1, ftot)}/{ftot}" if ftot > 0 else ""
+                        msg = f"[{idx + 1}/{total}] {spec['id']}: {int(round(dl_mb))} / {int(round(model_mb))} МБ{spd_str}{files_str}"
+                    else:
+                        msg = f"[{idx + 1}/{total}] {spec['id']}: получение файлов с HuggingFace ({elapsed}с)..."
+
+                    emit_progress(pct, msg)
+
+                    if now - shared_state["last_log_at"] >= 4.0:
+                        shared_state["last_log_at"] = now
+                        emit_log(msg)
+
+        watcher = threading.Thread(target=watch_progress, daemon=True)
+        watcher.start()
+        t_start = time.time()
+
         try:
             if kind == "ruaccent":
-                from ruaccent import RUAccent
-                accentizer = RUAccent()
-                accentizer.load(omograph_model_size="turbo3.1", use_dictionary=True)
-                del accentizer
+                emit_log(f"[{idx + 1}/{total}] Загрузка файлов и ONNX-моделей RUAccent ({repo})...")
+                dl_kwargs = {"repo_id": repo}
+                if supports_tqdm_class:
+                    dl_kwargs["tqdm_class"] = BridgeTqdm
+                try:
+                    snapshot_download(**dl_kwargs)
+                    emit_log(f"[{idx + 1}/{total}] Файлы RUAccent ({repo}) успешно сохранены в кэш HuggingFace.")
+                except Exception as hf_err:
+                    emit_log(f"Предупреждение при скачивании репозитория {repo}: {hf_err}")
+
+                ruaccent_ready = False
+                try:
+                    from ruaccent import RUAccent
+                    ruaccent_ready = True
+                except ImportError:
+                    emit_log("Пакет 'ruaccent' не найден в Python окружении. Попытка автоматической установки...")
+                    try:
+                        import subprocess
+                        res = subprocess.run(
+                            [sys.executable, "-m", "pip", "install", "ruaccent>=1.5.7,<1.7.0", "--no-cache-dir"],
+                            capture_output=True,
+                            text=True,
+                            timeout=120
+                        )
+                        if res.returncode == 0:
+                            emit_log("Пакет 'ruaccent' успешно установлен через pip.")
+                            ruaccent_ready = True
+                        else:
+                            emit_log(f"Установка пакета 'ruaccent' через pip пропущена ({res.returncode}). Модели загружены, используется встроенный словарь.")
+                    except Exception as pip_err:
+                        emit_log(f"Авто-установка ruaccent пропущена ({pip_err}). Веса загружены, используется словарь ударений проекта.")
+
+                if ruaccent_ready:
+                    try:
+                        from ruaccent import RUAccent
+                        accentizer = RUAccent()
+                        accentizer.load(omograph_model_size="turbo3.1", use_dictionary=True)
+                        del accentizer
+                        emit_log("Веса RUAccent turbo3.1 успешно проверены.")
+                    except Exception as acc_err:
+                        emit_log(f"Замечание при тесте RUAccent: {acc_err} (некритично, веса сохранены)")
             elif kind == "speechbrain":
                 sb_savedir = get_hf_cache_dir().parent / "speechbrain_ecapa"
                 sb_savedir.mkdir(parents=True, exist_ok=True)
-                snapshot_download(repo_id=repo, local_dir=str(sb_savedir))
+                dl_kwargs = {"repo_id": repo, "local_dir": str(sb_savedir)}
+                if supports_tqdm_class:
+                    dl_kwargs["tqdm_class"] = BridgeTqdm
+                snapshot_download(**dl_kwargs)
             else:
-                snapshot_download(repo_id=repo)
+                dl_kwargs = {"repo_id": repo}
+                if supports_tqdm_class:
+                    dl_kwargs["tqdm_class"] = BridgeTqdm
+                snapshot_download(**dl_kwargs)
         except Exception as dl_err:
-            print(f"LOG: Warning downloading {repo}: {dl_err}", flush=True)
+            emit_log(f"Ошибка скачивания {repo}: {dl_err}")
             raise
+        finally:
+            stop_event.set()
+            watcher.join(timeout=1.5)
+
+        completed_mb += model_mb
+        done_pct = min(99.0, 1.0 + (completed_mb / total_missing_mb) * 97.0)
+        took_sec = time.time() - t_start
+        emit_log(f"[{idx + 1}/{total}] Модель «{spec['title']}» готова ({took_sec:.1f} сек).")
+        emit_progress(done_pct, f"[{idx + 1}/{total}] Готово: {spec['id']} ({int(round(done_pct))}%)")
         gc.collect()
 
+    emit_log("Все выбранные локальные модели AI QA успешно скачаны и проверены.")
     emit_progress(100.0, "Локальные модели для AI QA успешно загружены.")
     cmd_check_models(profile)
 

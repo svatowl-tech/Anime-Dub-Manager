@@ -1,11 +1,13 @@
 import { useEffect, useState, useCallback, useMemo } from 'react';
 import { toast } from 'sonner';
-import { ipcSafe } from '../../../lib/ipcSafe';
+import { ipcSafe, isWeb } from '../../../lib/ipcSafe';
 import { Episode, Track, SubtitleLine, Comment, Participant } from '../../../types';
 import { sanitizeFolderName } from '../../../lib/pathUtils';
 import { SIGN_KEYWORDS } from '../../../constants';
 import { prepareQATracksForTiming, normalizeKey } from '../../../lib/qaTimingHelper';
 import { resolveLocalPath } from '../../../lib/webFileSystem';
+import { emitStandaloneEpisodeUpdate, isStandaloneEpisodeClient } from '../../../lib/standalone/standaloneSessionManager';
+import { getElectronFilePath, ingestStandaloneFiles } from '../../../lib/standalone/standaloneUploadService';
 
 export interface UseQAPanelEpisodeDataParams {
   currentEpisode: Episode | null;
@@ -440,14 +442,19 @@ export function useQAPanelEpisodeData({
         return a;
       }) || [];
 
-      await ipcSafe.invoke('save-episode', { 
-        ...currentEpisode, 
+      const updatedEpisode = {
+        ...currentEpisode,
         assignments: updatedAssignments,
-        status: currentEpisode.status === 'FINISHED' ? 'FINISHED' : 'FIXES'
-      });
+        status: (currentEpisode.status === 'FINISHED' ? 'FINISHED' : 'FIXES') as Episode['status']
+      };
+      await ipcSafe.invoke('save-episode', updatedEpisode);
+      if (isStandaloneEpisodeClient(currentEpisode)) {
+        await emitStandaloneEpisodeUpdate(updatedEpisode, 'qa');
+      } else {
+        onRefresh();
+      }
       const dubberNick = bestAssignmentMatch.substitute?.nickname || bestAssignmentMatch.dubber?.nickname || bestAssignmentMatch.characterName;
       toast.success(`Правка успешно выписана дабберу «${dubberNick}»!`);
-      onRefresh();
     } catch (error) {
       console.error('Save comment error:', error);
       toast.error('Ошибка сохранения правки в БД');
@@ -489,11 +496,16 @@ export function useQAPanelEpisodeData({
         return a;
       }) || [];
 
-      await ipcSafe.invoke('save-episode', { 
-        ...currentEpisode, 
-        assignments: updatedAssignments 
-      });
-      onRefresh();
+      const updatedEpisode = {
+        ...currentEpisode,
+        assignments: updatedAssignments
+      };
+      await ipcSafe.invoke('save-episode', updatedEpisode);
+      if (isStandaloneEpisodeClient(currentEpisode)) {
+        await emitStandaloneEpisodeUpdate(updatedEpisode, 'qa');
+      } else {
+        onRefresh();
+      }
     } catch (error) {
       console.error('Delete comment error:', error);
     }
@@ -513,13 +525,18 @@ export function useQAPanelEpisodeData({
             status: 'APPROVED'
           })) || [];
 
-          await ipcSafe.invoke('save-episode', { 
-            ...currentEpisode, 
+          const updatedEpisode = {
+            ...currentEpisode,
             assignments: updatedAssignments,
-            status: 'SOUND_ENGINEERING'
-          });
+            status: 'SOUND_ENGINEERING' as Episode['status']
+          };
+          await ipcSafe.invoke('save-episode', updatedEpisode);
 
-          onRefresh();
+          if (isStandaloneEpisodeClient(currentEpisode)) {
+            await emitStandaloneEpisodeUpdate(updatedEpisode, 'qa');
+          } else {
+            onRefresh();
+          }
           toast.success('Все дорожки одобрены');
         } catch (error) {
           console.error('Approve all error:', error);
@@ -554,13 +571,18 @@ export function useQAPanelEpisodeData({
         newStatus = 'FIXES';
       }
 
-      await ipcSafe.invoke('save-episode', { 
-        ...currentEpisode, 
+      const updatedEpisode = {
+        ...currentEpisode,
         assignments: updatedAssignments,
         status: newStatus
-      });
+      };
+      await ipcSafe.invoke('save-episode', updatedEpisode);
 
-      onRefresh();
+      if (isStandaloneEpisodeClient(currentEpisode)) {
+        await emitStandaloneEpisodeUpdate(updatedEpisode, 'qa');
+      } else {
+        onRefresh();
+      }
     } catch (error) {
       console.error('Status update error:', error);
     }
@@ -582,20 +604,36 @@ export function useQAPanelEpisodeData({
     });
     if (!assignment) return;
 
+    const isStandalone = isStandaloneEpisodeClient(currentEpisode);
     const projectTitle = sanitizeFolderName(currentEpisode.project?.title || 'Project');
     const episodeFolder = sanitizeFolderName(`Episode_${currentEpisode.number}`);
-    const subDir = `${projectTitle}/${episodeFolder}/${type === 'FIXES' ? 'Fixes' : 'QAFixes'}`;
+    const folderLabel = type === 'FIXES' ? 'Fixes' : 'QAFixes';
+    const subDir = isStandalone && currentEpisode.standaloneSourceDir
+      ? `${currentEpisode.standaloneSourceDir.replace(/[\\/]+$/, '')}/${folderLabel}`
+      : `${projectTitle}/${episodeFolder}/${folderLabel}`;
     const prefix = type === 'FIXES' ? 'fix' : 'dub';
     const fileName = `${prefix}_${assignment.id}_${Date.now()}.${file.name.split('.').pop() || 'wav'}`;
     
     try {
-      let res;
-      if (file.path) {
+      let res: { path: string; size?: number } | null = null;
+      const localElectronPath = getElectronFilePath(file);
+      if (!isWeb && localElectronPath) {
         res = await ipcSafe.invoke('copy-file', {
-          sourcePath: file.path,
+          sourcePath: localElectronPath,
           targetDir: subDir,
           fileName
         });
+      } else if (isWeb) {
+        const sessionSubDir = isStandalone
+          ? `_standalone_sessions/${currentEpisode.id.replace(/^standalone-/, '')}`
+          : subDir;
+        const ingest = await ingestStandaloneFiles([file], {
+          sessionId: currentEpisode.id.replace(/^standalone-/, ''),
+          existingSessionDir: sessionSubDir
+        });
+        if (ingest.files[0]?.path) {
+          res = { path: ingest.files[0].path, size: ingest.files[0].size };
+        }
       } else {
         const buffer = await file.arrayBuffer();
         res = await ipcSafe.invoke('save-file-buffer', {
@@ -616,6 +654,8 @@ export function useQAPanelEpisodeData({
         path: res.path,
         uploadedById: baseDubberId,
         assignmentId: assignment.id,
+        dubberNick: (assignment as any)?.dubber?.nickname || (assignment as any)?.dubber?.username || baseDubberId,
+        dubberName: (assignment as any)?.characterName || '',
         createdAt: new Date().toISOString(),
         size: file.size || res.size || 0
       };
@@ -634,12 +674,13 @@ export function useQAPanelEpisodeData({
         newStatus = 'QA';
       }
       
-      await ipcSafe.invoke('save-episode', { 
-        ...currentEpisode, 
+      const updatedEpisode = {
+        ...currentEpisode,
         uploads: updatedUploads,
         assignments: updatedAssignments,
         status: newStatus
-      });
+      };
+      await ipcSafe.invoke('save-episode', updatedEpisode);
 
       if (res && res.path) {
         try {
@@ -657,7 +698,11 @@ export function useQAPanelEpisodeData({
         }
       }
       
-      onRefresh();
+      if (isStandalone) {
+        await emitStandaloneEpisodeUpdate(updatedEpisode, 'qa');
+      } else {
+        onRefresh();
+      }
     } catch (error: any) {
       if (error.name !== 'AbortError') {
         console.error('Upload error:', error);
@@ -700,11 +745,12 @@ export function useQAPanelEpisodeData({
             }
           }
           
-          await ipcSafe.invoke('save-episode', { 
-            ...currentEpisode, 
+          const updatedEpisode = {
+            ...currentEpisode,
             uploads: updatedUploads,
             ...(updatedAssignments !== currentEpisode.assignments && { assignments: updatedAssignments, status: newEpisodeStatus })
-          });
+          };
+          await ipcSafe.invoke('save-episode', updatedEpisode);
           
           if (uploadToDelete.path && !uploadToDelete.path.startsWith('http')) {
              try {
@@ -714,7 +760,11 @@ export function useQAPanelEpisodeData({
              }
           }
           
-          onRefresh();
+          if (isStandaloneEpisodeClient(currentEpisode)) {
+            await emitStandaloneEpisodeUpdate(updatedEpisode, 'qa');
+          } else {
+            onRefresh();
+          }
           setConfirmState(prev => ({ ...prev, isOpen: false }));
         } catch (error: any) {
           toast.error('Ошибка при удалении: ' + error.message);

@@ -17,6 +17,17 @@ const STRESS_DICT_FILE = 'qa_stress_dictionary.json';
 const PROFILES_FILE = 'qa_character_profiles.json';
 
 class QAActingAnalysisService {
+  constructor() {
+    this._activeDownloadController = null;
+    this._activeDownloadState = {
+      isDownloading: false,
+      percent: 0,
+      message: '',
+      profile: null,
+      recentLogs: [],
+    };
+  }
+
   getDataDir() {
     if (process.env.ADM_DATA_DIR) return process.env.ADM_DATA_DIR;
     if (typeof app !== 'undefined' && app.getPath) {
@@ -67,6 +78,37 @@ class QAActingAnalysisService {
     return path.join(__dirname, '..', 'sidecars', 'qa_acting_analyzer.py');
   }
 
+  getActiveDownloadState() {
+    return { ...this._activeDownloadState };
+  }
+
+  cancelModelDownload() {
+    if (this._activeDownloadController) {
+      try {
+        this._activeDownloadController.abort();
+      } catch (err) {
+        log.warn('[QAActingAnalysisService] Error aborting download controller:', err);
+      }
+      this._activeDownloadController = null;
+      this._activeDownloadState = {
+        isDownloading: false,
+        percent: 0,
+        message: 'Загрузка отменена пользователем.',
+        profile: null,
+        recentLogs: [
+          ...(this._activeDownloadState.recentLogs || []),
+          {
+            timestamp: new Date().toISOString(),
+            message: 'Загрузка моделей была отменена пользователем.',
+            level: 'warn',
+          },
+        ].slice(-150),
+      };
+      return { success: true, cancelled: true };
+    }
+    return { success: false, message: 'Нет активной загрузки' };
+  }
+
   async checkModels(profile = 'full_acting') {
     const pythonPath = EnvironmentManager.getPythonPath();
     const scriptPath = this.getSidecarScriptPath();
@@ -87,26 +129,100 @@ class QAActingAnalysisService {
         missingCount: 0,
         totalMissingMb: 0,
         models: [],
-        error: err.message
+        error: err.message,
       };
     }
   }
 
-  async downloadModels(profile = 'full_acting', onProgress) {
-    const pythonPath = EnvironmentManager.getPythonPath();
-    const scriptPath = this.getSidecarScriptPath();
-    const safeProfile = profile === 'fast_diction' ? 'fast_diction' : 'full_acting';
+  async downloadModels(profile = 'full_acting', onProgress, onLog) {
+    if (this._activeDownloadController) {
+      try {
+        this._activeDownloadController.abort();
+      } catch {}
+      this._activeDownloadController = null;
+    }
 
-    return await EnvironmentManager.spawnPythonProcess(
-      pythonPath,
-      [scriptPath, '--mode', 'download_models', '--profile', safeProfile],
-      {
-        operationName: 'Загрузка моделей AI QA',
-        onProgress: (p) => {
-          if (onProgress) onProgress({ stage: 'models', percent: p.percent, message: p.message });
-        }
+    const safeProfile = profile === 'fast_diction' ? 'fast_diction' : 'full_acting';
+    const controller = new AbortController();
+    this._activeDownloadController = controller;
+
+    this._activeDownloadState = {
+      isDownloading: true,
+      percent: 1,
+      message: 'Инициализация загрузки моделей...',
+      profile: safeProfile,
+      recentLogs: [
+        {
+          timestamp: new Date().toISOString(),
+          message: `Старт загрузки набора моделей (${safeProfile})...`,
+          level: 'info',
+        },
+      ],
+    };
+
+    const handleProgress = (prog) => {
+      if (this._activeDownloadState.isDownloading) {
+        this._activeDownloadState.percent = prog.percent;
+        this._activeDownloadState.message = prog.message;
       }
-    );
+      if (onProgress) {
+        onProgress({ stage: 'models', percent: prog.percent, message: prog.message });
+      }
+    };
+
+    const handleLog = (line, level = 'info') => {
+      const entry = {
+        timestamp: new Date().toISOString(),
+        message: String(line || ''),
+        level,
+      };
+      this._activeDownloadState.recentLogs = [
+        ...(this._activeDownloadState.recentLogs || []),
+        entry,
+      ].slice(-150);
+
+      log.info(`[QAActingModels] ${line}`);
+      if (onLog) {
+        onLog(entry);
+      }
+    };
+
+    try {
+      const pythonPath = EnvironmentManager.getPythonPath();
+      const scriptPath = this.getSidecarScriptPath();
+
+      const pyRes = await EnvironmentManager.spawnPythonProcess(
+        pythonPath,
+        [scriptPath, '--mode', 'download_models', '--profile', safeProfile],
+        {
+          operationName: 'Загрузка моделей AI QA',
+          abortSignal: controller.signal,
+          onProgress: handleProgress,
+          onLog: (rawMsg, lvl) => handleLog(rawMsg, lvl),
+        }
+      );
+
+      this._activeDownloadState.isDownloading = false;
+      this._activeDownloadState.percent = 100;
+      this._activeDownloadState.message = 'Все модели успешно загружены и готовы к работе.';
+      handleLog('Все локальные модели успешно загружены.', 'info');
+
+      return pyRes || { success: true, profile: safeProfile };
+    } catch (err) {
+      const isAborted = controller.signal.aborted;
+      this._activeDownloadState.isDownloading = false;
+      if (isAborted) {
+        handleLog('Загрузка моделей была отменена пользователем.', 'warn');
+        return { success: false, cancelled: true };
+      }
+      this._activeDownloadState.message = `Ошибка загрузки: ${err.message}`;
+      handleLog(`Ошибка загрузки моделей: ${err.message}`, 'error');
+      throw err;
+    } finally {
+      if (this._activeDownloadController === controller) {
+        this._activeDownloadController = null;
+      }
+    }
   }
 
   async getDetectionSettings(getData) {

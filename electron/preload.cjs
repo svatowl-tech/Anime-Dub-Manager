@@ -1,4 +1,4 @@
-const { contextBridge, ipcRenderer } = require('electron');
+const { contextBridge, ipcRenderer, webUtils } = require('electron');
 
 contextBridge.exposeInMainWorld('electronAPI', {
   invoke: (channel, ...args) => ipcRenderer.invoke(channel, ...args),
@@ -10,6 +10,16 @@ contextBridge.exposeInMainWorld('electronAPI', {
       return result;
     }
     return () => ipcRenderer.off(channel, subscription);
+  },
+  getPathForFile: (file) => {
+    try {
+      return (webUtils && typeof webUtils.getPathForFile === 'function')
+        ? (webUtils.getPathForFile(file) || '')
+        : (file && file.path ? String(file.path) : '');
+    } catch {
+      return file && file.path ? String(file.path) : '';
+    }
   }
 });
+
 

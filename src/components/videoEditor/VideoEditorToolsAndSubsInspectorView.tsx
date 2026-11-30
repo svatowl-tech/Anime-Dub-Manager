@@ -205,7 +205,7 @@ export function VideoEditorToolsAndSubsInspectorView({
               )}
             </div>
             <p className="text-xs text-neutral-400">
-              Прямое копирование потоков (<code className="text-indigo-300">-c copy</code>) без перекодирования и потери качества.
+              Прямое копирование потоков (<code className="text-indigo-300">-c copy</code>) для обрезки конца и покадровая точная синхронизация субтитров при обрезке начала или вставках.
             </p>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -218,10 +218,24 @@ export function VideoEditorToolsAndSubsInspectorView({
                   <input
                     type="text"
                     value={trimStartInput}
-                    onChange={(e) => setTrimStartInput(e.target.value)}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setTrimStartInput(val);
+                      const parsed = parseTimeInput(val);
+                      const maxLimit = trimEndSec > 0 ? trimEndSec : sourceDuration;
+                      if (parsed !== null && parsed >= 0 && (maxLimit <= 0 || parsed < maxLimit - 0.05)) {
+                        setTrimStartSec(parsed);
+                      }
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.currentTarget.blur();
+                      }
+                    }}
                     onBlur={() => {
                       const parsed = parseTimeInput(trimStartInput);
-                      if (parsed !== null && parsed < (trimEndSec || sourceDuration)) {
+                      const maxLimit = trimEndSec > 0 ? trimEndSec : sourceDuration;
+                      if (parsed !== null && parsed >= 0 && (maxLimit <= 0 || parsed < maxLimit - 0.05)) {
                         setTrimStartSec(parsed);
                         setTrimStartInput(formatTimeSec(parsed));
                       } else {
@@ -250,12 +264,26 @@ export function VideoEditorToolsAndSubsInspectorView({
                   <input
                     type="text"
                     value={trimEndInput}
-                    onChange={(e) => setTrimEndInput(e.target.value)}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setTrimEndInput(val);
+                      const parsed = parseTimeInput(val);
+                      if (parsed !== null && parsed > trimStartSec + 0.05 && (sourceDuration <= 0 || parsed <= sourceDuration + 0.05)) {
+                        const clamped = sourceDuration > 0 ? Math.min(sourceDuration, parsed) : parsed;
+                        setTrimEndSec(clamped);
+                      }
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.currentTarget.blur();
+                      }
+                    }}
                     onBlur={() => {
                       const parsed = parseTimeInput(trimEndInput);
-                      if (parsed !== null && parsed > trimStartSec && parsed <= sourceDuration) {
-                        setTrimEndSec(parsed);
-                        setTrimEndInput(formatTimeSec(parsed));
+                      if (parsed !== null && parsed > trimStartSec + 0.05 && (sourceDuration <= 0 || parsed <= sourceDuration + 0.05)) {
+                        const clamped = sourceDuration > 0 ? Math.min(sourceDuration, parsed) : parsed;
+                        setTrimEndSec(clamped);
+                        setTrimEndInput(formatTimeSec(clamped));
                       } else {
                         setTrimEndInput(formatTimeSec(trimEndSec || sourceDuration));
                       }

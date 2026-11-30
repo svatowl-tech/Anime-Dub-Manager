@@ -6,6 +6,17 @@ const AudioAnalysisService = require('../services/AudioAnalysisService.cjs');
 function registerEpisodeHandlers(getData, saveData) {
   ipcMain.handle('save-episode', wrapIpcHandler(async (event, item) => {
     if (!item || !item.id) throw new Error('Invalid episode data');
+
+    if (
+      item.projectId === 'standalone' ||
+      String(item.id).startsWith('standalone') ||
+      item.isStandalone
+    ) {
+      return {
+        ...item,
+        updatedAt: new Date().toISOString()
+      };
+    }
     
     const items = await getData('episodes.json');
     const existingByIdIndex = items.findIndex((i) => i.id === item.id);

@@ -60,16 +60,15 @@ const HEAVY_CHANNELS: Record<string, number> = {
   'timing-import-original-stem': 60000,
   'timing-download-stem-model': 180000,
   'mixing-download-module': 180000,
-  'install-cuda-addon': 300000,
-  'install-or-update-ai-env': 300000,
-  'download-ai-environment': 300000,
+  'install-cuda-addon': 1800000,
+  'install-or-update-ai-env': 1800000,
+  'download-ai-environment': 1800000,
   
   // Whisper Speech-to-Text & Diarization
   'transcribe-whisper-snippet': 30000,
   'timing-whisper-transcribe-clips': 60000,
   'qa-whisper-check-lines': 60000,
-  'qa-acting-analyze-episode': 300000,
-  'qa-acting-download-models': 300000,
+
   'run-diarization': 120000,
   'load-local-translate-model': 45000,
   'translate-local': 30000,
@@ -78,7 +77,7 @@ const HEAVY_CHANNELS: Record<string, number> = {
   'ollama-chat': 45000,
   
   // Media / Video / Transcoding / VST3 & Mixing
-  'video-editor-render': 180000,
+  'video-editor-render': 900000,
   'video-editor-restore-original': 30000,
   'timing-export-to-mixing': 120000,
   'timing-auto-align': 120000,
@@ -115,6 +114,13 @@ const HEAVY_CHANNELS: Record<string, number> = {
   'telegram-mtproto-reconnect': 25000,
   'cloud-push': 60000,
   'cloud-pull': 60000,
+
+  // QA Acting Models & Analysis
+  'qa-acting-download-models': 7200000, // 120 minutes for multi-gigabyte models stack
+  'qa-acting-analyze-episode': 300000,
+  'qa-acting-get-models-status': 30000,
+  'qa-acting-cancel-download': 15000,
+  'qa-acting-get-download-state': 15000,
 };
 
 // Неинтерактивные каналы с жестким таймаутом отмены промиса, чтобы зависший плагин не блокировал UI навсегда
@@ -127,6 +133,7 @@ const HARD_TIMEOUT_CHANNELS: Record<string, number> = {
 // Каналы циклического фонового мониторинга / телеметрии
 // Их успешные рутинные вызовы не спамят консоль и буфер логов
 const POLLING_CHANNELS = new Set([
+  'qa-acting-get-download-state',
   'get-active-downloads',
   'get-debug-stats',
   'get-tasks',

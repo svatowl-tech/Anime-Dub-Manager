@@ -5,6 +5,7 @@ import { ipcSafe } from '../../lib/ipcSafe';
 import { resolveLocalPath } from '../../lib/webFileSystem';
 import { appLogger } from '../../lib/appLogger';
 import { useModuleLogs } from '../../hooks/useModuleLogs';
+import { emitStandaloneEpisodeUpdate, isStandaloneEpisodeClient } from '../../lib/standalone/standaloneSessionManager';
 
 export interface CutSegment {
   id: string;
@@ -143,9 +144,15 @@ export function useVideoEditorController({
   const { logs: moduleLogs, clearLogs: clearModuleLogs } = useModuleLogs('VIDEO-EDITOR');
   const errorCount = moduleLogs.filter((l) => l.level === 'error').length;
 
-  // Reset or load video when episode or its rawPath changes
+  const loadedEpisodeIdRef = useRef<string | null>(null);
+  const preserveResultOnNextReloadRef = useRef(false);
+
+  // Reset or load video when episode or its rawPath/updatedAt changes
   useEffect(() => {
     let cancelled = false;
+    const epId = currentEpisode?.id || null;
+    const isSameEpisode = loadedEpisodeIdRef.current === epId;
+    loadedEpisodeIdRef.current = epId;
 
     const loadEpisodeMedia = async () => {
       if (!currentEpisode?.rawPath) {
@@ -166,7 +173,7 @@ export function useVideoEditorController({
         if (!cancelled) {
           const urlWithBust = resolvedUrl.includes('?')
             ? `${resolvedUrl}&_t=${encodeURIComponent(currentEpisode.updatedAt || String(Date.now()))}`
-            : resolvedUrl;
+            : `${resolvedUrl}?_t=${encodeURIComponent(currentEpisode.updatedAt || String(Date.now()))}`;
           setVideoSrc(urlWithBust);
         }
       } catch (e: any) {
@@ -196,6 +203,8 @@ export function useVideoEditorController({
       }
     };
 
+    setTrimStartSec(0);
+    setTrimStartInput(formatTimeSec(0));
     setCuts([]);
     setStartImages([]);
     setMidImages([]);
@@ -203,14 +212,17 @@ export function useVideoEditorController({
     setOverlayImages([]);
     setIntroVideos([]);
     setOutroVideos([]);
-    setLastRenderResult(null);
+    if (!isSameEpisode || !preserveResultOnNextReloadRef.current) {
+      setLastRenderResult(null);
+    }
+    preserveResultOnNextReloadRef.current = false;
 
     loadEpisodeMedia();
 
     return () => {
       cancelled = true;
     };
-  }, [currentEpisode?.id, currentEpisode?.rawPath]);
+  }, [currentEpisode?.id, currentEpisode?.rawPath, currentEpisode?.updatedAt]);
 
   // Listen to backend video-editor-log and video-editor-progress events
   useEffect(() => {
@@ -281,7 +293,7 @@ export function useVideoEditorController({
     }, 200);
 
     return () => clearTimeout(timer);
-  }, [sourceDuration, currentEpisode?.subPath, buildOperationsPayload]);
+  }, [sourceDuration, currentEpisode?.subPath, currentEpisode?.updatedAt, buildOperationsPayload]);
 
   // Video player controls
   const seekTo = (sec: number) => {
@@ -501,7 +513,31 @@ export function useVideoEditorController({
       toast.error('У текущей серии нет загруженного видеофайла');
       return;
     }
-    if (!hasAnyEdits) {
+
+    // Flush any pending typed trim inputs before checking hasAnyEdits
+    const parsedStart = parseTimeInput(trimStartInput);
+    const parsedEnd = parseTimeInput(trimEndInput);
+    const effectiveEnd =
+      parsedEnd !== null && parsedEnd > (parsedStart ?? trimStartSec) && parsedEnd <= (sourceDuration || 36000) + 0.05
+        ? Math.min(sourceDuration || parsedEnd, parsedEnd)
+        : (trimEndSec > 0 ? trimEndSec : sourceDuration);
+    const effectiveStart =
+      parsedStart !== null && parsedStart >= 0 && parsedStart < effectiveEnd - 0.05
+        ? parsedStart
+        : trimStartSec;
+
+    const effectiveHasEdits =
+      effectiveStart > 0.02 ||
+      (effectiveEnd > 0 && sourceDuration > 0 && effectiveEnd < sourceDuration - 0.02) ||
+      cuts.some((c) => c.enabled) ||
+      startImages.some((i) => i.enabled) ||
+      midImages.some((i) => i.enabled) ||
+      endImages.some((i) => i.enabled) ||
+      overlayImages.some((o) => o.enabled) ||
+      introVideos.some((v) => v.enabled) ||
+      outroVideos.some((v) => v.enabled);
+
+    if (!effectiveHasEdits) {
       toast.info('Внесите хотя бы одно изменение (подрезку, вырезку, вставку картинки или видео) перед рендерингом');
       return;
     }
@@ -514,7 +550,11 @@ export function useVideoEditorController({
     setRenderProgress(1);
     setShowInlineConsole(true);
 
-    const ops = buildOperationsPayload();
+    const ops = {
+      ...buildOperationsPayload(),
+      trimStartSec: effectiveStart,
+      trimEndSec: effectiveEnd,
+    };
     appLogger.info('VIDEO-EDITOR', 'Запуск рендеринга видео и автоматического пересчета субтитров...', ops);
 
     try {
@@ -526,6 +566,7 @@ export function useVideoEditorController({
         operations: ops
       });
 
+      preserveResultOnNextReloadRef.current = true;
       setLastRenderResult(result);
       appLogger.info('VIDEO-EDITOR', 'Рендеринг и пересчет субтитров успешно завершены!', {
         newVideoPath: result?.videoPath,
@@ -534,12 +575,25 @@ export function useVideoEditorController({
         subtitleStats: result?.subtitleStats
       });
 
-      await onRefresh();
+      if (isStandaloneEpisodeClient(currentEpisode)) {
+        const updatedStandalone: Episode = {
+          ...currentEpisode,
+          rawPath: result?.videoPath || currentEpisode.rawPath,
+          subPath: result?.subPath || currentEpisode.subPath,
+          originalRawPath: result?.originalRawPath || currentEpisode.originalRawPath || currentEpisode.rawPath,
+          originalSubPath: result?.originalSubPath || currentEpisode.originalSubPath || currentEpisode.subPath,
+          updatedAt: new Date().toISOString()
+        };
+        await emitStandaloneEpisodeUpdate(updatedStandalone, 'video-editor');
+      } else {
+        await onRefresh();
+      }
 
       toast.success(
-        `Видео отрендерено за ${result?.elapsedSec || '0'}с! Субтитры автоматически пересчитаны и перезагружены в серию.`
+        `Видео отрендерено за ${result?.elapsedSec || '0'}с! Субтитры автоматически пересчитаны и перезагружены.`
       );
     } catch (err: any) {
+      preserveResultOnNextReloadRef.current = false;
       appLogger.error('VIDEO-EDITOR', `Ошибка рендеринга видео: ${err?.message || err}`, err);
       toast.error(`Ошибка при рендеринге видео: ${err?.message || String(err)}`);
     } finally {
@@ -555,9 +609,22 @@ export function useVideoEditorController({
     appLogger.info('VIDEO-EDITOR', `Восстановление исходного нетронутого видео и субтитров серии #${currentEpisode.number}...`);
     try {
       const res = await ipcSafe.invoke('video-editor-restore-original', {
-        episodeId: currentEpisode.id
+        episodeId: currentEpisode.id,
+        originalRawPath: currentEpisode.originalRawPath,
+        originalSubPath: currentEpisode.originalSubPath,
+        subPath: currentEpisode.subPath
       });
-      await onRefresh();
+      if (isStandaloneEpisodeClient(currentEpisode)) {
+        const restoredStandalone: Episode = {
+          ...currentEpisode,
+          rawPath: res?.videoPath || currentEpisode.originalRawPath || currentEpisode.rawPath,
+          subPath: res?.subPath || currentEpisode.subPath,
+          updatedAt: new Date().toISOString()
+        };
+        await emitStandaloneEpisodeUpdate(restoredStandalone, 'video-editor');
+      } else {
+        await onRefresh();
+      }
       toast.success('Исходное видео и оригинальные субтитры серии успешно восстановлены!');
       appLogger.info('VIDEO-EDITOR', 'Исходные медиафайлы восстановлены', res);
     } catch (err: any) {

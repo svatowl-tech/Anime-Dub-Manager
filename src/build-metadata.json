@@ -1,5 +1,7 @@
 {
-  "buildDate": "2026-11-22T21:39:32.693Z",
+  "buildDate": "2026-11-30T19:03:43.420Z",
   "commitHash": "unknown",
-  "version": "1.2.0"
+  "version": "1.2.5",
+  "aiEnvDepsHash": "67f6477de6f0a905a6cc25d31bd44153645f2206d277e393607991a2e2daf389",
+  "packageLockHash": "afa580d0577de50c753b8289fe168d65a0659ae8598f3eec515ee45a5b9f93f1"
 }

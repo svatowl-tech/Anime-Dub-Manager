@@ -294,8 +294,38 @@ class MixingManifestRouter {
     }
   }
 
+  isStandaloneEpisode(episode) {
+    if (!episode) return false;
+    return Boolean(
+      episode.projectId === 'standalone' ||
+      String(episode.id || '').startsWith('standalone') ||
+      episode.isStandalone ||
+      episode.standaloneDir ||
+      episode.standaloneSourceDir ||
+      episode.standaloneWorkingDir
+    );
+  }
+
   getEpisodeDir(episode, baseDir = '') {
     if (!episode) return '';
+
+    if (episode.standaloneDir && typeof episode.standaloneDir === 'string') {
+      return episode.standaloneDir;
+    }
+
+    if (this.isStandaloneEpisode(episode)) {
+      if (episode.standaloneSourceDir && typeof episode.standaloneSourceDir === 'string') {
+        return episode.standaloneSourceDir;
+      }
+      const uploadPath = Array.isArray(episode.uploads) ? episode.uploads.find(u => u && u.path)?.path : '';
+      const standaloneRef = episode.rawPath || episode.subPath || uploadPath;
+      if (standaloneRef && typeof standaloneRef === 'string' && path.isAbsolute(standaloneRef)) {
+        return path.dirname(standaloneRef);
+      }
+      const root = this.getBaseRoot(baseDir, episode);
+      return path.join(root, '_standalone_sessions', String(episode.id || 'default'));
+    }
+
     const epNum = episode.number !== undefined ? episode.number : 1;
 
     // 1. Try to derive directly from rawPath or subPath
@@ -359,6 +389,9 @@ class MixingManifestRouter {
   }
 
   getDefaultTargetDir(episode, baseDir = '') {
+    if (episode?.standaloneWorkingDir && typeof episode.standaloneWorkingDir === 'string') {
+      return episode.standaloneWorkingDir;
+    }
     const epDir = this.getEpisodeDir(episode, baseDir);
     // User request:
     // "все данные по работе со звуком сохранялись в папке текущей серии проекта.
@@ -664,7 +697,13 @@ class MixingManifestRouter {
   }
 
   async _refreshManifestFiles(manifest, workingDir, episode) {
-    if (!fsSync.existsSync(workingDir)) return;
+    const isStandalone = this.isStandaloneEpisode(episode);
+    if (!fsSync.existsSync(workingDir)) {
+      if (isStandalone) {
+        await this.ensureDirectory(workingDir).catch(() => {});
+      }
+      if (!fsSync.existsSync(workingDir)) return;
+    }
 
     const isTempOrHiddenFile = (filename) => {
       if (!filename) return true;
@@ -919,13 +958,16 @@ class MixingManifestRouter {
       }
     }
 
-    // Fallback: If no files found on disk yet, but episode has QA uploads, use episode uploads (excluding slice files)
+    // Fallback & Standalone Merge: include episode uploads (e.g. dropped tracks in standalone mode or QA uploads)
     const episodeUploads = (episode?.uploads && episode.uploads.length > 0) ? episode.uploads : [];
-    if (foundDubberTracks.length === 0 && Array.isArray(episodeUploads) && episodeUploads.length > 0) {
+    const shouldMergeUploads = (foundDubberTracks.length === 0 || isStandalone) && Array.isArray(episodeUploads) && episodeUploads.length > 0;
+    if (shouldMergeUploads) {
+      const existingTrackPaths = new Set(foundDubberTracks.map(t => path.resolve(t.path || '')));
       const qaUploads = episodeUploads.filter(u => 
         (u.type === 'DUBBER_FILE' || u.type === 'FIXES') && 
         u.path && 
         fsSync.existsSync(u.path) &&
+        !existingTrackPaths.has(path.resolve(u.path)) &&
         !u.path.toLowerCase().includes('slice') &&
         !(u.fileName || '').toLowerCase().includes('slice')
       );

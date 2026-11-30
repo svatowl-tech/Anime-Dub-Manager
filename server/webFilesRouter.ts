@@ -213,5 +213,85 @@ export function createWebFilesRouter(options: {
     }
   });
 
+  // Download multiple files or an entire output folder as a ZIP archive
+  const handleDownloadZip = async (req: express.Request, res: express.Response) => {
+    try {
+      const { baseDir, allowedRoots } = await resolveStorageRoots();
+      const AdmZip = require('adm-zip');
+      const zip = new AdmZip();
+
+      const bodyPaths = Array.isArray(req.body?.paths) ? req.body.paths : [];
+      const queryPathsRaw = typeof req.query.paths === 'string' ? req.query.paths : '';
+      const queryPaths = queryPathsRaw
+        ? queryPathsRaw.split(',').map((s) => s.trim()).filter(Boolean)
+        : [];
+      const allPaths = [...bodyPaths, ...queryPaths];
+
+      const rawDir = typeof req.body?.dir === 'string'
+        ? req.body.dir.trim()
+        : (typeof req.query.dir === 'string' ? req.query.dir.trim() : '');
+
+      const rawZipName = typeof req.body?.zipName === 'string'
+        ? req.body.zipName.trim()
+        : (typeof req.query.zipName === 'string' ? req.query.zipName.trim() : 'standalone_results.zip');
+      const safeZipName = `${sanitizeFileNamePart(path.basename(rawZipName, '.zip'), 'results')}.zip`;
+
+      let addedCount = 0;
+
+      if (rawDir) {
+        const safeDir = resolveConfinedPath(rawDir, baseDir, allowedRoots);
+        const dirStat = await fs.stat(safeDir);
+        if (!dirStat.isDirectory()) {
+          return res.status(400).json({ success: false, error: 'Указанный путь не является папкой' });
+        }
+        const walkAndAdd = async (curDir: string) => {
+          const entries = await fs.readdir(curDir, { withFileTypes: true });
+          for (const entry of entries) {
+            if (!entry.name || entry.name.startsWith('.tmp_') || entry.name.startsWith('.trash_') || entry.name.startsWith('.temp_')) {
+              continue;
+            }
+            const fullP = path.join(curDir, entry.name);
+            if (entry.isDirectory()) {
+              await walkAndAdd(fullP);
+            } else if (entry.isFile()) {
+              const st = await fs.stat(fullP);
+              if (st.size === 0) continue;
+              const relDir = path.relative(safeDir, curDir).replace(/\\/g, '/');
+              zip.addLocalFile(fullP, relDir === '.' ? '' : relDir);
+              addedCount += 1;
+            }
+          }
+        };
+        await walkAndAdd(safeDir);
+      }
+
+      for (const rawP of allPaths) {
+        if (!rawP || typeof rawP !== 'string') continue;
+        const safeFile = resolveConfinedPath(rawP.trim(), baseDir, allowedRoots);
+        const st = await fs.stat(safeFile);
+        if (st.isFile() && st.size > 0) {
+          zip.addLocalFile(safeFile);
+          addedCount += 1;
+        }
+      }
+
+      if (addedCount === 0) {
+        return res.status(404).json({ success: false, error: 'Нет файлов для упаковки в ZIP' });
+      }
+
+      const zipBuffer = zip.toBuffer();
+      res.setHeader('Content-Type', 'application/zip');
+      res.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(safeZipName)}`);
+      res.setHeader('Content-Length', String(zipBuffer.length));
+      res.send(zipBuffer);
+    } catch (err: any) {
+      res.status(400).json({ success: false, error: err?.message || String(err) });
+    }
+  };
+
+  router.post('/download-zip', handleDownloadZip);
+  router.get('/download-zip', handleDownloadZip);
+
   return router;
 }
+

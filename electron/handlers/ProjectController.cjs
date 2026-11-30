@@ -18,6 +18,10 @@ function registerProjectHandlers(getData, saveData, mainWindow) {
 
     ipcMain.handle(`save-${name}`, wrapIpcHandler(async (event, item) => {
       if (!item || !item.id) throw new Error(`Invalid ${name} data`);
+
+      if (name === 'project' && (item.id === 'standalone' || String(item.id).startsWith('standalone'))) {
+        return await getData(filename);
+      }
       
       const items = await getData(filename);
       const index = items.findIndex((i) => i.id === item.id);

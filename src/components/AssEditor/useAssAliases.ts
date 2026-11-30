@@ -3,6 +3,7 @@ import { Episode, Participant, RoleAssignment } from "../../types";
 import { ipcSafe } from "../../lib/ipcSafe";
 import { latinToCyrillic, polivanovToHepburn } from "../../lib/translit";
 import { toast } from 'sonner';
+import { isStandaloneEpisodeClient } from "../../lib/standalone/standaloneSessionManager";
 
 export interface ConfirmState {
   isOpen: boolean;
@@ -158,7 +159,9 @@ export function useAssAliases({
             characterAliases: JSON.stringify(currentAliases),
             globalMapping: JSON.stringify(gm)
           };
-          await ipcSafe.invoke('save-project', updatedProject);
+          if (!isStandaloneEpisodeClient(currentEpisode)) {
+            await ipcSafe.invoke('save-project', updatedProject);
+          }
           if (currentEpisode.project) {
             currentEpisode.project.characterAliases = updatedProject.characterAliases;
             currentEpisode.project.globalMapping = updatedProject.globalMapping;
@@ -213,8 +216,9 @@ export function useAssAliases({
             });
           }
 
-          try {
-            const freshProj = await ipcSafe.invoke('get-project', currentEpisode.projectId);
+          if (!isStandaloneEpisodeClient(currentEpisode)) {
+            try {
+              const freshProj = await ipcSafe.invoke('get-project', currentEpisode.projectId);
             if (freshProj && Array.isArray(freshProj.episodes)) {
               for (const ep of freshProj.episodes) {
                 if (ep.id === currentEpisode.id) continue;
@@ -256,8 +260,9 @@ export function useAssAliases({
                 }
               }
             }
-          } catch (cascadeErr) {
-            console.warn("Could not cascade alias merge to all project episodes:", cascadeErr);
+            } catch (cascadeErr) {
+              console.warn("Could not cascade alias merge to all project episodes:", cascadeErr);
+            }
           }
 
           if (currentEpisode.subPath) {

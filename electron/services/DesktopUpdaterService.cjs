@@ -1,8 +1,10 @@
 const path = require('path');
 const fs = require('fs');
+const { spawn } = require('child_process');
 const axios = require('axios');
 const log = require('electron-log');
 const { autoUpdater } = require('electron-updater');
+const { shell } = require('electron');
 const EnvironmentManager = require('./EnvironmentManager.cjs');
 
 const GITHUB_OWNER = 'svatowl-tech';
@@ -13,6 +15,8 @@ class DesktopUpdaterService {
     this._app = null;
     this._getMainWindow = () => null;
     this._initialized = false;
+    this._manualInstallerPath = null;
+    this._suppressNextUpdaterError = false;
     this._state = {
       mode: 'desktop',
       status: 'idle',
@@ -60,6 +64,233 @@ class DesktopUpdaterService {
     this._broadcast();
   }
 
+  _normalizeAssetName(name = '') {
+    return String(name || '')
+      .toLowerCase()
+      .replace(/[._\s-]+/g, '-');
+  }
+
+  _pickPlatformReleaseAsset(assets = [], platform = process.platform, arch = process.arch) {
+    const list = Array.isArray(assets) ? assets.filter((a) => a && a.name && a.browser_download_url) : [];
+    if (list.length === 0) return null;
+
+    if (platform === 'win32') {
+      const exeAssets = list.filter((a) => a.name.toLowerCase().endsWith('.exe'));
+      const setupExe = exeAssets.find((a) => {
+        const norm = this._normalizeAssetName(a.name);
+        return norm.includes('setup') && !norm.includes('portable');
+      });
+      if (setupExe) return setupExe;
+      const nonPortable = exeAssets.find((a) => !this._normalizeAssetName(a.name).includes('portable'));
+      return nonPortable || exeAssets[0] || null;
+    }
+
+    if (platform === 'darwin') {
+      const isArm = arch === 'arm64';
+      const macAssets = list.filter((a) => {
+        const lower = a.name.toLowerCase();
+        return lower.endsWith('.zip') || lower.endsWith('.dmg');
+      });
+      const matchArch = (a) => {
+        const norm = this._normalizeAssetName(a.name);
+        if (isArm) return norm.includes('arm64');
+        return !norm.includes('arm64');
+      };
+      const exactDmg = macAssets.find((a) => a.name.toLowerCase().endsWith('.dmg') && matchArch(a));
+      if (exactDmg) return exactDmg;
+      const exactZip = macAssets.find((a) => a.name.toLowerCase().endsWith('.zip') && !this._normalizeAssetName(a.name).includes('server') && matchArch(a));
+      if (exactZip) return exactZip;
+      return macAssets.find((a) => !this._normalizeAssetName(a.name).includes('server')) || null;
+    }
+
+    if (platform === 'linux') {
+      const isArm = arch === 'arm64';
+      const linuxAssets = list.filter((a) => {
+        const lower = a.name.toLowerCase();
+        return lower.endsWith('.appimage') || lower.endsWith('.deb');
+      });
+      const matchArch = (a) => {
+        const norm = this._normalizeAssetName(a.name);
+        if (isArm) return norm.includes('arm64') || norm.includes('aarch64');
+        return !norm.includes('arm64') && !norm.includes('aarch64');
+      };
+      return (
+        linuxAssets.find((a) => a.name.toLowerCase().endsWith('.appimage') && matchArch(a)) ||
+        linuxAssets.find((a) => a.name.toLowerCase().endsWith('.deb') && matchArch(a)) ||
+        linuxAssets[0] ||
+        null
+      );
+    }
+
+    return null;
+  }
+
+  _isRecoverableDownloadError(err) {
+    const msg = String(err?.message || err || '').toLowerCase();
+    return (
+      msg.includes('404') ||
+      msg.includes('cannot download') ||
+      msg.includes('http error') ||
+      msg.includes('not found')
+    );
+  }
+
+  async _downloadGithubAssetFallback() {
+    const version = this._state.availableVersion;
+    const apiBase = `https://api.github.com/repos/${GITHUB_OWNER}/${GITHUB_REPO}/releases`;
+    const candidateUrls = version
+      ? [`${apiBase}/tags/v${String(version).replace(/^v/i, '')}`, `${apiBase}/latest`]
+      : [`${apiBase}/latest`];
+
+    let releaseData = null;
+    for (const apiUrl of candidateUrls) {
+      try {
+        const res = await axios.get(apiUrl, {
+          timeout: 15000,
+          headers: {
+            Accept: 'application/vnd.github+json',
+            'User-Agent': 'AnimeDubManager-Desktop',
+          },
+        });
+        if (res?.data && Array.isArray(res.data.assets) && res.data.assets.length > 0) {
+          releaseData = res.data;
+          break;
+        }
+      } catch {}
+    }
+
+    if (!releaseData) {
+      throw new Error('Не удалось получить список файлов релиза с GitHub Releases');
+    }
+
+    const asset = this._pickPlatformReleaseAsset(releaseData.assets);
+    if (!asset) {
+      throw new Error(`В релизе ${releaseData.tag_name || ''} не найден установочный файл для платформы ${process.platform}/${process.arch}`);
+    }
+
+    const tempRoot = this._app?.getPath ? this._app.getPath('temp') : process.cwd();
+    const downloadDir = path.join(tempRoot, 'adm-updates');
+    await fs.promises.mkdir(downloadDir, { recursive: true });
+    const destPath = path.join(downloadDir, asset.name);
+    if (fs.existsSync(destPath)) {
+      await fs.promises.rm(destPath, { force: true }).catch(() => {});
+    }
+
+    log.info(`[DesktopUpdater] Fallback downloading ${asset.name} from ${asset.browser_download_url}`);
+    this._setState({
+      status: 'downloading',
+      downloadPercent: 0,
+      transferredBytes: 0,
+      totalBytes: Number(asset.size || 0),
+      error: null,
+    });
+
+    const response = await axios({
+      method: 'GET',
+      url: asset.browser_download_url,
+      responseType: 'stream',
+      maxRedirects: 8,
+      timeout: 60000,
+      headers: {
+        'User-Agent': 'AnimeDubManager-Desktop',
+      },
+    });
+
+    const totalBytes = parseInt(response.headers['content-length'], 10) || Number(asset.size || 0);
+    let transferredBytes = 0;
+    let lastEmitAt = 0;
+    let lastBytesAt = 0;
+    let lastCheckTime = Date.now();
+    const writer = fs.createWriteStream(destPath);
+
+    try {
+      await new Promise((resolve, reject) => {
+        response.data.on('data', (chunk) => {
+          transferredBytes += chunk.length;
+          const now = Date.now();
+          if (now - lastEmitAt < 200 && (!totalBytes || transferredBytes < totalBytes)) return;
+          const dt = Math.max(0.1, (now - lastCheckTime) / 1000);
+          const bps = Math.round((transferredBytes - lastBytesAt) / dt);
+          lastEmitAt = now;
+          lastCheckTime = now;
+          lastBytesAt = transferredBytes;
+
+          const downloadPercent = totalBytes > 0 ? Math.min(99, Math.round((transferredBytes / totalBytes) * 100)) : 0;
+          this._setState({
+            status: 'downloading',
+            downloadPercent,
+            bytesPerSecond: bps,
+            transferredBytes,
+            totalBytes,
+            error: null,
+          });
+        });
+
+        response.data.pipe(writer);
+        writer.on('finish', resolve);
+        writer.on('error', reject);
+        response.data.on('error', reject);
+      });
+    } catch (dlErr) {
+      await fs.promises.rm(destPath, { force: true }).catch(() => {});
+      throw dlErr;
+    }
+
+    if (process.platform === 'linux' && asset.name.toLowerCase().endsWith('.appimage')) {
+      try {
+        await fs.promises.chmod(destPath, 0o755);
+      } catch {}
+    }
+
+    this._manualInstallerPath = destPath;
+    const resolvedVersion =
+      String(releaseData.tag_name || '').replace(/^v/i, '') || this._state.availableVersion;
+
+    this._setState({
+      status: 'downloaded',
+      availableVersion: resolvedVersion,
+      downloadPercent: 100,
+      transferredBytes: totalBytes || transferredBytes,
+      totalBytes: totalBytes || transferredBytes,
+      error: null,
+    });
+
+    const win = this._getMainWindow?.();
+    if (win && !win.isDestroyed()) {
+      win.webContents.send('update-downloaded', {
+        version: resolvedVersion,
+        downloadedFile: destPath,
+      });
+    }
+
+    return destPath;
+  }
+
+  async _launchManualInstallerAndQuit() {
+    const installerPath = this._manualInstallerPath;
+    if (!installerPath || !fs.existsSync(installerPath)) {
+      autoUpdater.quitAndInstall(false, true);
+      return;
+    }
+
+    if (process.platform === 'win32') {
+      const child = spawn(installerPath, [], {
+        detached: true,
+        stdio: 'ignore',
+        windowsHide: false,
+      });
+      child.unref();
+    } else {
+      await shell.openPath(installerPath);
+    }
+
+    setTimeout(() => {
+      try {
+        this._app?.quit?.();
+      } catch {}
+    }, 300);
+  }
+
   init({ app, getMainWindow, safeHandle }) {
     if (this._initialized) return;
     this._initialized = true;
@@ -102,6 +333,7 @@ class DesktopUpdaterService {
           ? info.releaseNotes
           : null;
 
+      this._manualInstallerPath = null;
       this._setState({
         status: 'available',
         availableVersion: info?.version || null,
@@ -141,10 +373,12 @@ class DesktopUpdaterService {
 
     autoUpdater.on('update-downloaded', (info) => {
       log.info('[DesktopUpdater] Update downloaded and ready to install.');
+      this._manualInstallerPath = null;
       this._setState({
         status: 'downloaded',
         availableVersion: info?.version || this._state.availableVersion,
         downloadPercent: 100,
+        error: null,
       });
       const win = this._getMainWindow?.();
       if (win && !win.isDestroyed()) {
@@ -154,6 +388,10 @@ class DesktopUpdaterService {
 
     autoUpdater.on('error', (err) => {
       const msg = err?.message || String(err);
+      if (this._suppressNextUpdaterError && this._isRecoverableDownloadError(err)) {
+        log.warn('[DesktopUpdater] Suppressing recoverable autoUpdater error prior to GitHub asset fallback:', msg);
+        return;
+      }
       log.error('[DesktopUpdater] Error:', msg);
       this._setState({
         status: 'error',
@@ -187,18 +425,41 @@ class DesktopUpdaterService {
         if (!this._app?.isPackaged) {
           throw new Error('Автозагрузка бинарного установщика доступна только в собранном desktop-приложении');
         }
+        this._manualInstallerPath = null;
         this._setState({ status: 'downloading', downloadPercent: 0, error: null });
-        await autoUpdater.downloadUpdate();
+        this._suppressNextUpdaterError = true;
+        try {
+          await autoUpdater.downloadUpdate();
+        } catch (err) {
+          if (!this._isRecoverableDownloadError(err)) {
+            this._suppressNextUpdaterError = false;
+            throw err;
+          }
+          log.warn('[DesktopUpdater] electron-updater 404/HTTP mismatch, falling back to GitHub Release asset search:', err?.message || err);
+          try {
+            await this._downloadGithubAssetFallback();
+          } catch (fallbackErr) {
+            const fallbackMsg = fallbackErr?.message || String(fallbackErr);
+            this._setState({
+              status: 'error',
+              error: fallbackMsg,
+              checkedAt: new Date().toISOString(),
+            });
+            throw fallbackErr;
+          }
+        } finally {
+          this._suppressNextUpdaterError = false;
+        }
         return { success: true, state: { ...this._state } };
       });
 
       safeHandle('app-install-update', async () => {
-        autoUpdater.quitAndInstall(false, true);
+        await this._launchManualInstallerAndQuit();
         return { success: true };
       });
 
       safeHandle('install-update', async () => {
-        autoUpdater.quitAndInstall(false, true);
+        await this._launchManualInstallerAndQuit();
         return { success: true };
       });
     }

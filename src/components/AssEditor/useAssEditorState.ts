@@ -6,6 +6,7 @@ import { SIGN_KEYWORDS } from "../../constants";
 import { toast } from 'sonner';
 import { useModuleLogs } from "../../hooks/useModuleLogs";
 import { useAssAliases, ConfirmState } from "./useAssAliases";
+import { emitStandaloneEpisodeUpdate, isStandaloneEpisodeClient } from "../../lib/standalone/standaloneSessionManager";
 
 export interface AssLine {
   id: string;
@@ -94,10 +95,17 @@ export function useAssEditorState(
 
       const updatedEpisode = {
         ...currentEpisode,
-        assignments: cleanAssignments
+        assignments: cleanAssignments,
+        updatedAt: new Date().toISOString()
       };
 
       currentEpisode.assignments = cleanAssignments;
+
+      if (isStandaloneEpisodeClient(currentEpisode)) {
+        await emitStandaloneEpisodeUpdate(updatedEpisode, 'subtitles');
+        return;
+      }
+
       await ipcSafe.invoke('save-episode', updatedEpisode);
 
       if (currentEpisode.projectId && currentEpisode.project) {
@@ -519,11 +527,16 @@ export function useAssEditorState(
     try {
       const updatedEpisode = {
         ...currentEpisode,
-        status: "RECORDING" as const
+        status: "RECORDING" as const,
+        updatedAt: new Date().toISOString()
       };
-      await ipcSafe.invoke('save-episode', updatedEpisode);
+      if (isStandaloneEpisodeClient(currentEpisode)) {
+        await emitStandaloneEpisodeUpdate(updatedEpisode, 'subtitles');
+      } else {
+        await ipcSafe.invoke('save-episode', updatedEpisode);
+        onRefresh();
+      }
       setStatus("Статус обновлен! Теперь можно приступать к записи.");
-      onRefresh();
     } catch (error) {
       console.error("Status update error:", error);
       setStatus("Ошибка при обновлении статуса.");

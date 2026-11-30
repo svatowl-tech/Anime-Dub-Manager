@@ -6,6 +6,7 @@ import { getSharedAudioContext } from '../../lib/qa/sharedAudioContext';
 import { NormalizationMetrics } from '../../lib/qa/audioNormalizer';
 import { prepareQATracksForTiming } from '../../lib/qaTimingHelper';
 import { loadTimingProjectForEpisode, applyTimingPassportToClips, TimingProjectData } from '../../lib/qa/timingSyncService';
+import { isStandaloneEpisodeClient } from '../../lib/standalone/standaloneSessionManager';
 import { TimingSettings } from '../TimingSettingsModal';
 import { AudioClip, VoiceCollisionMarker, IntentionalOverlapMoment, TimingIssue, MissingSubtitleMarker, NoiseCalibration, OriginalStemsState } from './timing.types';
 import { parseTimeToSeconds, getPlayableAudioUrl } from './timing.utils';
@@ -564,9 +565,15 @@ export function useTimingEpisodeLoader({
     }
   }, [currentEpisode, addLog, updateProcess, clearProcess]);
 
+  const isStandalone = isStandaloneEpisodeClient(currentEpisode);
   useEffect(() => {
     loadEpisodeData();
-  }, [currentEpisode?.id]);
+  }, [
+    currentEpisode?.id,
+    isStandalone ? currentEpisode?.rawPath : '',
+    isStandalone ? currentEpisode?.subPath : '',
+    isStandalone ? (currentEpisode?.uploads?.length || 0) : 0
+  ]);
 
   return {
     loadEpisodeData

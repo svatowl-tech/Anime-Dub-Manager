@@ -85,7 +85,7 @@ export function VideoEditorPlayerAndTimelineView({
               onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
               onLoadedMetadata={(e) => {
                 const dur = e.currentTarget.duration;
-                if (dur && !isNaN(dur) && dur > 0) {
+                if (dur && !isNaN(dur) && dur > 0 && sourceDuration <= 0) {
                   setSourceDuration(dur);
                   if (trimEndSec === 0 || trimEndSec > dur) {
                     setTrimEndSec(dur);

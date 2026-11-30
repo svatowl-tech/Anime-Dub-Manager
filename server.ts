@@ -158,6 +158,7 @@ async function startServer() {
   const MixingController = require('./electron/handlers/MixingController.cjs');
   const EnvironmentController = require('./electron/handlers/EnvironmentController.cjs');
   const QAActingController = require('./electron/handlers/QAActingController.cjs');
+  const StandaloneController = require('./electron/handlers/StandaloneController.cjs');
   const { handleWebProxyRequest, handleWebProxyAgentRequest } = require('./electron/services/webProxyService.cjs');
 
   const getMainWindow = () => ({
@@ -220,6 +221,7 @@ async function startServer() {
   MixingController.registerMixingHandlers(getData, getMainWindow);
   EnvironmentController.registerEnvironmentHandlers();
   QAActingController.registerQAActingHandlers(getData, saveData, getMainWindow);
+  StandaloneController.registerStandaloneHandlers(getData, saveData, getMainWindow);
 
   const getTelegramService = () => TelegramController.getTelegramService(getData, saveData, runtimeConfig.dataDir);
 

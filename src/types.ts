@@ -116,6 +116,7 @@ declare global {
       invoke: (channel: string, ...args: unknown[]) => Promise<unknown>;
       send: (channel: string, ...args: unknown[]) => void;
       on: (channel: string, callback: (...args: any[]) => void) => () => void;
+      getPathForFile?: (file: File) => string;
     };
   }
 }
@@ -155,6 +156,13 @@ export interface Episode {
   statusHistory?: { status: EpisodeStatus; timestamp: string }[];
   createdAt: string;
   updatedAt: string;
+  isStandalone?: boolean;
+  standaloneMode?: StandaloneTabMode;
+  standaloneDir?: string;
+  standaloneSourceDir?: string;
+  standaloneWorkingDir?: string;
+  standaloneSessionDir?: string;
+  standaloneImagePaths?: string[];
 }
 
 export interface RoleAssignment {
@@ -182,6 +190,10 @@ export interface UploadedFile {
   uploadedById: string;
   uploadedBy?: Participant;
   dubberId?: string;
+  dubberNick?: string;
+  dubberName?: string;
+  name?: string;
+  fileName?: string;
   isFix?: boolean;
   targetTrackId?: string;
   role?: string; // e.g. "SOUND_ENGINEER"
@@ -458,4 +470,55 @@ export interface MixingManifest {
   modulesState: Record<string, MixingModuleState>;
   finalVideo: MixingFileItem | null;
 }
+
+export type StandaloneTabMode =
+  | 'mixing'
+  | 'cover'
+  | 'timing'
+  | 'qa'
+  | 'subtitles'
+  | 'video-editor';
+
+export interface ParsedTrackCandidate {
+  id: string;
+  fileName: string;
+  path: string;
+  size: number;
+  dubberNick: string;
+  characterName: string;
+  isFix: boolean;
+  trackNumber: number;
+  matchedCharacter: boolean;
+  matchedParticipantId?: string;
+  confidence: 'exact' | 'heuristic' | 'fallback';
+}
+
+export interface StandaloneSessionRecord {
+  id: string;
+  mode: StandaloneTabMode;
+  title: string;
+  sourceDir?: string;
+  workingDir?: string;
+  sessionDir?: string;
+  isServerSession?: boolean;
+  filesCount?: number;
+  hasVideo?: boolean;
+  hasSubtitles?: boolean;
+  audioCount?: number;
+  createdAt: string;
+  updatedAt: string;
+  episode: Episode;
+}
+
+export interface StandaloneOutputFile {
+  name: string;
+  path: string;
+  relativePath: string;
+  size: number;
+  mtime: string;
+  mtimeMs?: number;
+  ext: string;
+  category: 'final_video' | 'cover' | 'subtitles' | 'report' | 'step_audio' | 'video' | 'source' | 'other';
+}
+
 

@@ -245,8 +245,9 @@ function buildTimelinePlan(sourceDurationSec, operations = {}) {
   // 3. Process mid-video image inserts (split kept segments if an image is inserted inside a kept segment)
   const midImages = (Array.isArray(operations.midImages) ? operations.midImages : [])
     .filter((img) => img && img.filePath && img.enabled !== false && Number(img.durationSec) > 0)
-    .map((img) => ({
+    .map((img, idx) => ({
       ...img,
+      id: img.id || `mid_img_${idx}`,
       filePath: normalizeLocalMediaPath(img.filePath),
       insertAtOriginalSec: Math.max(0, Math.min(D, Number(img.insertAtOriginalSec) || 0)),
       durationSec: Math.max(0.1, Number(img.durationSec) || 3)
@@ -749,30 +750,95 @@ function runFfmpegArgs(args, expectedDurationSec, onProgress, sendLog, stepLabel
 }
 
 /**
+ * Renders a single source-slice frame-accurately so start trims, mid-cuts, and concat boundaries match subtitle timings cleanly.
+ */
+async function renderAccurateSourceSlice(sourcePath, slice, sourceInfo, outputPath, onProgress, sendLog) {
+  const dur = Math.max(0.05, Number(slice.durationSec) || Math.max(0.05, slice.origEnd - slice.origStart));
+  const W = sourceInfo.width || 1920;
+  const H = sourceInfo.height || 1080;
+  const fpsStr = sourceInfo.fpsStr || '24';
+  const vEncoder = sourceInfo.videoCodec === 'hevc' ? 'libx265' : 'libx264';
+  const targetChLayout = getStandardChannelLayout(sourceInfo.channels || 2);
+
+  const args = ['-y'];
+  if (slice.origStart > 0.005) {
+    args.push('-ss', slice.origStart.toFixed(3));
+  }
+  args.push('-i', sourcePath, '-t', dur.toFixed(3));
+
+  const vf = `setpts=PTS-STARTPTS,scale=${W}:${H}:force_original_aspect_ratio=decrease,pad=${W}:${H}:(ow-iw)/2:(oh-ih)/2:black,setsar=1,fps=${fpsStr},format=yuv420p`;
+
+  args.push(
+    '-map',
+    '0:v:0',
+    '-vf',
+    vf,
+    '-r',
+    fpsStr,
+    '-c:v',
+    vEncoder,
+    '-crf',
+    '16',
+    '-preset',
+    'veryfast'
+  );
+
+  if (sourceInfo.hasAudio) {
+    const aCodec = sourceInfo.audioCodec === 'flac' ? 'flac' : sourceInfo.audioCodec === 'mp3' ? 'libmp3lame' : 'aac';
+    args.push(
+      '-map',
+      '0:a:0?',
+      '-af',
+      `asetpts=PTS-STARTPTS,aresample=async=1:first_pts=0,aformat=channel_layouts=${targetChLayout}`,
+      '-c:a',
+      aCodec,
+      '-ar',
+      String(sourceInfo.sampleRate || 48000)
+    );
+    if (aCodec === 'aac') {
+      args.push('-b:a', '192k');
+    }
+  } else {
+    args.push('-an');
+  }
+
+  if (path.extname(outputPath).toLowerCase() === '.mp4') {
+    args.push('-movflags', '+faststart');
+  }
+  args.push(outputPath);
+
+  await runFfmpegArgs(
+    args,
+    dur,
+    onProgress,
+    sendLog,
+    `Точная нарезка участка [${formatReadableTime(slice.origStart)} - ${formatReadableTime(slice.origEnd)}]`
+  );
+}
+
+/**
  * Renders a single source-slice WITH overlay images applied on top of the video.
- * Keeps audio stream copied (-c:a copy) and uses visually lossless fast encoding for video.
+ * Encodes video and audio accurately so timeline timestamps match subtitles.
  */
 async function renderOverlaidSourceSlice(sourcePath, slice, sourceInfo, outputPath, onProgress, sendLog) {
-  const args = [
-    '-y',
-    '-ss',
-    slice.origStart.toFixed(3),
-    '-to',
-    slice.origEnd.toFixed(3),
-    '-i',
-    sourcePath
-  ];
+  const dur = Math.max(0.05, Number(slice.durationSec) || Math.max(0.05, slice.origEnd - slice.origStart));
+  const args = ['-y'];
+  if (slice.origStart > 0.005) {
+    args.push('-ss', slice.origStart.toFixed(3));
+  }
+  args.push('-i', sourcePath, '-t', dur.toFixed(3));
 
   // Add each overlay image as an input
   for (const ov of slice.overlays) {
-    args.push('-loop', '1', '-t', slice.durationSec.toFixed(3), '-i', ov.filePath);
+    args.push('-loop', '1', '-t', dur.toFixed(3), '-i', ov.filePath);
   }
 
   // Build filter_complex chain
-  const filterParts = [];
-  let lastVideoLabel = '0:v:0';
+  const filterParts = ['[0:v:0]setpts=PTS-STARTPTS[vbase]'];
+  let lastVideoLabel = 'vbase';
   const W = sourceInfo.width || 1920;
   const H = sourceInfo.height || 1080;
+  const fpsStr = sourceInfo.fpsStr || '24';
 
   for (let i = 0; i < slice.overlays.length; i++) {
     const ov = slice.overlays[i];
@@ -801,33 +867,48 @@ async function renderOverlaidSourceSlice(sourcePath, slice, sourceInfo, outputPa
     lastVideoLabel = outLabel;
   }
 
-  filterParts.push(`[${lastVideoLabel}]format=${sourceInfo.pixFmt || 'yuv420p'}[vfinal]`);
+  filterParts.push(`[${lastVideoLabel}]setsar=1,fps=${fpsStr},format=yuv420p[vfinal]`);
 
   args.push(
     '-filter_complex',
     filterParts.join(';'),
     '-map',
     '[vfinal]',
-    '-map',
-    '0:a?',
+    '-r',
+    fpsStr,
     '-c:v',
     sourceInfo.videoCodec === 'hevc' ? 'libx265' : 'libx264',
     '-crf',
     '16',
     '-preset',
-    'veryfast',
-    '-r',
-    sourceInfo.fpsStr || '24',
-    '-c:a',
-    'copy',
-    '-avoid_negative_ts',
-    'make_zero',
-    outputPath
+    'veryfast'
   );
+
+  if (sourceInfo.hasAudio) {
+    const targetChLayout = getStandardChannelLayout(sourceInfo.channels || 2);
+    const aCodec = sourceInfo.audioCodec === 'flac' ? 'flac' : sourceInfo.audioCodec === 'mp3' ? 'libmp3lame' : 'aac';
+    args.push(
+      '-map',
+      '0:a:0?',
+      '-af',
+      `asetpts=PTS-STARTPTS,aresample=async=1:first_pts=0,aformat=channel_layouts=${targetChLayout}`,
+      '-c:a',
+      aCodec,
+      '-ar',
+      String(sourceInfo.sampleRate || 48000)
+    );
+    if (aCodec === 'aac') {
+      args.push('-b:a', '192k');
+    }
+  } else {
+    args.push('-an');
+  }
+
+  args.push(outputPath);
 
   await runFfmpegArgs(
     args,
-    slice.durationSec,
+    dur,
     onProgress,
     sendLog,
     `Наложение картинки на участок [${formatReadableTime(slice.origStart)} - ${formatReadableTime(slice.origEnd)}]`
@@ -880,7 +961,7 @@ async function renderImageClipSegment(imageBlock, sourceInfo, outputPath, onProg
 
   const vf = `scale=${W}:${H}:force_original_aspect_ratio=decrease,pad=${W}:${H}:(ow-iw)/2:(oh-ih)/2:black,setsar=1,fps=${fpsStr},format=yuv420p`;
 
-  args.push('-vf', vf, '-c:v', vEncoder, '-crf', '16', '-preset', 'veryfast');
+  args.push('-vf', vf, '-r', fpsStr, '-c:v', vEncoder, '-crf', '16', '-preset', 'veryfast');
 
   if (sourceInfo.hasAudio) {
     const aCodec = sourceInfo.audioCodec === 'flac' ? 'flac' : sourceInfo.audioCodec === 'mp3' ? 'libmp3lame' : 'aac';
@@ -890,13 +971,16 @@ async function renderImageClipSegment(imageBlock, sourceInfo, outputPath, onProg
       '-map',
       '1:a:0',
       '-af',
-      `aformat=channel_layouts=${targetChLayout}`,
+      `asetpts=PTS-STARTPTS,aformat=channel_layouts=${targetChLayout}`,
       '-c:a',
       aCodec,
       '-ar',
-      String(sourceInfo.sampleRate || 48000),
-      '-shortest'
+      String(sourceInfo.sampleRate || 48000)
     );
+    if (aCodec === 'aac') {
+      args.push('-b:a', '192k');
+    }
+    args.push('-shortest');
   } else {
     args.push('-an');
   }
@@ -916,17 +1000,19 @@ async function renderImageClipSegment(imageBlock, sourceInfo, outputPath, onProg
  * Prepares an external video segment (intro/outro) to match the main video's stream parameters.
  * Uses direct stream copy if parameters already match, otherwise normalizes to match main video.
  */
-async function renderExternalVideoSegment(extBlock, sourceInfo, outputPath, onProgress, sendLog) {
+async function renderExternalVideoSegment(extBlock, sourceInfo, outputPath, onProgress, sendLog, forceNormalize = false) {
   const extInfo = await probeMediaFile(extBlock.filePath);
   const dur = Math.max(0.1, Number(extBlock.durationSec) || extInfo.durationSec || 1);
 
   const sameVideo =
+    !forceNormalize &&
     extInfo.videoCodec === sourceInfo.videoCodec &&
     extInfo.width === sourceInfo.width &&
     extInfo.height === sourceInfo.height &&
     Math.abs(extInfo.fps - sourceInfo.fps) < 0.05;
 
   const sameAudio =
+    !forceNormalize &&
     extInfo.hasAudio === sourceInfo.hasAudio &&
     (!sourceInfo.hasAudio ||
       (extInfo.audioCodec === sourceInfo.audioCodec &&
@@ -965,7 +1051,7 @@ async function renderExternalVideoSegment(extBlock, sourceInfo, outputPath, onPr
   const H = sourceInfo.height || 1080;
   const fpsStr = sourceInfo.fpsStr || '24';
   const vEncoder = sourceInfo.videoCodec === 'hevc' ? 'libx265' : 'libx264';
-  const vf = `scale=${W}:${H}:force_original_aspect_ratio=decrease,pad=${W}:${H}:(ow-iw)/2:(oh-ih)/2:black,setsar=1,fps=${fpsStr},format=yuv420p`;
+  const vf = `setpts=PTS-STARTPTS,scale=${W}:${H}:force_original_aspect_ratio=decrease,pad=${W}:${H}:(ow-iw)/2:(oh-ih)/2:black,setsar=1,fps=${fpsStr},format=yuv420p`;
 
   const args = ['-y', '-i', extBlock.filePath];
 
@@ -982,7 +1068,7 @@ async function renderExternalVideoSegment(extBlock, sourceInfo, outputPath, onPr
     );
   }
 
-  args.push('-vf', vf, '-c:v', vEncoder, '-crf', '16', '-preset', 'veryfast');
+  args.push('-vf', vf, '-r', fpsStr, '-c:v', vEncoder, '-crf', '16', '-preset', 'veryfast');
 
   if (sourceInfo.hasAudio) {
     const aCodec = sourceInfo.audioCodec === 'flac' ? 'flac' : sourceInfo.audioCodec === 'mp3' ? 'libmp3lame' : 'aac';
@@ -993,12 +1079,15 @@ async function renderExternalVideoSegment(extBlock, sourceInfo, outputPath, onPr
         '-map',
         '0:a:0',
         '-af',
-        `aformat=channel_layouts=${targetChLayout}`,
+        `asetpts=PTS-STARTPTS,aresample=async=1:first_pts=0,aformat=channel_layouts=${targetChLayout}`,
         '-c:a',
         aCodec,
         '-ar',
         String(sourceInfo.sampleRate || 48000)
       );
+      if (aCodec === 'aac') {
+        args.push('-b:a', '192k');
+      }
     } else {
       args.push(
         '-map',
@@ -1006,13 +1095,16 @@ async function renderExternalVideoSegment(extBlock, sourceInfo, outputPath, onPr
         '-map',
         '1:a:0',
         '-af',
-        `aformat=channel_layouts=${targetChLayout}`,
+        `asetpts=PTS-STARTPTS,aformat=channel_layouts=${targetChLayout}`,
         '-c:a',
         aCodec,
         '-ar',
-        String(sourceInfo.sampleRate || 48000),
-        '-shortest'
+        String(sourceInfo.sampleRate || 48000)
       );
+      if (aCodec === 'aac') {
+        args.push('-b:a', '192k');
+      }
+      args.push('-shortest');
     }
   } else {
     args.push('-an');
@@ -1088,7 +1180,8 @@ async function renderEditedVideo(payload, getData, saveData, onProgress = () => 
 
   const cleanSubPath = subPath ? normalizeLocalMediaPath(subPath) : (episodeObj?.subPath ? normalizeLocalMediaPath(episodeObj.subPath) : '');
   if (cleanSubPath && fsSync.existsSync(cleanSubPath)) {
-    const backupSubFile = path.join(targetEpisodeDir, 'subtitles_original_backup.ass');
+    const subBackupExt = cleanSubPath.toLowerCase().endsWith('.srt') ? '.srt' : '.ass';
+    const backupSubFile = path.join(targetEpisodeDir, `subtitles_original_backup${subBackupExt}`);
     if (!fsSync.existsSync(backupSubFile)) {
       await fs.copyFile(cleanSubPath, backupSubFile);
       sendLog('info', `[VIDEO-EDITOR] Создана резервная копия исходных субтитров: ${backupSubFile}`);
@@ -1107,38 +1200,54 @@ async function renderEditedVideo(payload, getData, saveData, onProgress = () => 
   const hasOverlays = plan.sourceSlices.some((s) => s.overlays && s.overlays.length > 0);
 
   try {
-    // FAST PATH 1: Single source-slice, no inserts, no overlays -> single -c copy command!
+    // FAST PATH 1: Single source-slice starting at 0 (end-trim only), no inserts, no overlays -> exact -c copy!
     if (!hasInsertedClips && !hasOverlays && plan.sourceSlices.length === 1) {
       const slice = plan.sourceSlices[0];
-      sendLog(
-        'info',
-        `[VIDEO-EDITOR] Режим: Быстрое прямое копирование потоков (-c copy) одного участка [${formatReadableTime(slice.origStart)} -> ${formatReadableTime(slice.origEnd)}]`
-      );
-      const args = [
-        '-y',
-        '-ss',
-        slice.origStart.toFixed(3),
-        '-to',
-        slice.origEnd.toFixed(3),
-        '-i',
-        cleanSourceVideoPath,
-        '-map',
-        '0:v:0',
-        '-map',
-        '0:a?',
-        '-c',
-        'copy',
-        '-avoid_negative_ts',
-        'make_zero'
-      ];
-      if (outExt === '.mp4') {
-        args.push('-movflags', '+faststart');
-      }
-      args.push(finalVideoPath);
+      if (slice.origStart <= 0.02) {
+        sendLog(
+          'info',
+          `[VIDEO-EDITOR] Режим: Быстрое прямое копирование (-c copy) от начала до ${formatReadableTime(slice.origEnd)} (субтитры не сдвигаются)`
+        );
+        const args = [
+          '-y',
+          '-ss',
+          '0',
+          '-i',
+          cleanSourceVideoPath,
+          '-t',
+          slice.origEnd.toFixed(3),
+          '-map',
+          '0:v:0',
+          '-map',
+          '0:a?',
+          '-c',
+          'copy',
+          '-avoid_negative_ts',
+          'make_zero'
+        ];
+        if (outExt === '.mp4') {
+          args.push('-movflags', '+faststart');
+        }
+        args.push(finalVideoPath);
 
-      await runFfmpegArgs(args, slice.durationSec, onProgress, sendLog, 'Прямое копирование (-c copy)');
+        await runFfmpegArgs(args, slice.durationSec, onProgress, sendLog, 'Прямое копирование (-c copy)');
+      } else {
+        // Start trim (> 0s) MUST NOT use -c copy because FFmpeg snaps -ss to keyframe and desyncs subtitles!
+        sendLog(
+          'info',
+          `[VIDEO-EDITOR] Режим: Покадровая точная подрезка начала [${formatReadableTime(slice.origStart)} -> ${formatReadableTime(slice.origEnd)}] для идеальной синхронизации субтитров`
+        );
+        await renderAccurateSourceSlice(
+          cleanSourceVideoPath,
+          slice,
+          sourceInfo,
+          finalVideoPath,
+          onProgress,
+          sendLog
+        );
+      }
     } else {
-      // MULTI-SEGMENT PATH: Create each block in tempWorkDir, then concatenate via -c copy!
+      // MULTI-SEGMENT PATH: Create each block with uniform encoding in tempWorkDir, measure exact rendered offsets, then concatenate!
       await fs.mkdir(tempWorkDir, { recursive: true });
       const segmentFiles = [];
       const totalBlocks = plan.blocks.length;
@@ -1170,32 +1279,15 @@ async function renderEditedVideo(payload, getData, saveData, onProgress = () => 
           } else {
             sendLog(
               'info',
-              `[VIDEO-EDITOR] Сегмент #${bIdx + 1}/${totalBlocks}: Прямое копирование (-c copy) участка [${formatReadableTime(block.origStart)} - ${formatReadableTime(block.origEnd)}]`
+              `[VIDEO-EDITOR] Сегмент #${bIdx + 1}/${totalBlocks}: Точная нарезка участка [${formatReadableTime(block.origStart)} - ${formatReadableTime(block.origEnd)}]`
             );
-            const args = [
-              '-y',
-              '-ss',
-              block.origStart.toFixed(3),
-              '-to',
-              block.origEnd.toFixed(3),
-              '-i',
+            await renderAccurateSourceSlice(
               cleanSourceVideoPath,
-              '-map',
-              '0:v:0',
-              '-map',
-              '0:a?',
-              '-c',
-              'copy',
-              '-avoid_negative_ts',
-              'make_zero',
-              segPath
-            ];
-            await runFfmpegArgs(
-              args,
-              block.durationSec,
+              block,
+              sourceInfo,
+              segPath,
               blockProgress,
-              sendLog,
-              `Копирование сегмента #${bIdx + 1}`
+              sendLog
             );
           }
         } else if (block.type === 'image-clip') {
@@ -1209,85 +1301,40 @@ async function renderEditedVideo(payload, getData, saveData, onProgress = () => 
             'info',
             `[VIDEO-EDITOR] Сегмент #${bIdx + 1}/${totalBlocks}: Вставка стороннего видео "${block.name}" (${block.role}, ${block.durationSec.toFixed(2)}с)`
           );
-          await renderExternalVideoSegment(block, sourceInfo, segPath, blockProgress, sendLog);
+          await renderExternalVideoSegment(block, sourceInfo, segPath, blockProgress, sendLog, true);
         }
+
+        // Probe actual rendered video stream duration so subtitle offsets match rendered frames identically
+        try {
+          const segMeta = await getVideoMetadata(segPath);
+          const vStream = (segMeta?.streams || []).find((s) => s.codec_type === 'video');
+          const actualDur = parseFloat(vStream?.duration || segMeta?.format?.duration || '0');
+          if (actualDur > 0 && isFinite(actualDur)) {
+            block.actualDurationSec = actualDur;
+          }
+        } catch {}
 
         segmentFiles.push(segPath);
       }
 
-      // Concatenate segments
-      // If we mixed newly-encoded H.264 segments (images/overlays/normalized intro) with -c copy H.264 source segments,
-      // remuxing each segment to MPEG-TS (.ts) with h264_mp4toannexb first guarantees 100% glitch-free SPS/PPS stream-copy concatenation!
+      // Recompute block outStart / outEnd using actual rendered durations so subtitle sync matches container reality
+      let actualCursor = 0;
+      for (const block of plan.blocks) {
+        const effDur = block.actualDurationSec || block.durationSec;
+        block.outStart = actualCursor;
+        block.outEnd = actualCursor + effDur;
+        block.durationSec = effDur;
+        actualCursor += effDur;
+      }
+      plan.totalOutputDurationSec = actualCursor;
+      plan.sourceSlices = plan.blocks.filter((b) => b.type === 'source-slice');
+
+      // Concatenate uniformly encoded segments via direct concat demuxer first (avoids MPEG-TS 90kHz PTS drift),
+      // falling back to MPEG-TS Annex-B only if direct concat fails on an unusual stream layout.
       const isH264Family = sourceInfo.videoCodec === 'h264' || sourceInfo.videoCodec === 'avc1';
       let concatSucceeded = false;
 
-      if ((hasInsertedClips || hasOverlays) && isH264Family) {
-        try {
-          sendLog(
-            'info',
-            `[VIDEO-EDITOR] Бесшовная склейка ${segmentFiles.length} сегментов через MPEG-TS Annex-B (-c copy без потери качества)...`
-          );
-          const tsFiles = [];
-          for (let i = 0; i < segmentFiles.length; i++) {
-            const tsPath = path.join(tempWorkDir, `seg_${String(i).padStart(3, '0')}.ts`);
-            const tsArgs = [
-              '-y',
-              '-i',
-              segmentFiles[i],
-              '-c',
-              'copy',
-              '-bsf:v',
-              'h264_mp4toannexb',
-              '-f',
-              'mpegts',
-              tsPath
-            ];
-            await runFfmpegArgs(tsArgs, 0, null, sendLog, `Упаковка TS #${i + 1}`);
-            tsFiles.push(tsPath);
-          }
-
-          const concatListPath = path.join(tempWorkDir, 'concat_ts.txt');
-          const concatListContent = tsFiles
-            .map((p) => `file '${p.replace(/\\/g, '/').replace(/'/g, "'\\''")}'`)
-            .join('\n');
-          await fs.writeFile(concatListPath, concatListContent, 'utf-8');
-
-          const finalConcatArgs = [
-            '-y',
-            '-f',
-            'concat',
-            '-safe',
-            '0',
-            '-i',
-            concatListPath,
-            '-c',
-            'copy'
-          ];
-          if (sourceInfo.hasAudio && sourceInfo.audioCodec === 'aac' && outExt === '.mp4') {
-            finalConcatArgs.push('-bsf:a', 'aac_adtstoasc');
-          }
-          if (outExt === '.mp4') {
-            finalConcatArgs.push('-movflags', '+faststart');
-          }
-          finalConcatArgs.push(finalVideoPath);
-
-          await runFfmpegArgs(
-            finalConcatArgs,
-            plan.totalOutputDurationSec,
-            (p) => onProgress(90 + Math.round(p * 0.1)),
-            sendLog,
-            'Финальная склейка TS -> контейнера (-c copy)'
-          );
-          concatSucceeded = true;
-        } catch (tsErr) {
-          sendLog(
-            'warn',
-            `[VIDEO-EDITOR] TS Annex-B склейка не подошла (${tsErr.message}), переключаемся на стандартный concat demuxer...`
-          );
-        }
-      }
-
-      if (!concatSucceeded) {
+      try {
         const concatListPath = path.join(tempWorkDir, 'concat_list.txt');
         const concatListContent = segmentFiles
           .map((p) => `file '${p.replace(/\\/g, '/').replace(/'/g, "'\\''")}'`)
@@ -1304,9 +1351,7 @@ async function renderEditedVideo(payload, getData, saveData, onProgress = () => 
           '-i',
           concatListPath,
           '-c',
-          'copy',
-          '-avoid_negative_ts',
-          'make_zero'
+          'copy'
         ];
         if (outExt === '.mp4') {
           concatArgs.push('-movflags', '+faststart');
@@ -1319,6 +1364,73 @@ async function renderEditedVideo(payload, getData, saveData, onProgress = () => 
           (p) => onProgress(90 + Math.round(p * 0.1)),
           sendLog,
           'Финальная склейка сегментов (-c copy)'
+        );
+        concatSucceeded = true;
+      } catch (directErr) {
+        if (!isH264Family) {
+          throw directErr;
+        }
+        sendLog(
+          'warn',
+          `[VIDEO-EDITOR] Прямой concat demuxer не подошел (${directErr.message}), пробуем MPEG-TS Annex-B...`
+        );
+      }
+
+      if (!concatSucceeded && isH264Family) {
+        sendLog(
+          'info',
+          `[VIDEO-EDITOR] Резервная склейка ${segmentFiles.length} сегментов через MPEG-TS Annex-B (-c copy)...`
+        );
+        const tsFiles = [];
+        for (let i = 0; i < segmentFiles.length; i++) {
+          const tsPath = path.join(tempWorkDir, `seg_${String(i).padStart(3, '0')}.ts`);
+          const tsArgs = [
+            '-y',
+            '-i',
+            segmentFiles[i],
+            '-c',
+            'copy',
+            '-bsf:v',
+            'h264_mp4toannexb',
+            '-f',
+            'mpegts',
+            tsPath
+          ];
+          await runFfmpegArgs(tsArgs, 0, null, sendLog, `Упаковка TS #${i + 1}`);
+          tsFiles.push(tsPath);
+        }
+
+        const concatListPath = path.join(tempWorkDir, 'concat_ts.txt');
+        const concatListContent = tsFiles
+          .map((p) => `file '${p.replace(/\\/g, '/').replace(/'/g, "'\\''")}'`)
+          .join('\n');
+        await fs.writeFile(concatListPath, concatListContent, 'utf-8');
+
+        const finalConcatArgs = [
+          '-y',
+          '-f',
+          'concat',
+          '-safe',
+          '0',
+          '-i',
+          concatListPath,
+          '-c',
+          'copy'
+        ];
+        if (sourceInfo.hasAudio && sourceInfo.audioCodec === 'aac' && outExt === '.mp4') {
+          finalConcatArgs.push('-bsf:a', 'aac_adtstoasc');
+        }
+        if (outExt === '.mp4') {
+          finalConcatArgs.push('-movflags', '+faststart');
+        }
+        finalConcatArgs.push(finalVideoPath);
+
+        await runFfmpegArgs(
+          finalConcatArgs,
+          plan.totalOutputDurationSec,
+          (p) => onProgress(90 + Math.round(p * 0.1)),
+          sendLog,
+          'Финальная склейка TS -> контейнера (-c copy)'
         );
       }
     }
@@ -1429,27 +1541,25 @@ async function renderEditedVideo(payload, getData, saveData, onProgress = () => 
 /**
  * Restores the episode's unedited original video and subtitles from backup.
  */
-async function restoreOriginalEpisodeMedia({ episodeId }, getData, saveData, sendLog = () => {}) {
+async function restoreOriginalEpisodeMedia({ episodeId, originalRawPath: fallbackOrigRaw, originalSubPath: fallbackOrigSub, subPath: fallbackSub }, getData, saveData, sendLog = () => {}) {
   const config = (await getData('config.json')) || {};
   const baseDir = config.baseDir || app.getPath('userData');
   const projects = (await getData('projects.json')) || [];
   const episodes = (await getData('episodes.json')) || [];
 
-  const epIndex = episodes.findIndex((e) => e.id === episodeId);
-  if (epIndex === -1) {
-    throw new Error('Серия не найдена в базе данных');
-  }
+  const epIndex = episodeId ? episodes.findIndex((e) => e.id === episodeId) : -1;
+  const ep = epIndex !== -1 ? episodes[epIndex] : null;
+  const projectObj = ep ? projects.find((p) => p.id === ep.projectId) : null;
 
-  const ep = episodes[epIndex];
-  const projectObj = projects.find((p) => p.id === ep.projectId);
-
-  const origVideo = ep.originalRawPath ? normalizeLocalMediaPath(ep.originalRawPath) : null;
+  const origRawCandidate = ep?.originalRawPath || fallbackOrigRaw;
+  const origVideo = origRawCandidate ? normalizeLocalMediaPath(origRawCandidate) : null;
   if (!origVideo || !fsSync.existsSync(origVideo)) {
     throw new Error('Исходный видеофайл резервной копии не найден на диске');
   }
 
-  let restoredSubPath = ep.subPath ? normalizeLocalMediaPath(ep.subPath) : null;
-  const origSubBackup = ep.originalSubPath ? normalizeLocalMediaPath(ep.originalSubPath) : null;
+  let restoredSubPath = (ep?.subPath || fallbackSub) ? normalizeLocalMediaPath(ep?.subPath || fallbackSub) : null;
+  const origSubCandidate = ep?.originalSubPath || fallbackOrigSub;
+  const origSubBackup = origSubCandidate ? normalizeLocalMediaPath(origSubCandidate) : null;
 
   if (origSubBackup && fsSync.existsSync(origSubBackup) && restoredSubPath) {
     await fs.copyFile(origSubBackup, restoredSubPath);
@@ -1457,17 +1567,20 @@ async function restoreOriginalEpisodeMedia({ episodeId }, getData, saveData, sen
     sendLog('info', `[VIDEO-EDITOR] Восстановлены исходные субтитры из ${origSubBackup}`);
   }
 
-  const updatedEp = {
-    ...ep,
-    rawPath: origVideo,
-    updatedAt: new Date().toISOString()
-  };
+  let updatedEp = null;
+  if (ep && epIndex !== -1) {
+    updatedEp = {
+      ...ep,
+      rawPath: origVideo,
+      updatedAt: new Date().toISOString()
+    };
 
-  episodes[epIndex] = updatedEp;
-  await saveData('episodes.json', episodes);
+    episodes[epIndex] = updatedEp;
+    await saveData('episodes.json', episodes);
 
-  if (projectObj) {
-    await ProjectScanner.saveEpisodeJsonOnDisk(baseDir, projectObj, updatedEp);
+    if (projectObj) {
+      await ProjectScanner.saveEpisodeJsonOnDisk(baseDir, projectObj, updatedEp);
+    }
   }
 
   sendLog('info', `[VIDEO-EDITOR] Восстановлено исходное видео серии: ${origVideo}`);

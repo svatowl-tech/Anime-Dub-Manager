@@ -1,0 +1,46 @@
+[
+  {
+    "id": "smoke_1796064488742",
+    "mode": "subtitles",
+    "title": "Smoke Test Session",
+    "createdAt": "2026-11-30T18:48:08.853Z",
+    "updatedAt": "2026-11-30T18:48:08.857Z",
+    "workingDir": "/app/applet/mock_user_data/_standalone_sessions/smoke_1796064488742",
+    "sessionDir": "/app/applet/mock_user_data/_standalone_sessions/smoke_1796064488742",
+    "isServerSession": true,
+    "episode": {
+      "id": "standalone-smoke_1796064488742",
+      "isStandalone": true,
+      "standaloneMode": "subtitles",
+      "subPath": "/app/applet/mock_user_data/_standalone_sessions/smoke_1796064488742/smoke_subtitles.ass"
+    }
+  },
+  {
+    "id": "smoke_1796064461737",
+    "mode": "subtitles",
+    "title": "Smoke Test Session",
+    "createdAt": "2026-11-30T18:47:41.848Z",
+    "updatedAt": "2026-11-30T18:47:41.852Z",
+    "workingDir": "/app/applet/mock_user_data/_standalone_sessions/smoke_1796064461737",
+    "sessionDir": "/app/applet/mock_user_data/_standalone_sessions/smoke_1796064461737",
+    "isServerSession": true,
+    "episode": {
+      "id": "standalone-smoke_1796064461737",
+      "isStandalone": true,
+      "standaloneMode": "subtitles"
+    }
+  },
+  {
+    "id": "standalone-smoke-1796064450624",
+    "mode": "subtitles",
+    "title": "Smoke Test Session",
+    "createdAt": "2026-11-30T18:47:30.736Z",
+    "updatedAt": "2026-11-30T18:47:30.740Z",
+    "workingDir": "/app/applet/mock_user_data/_standalone_sessions/standalone-smoke-1796064450624",
+    "episode": {
+      "id": "standalone-smoke-1796064450624",
+      "isStandalone": true,
+      "standaloneMode": "subtitles"
+    }
+  }
+]
