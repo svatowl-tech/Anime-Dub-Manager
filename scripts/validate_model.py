@@ -154,6 +154,14 @@ def validate_file(path: Path, fmt: str, min_bytes: int):
             for m in members:
                 if m.name.startswith("/") or ".." in Path(m.name).parts:
                     raise ValueError(f"{path.name}: unsafe member path {m.name}")
+    elif fmt == "gzip":
+        import gzip
+        with open(path, "rb") as f:
+            h = f.read(2)
+        if len(h) < 2 or h != b"\x1f\x8b":
+            raise ValueError(f"{path.name}: not a valid gzip file (missing 1f 8b magic bytes)")
+        with gzip.open(path, "rb") as gz:
+            gz.read(65536)
 
 
 def validate_dir(dir_path: Path, required_files: list, weight_exts: list):
@@ -186,6 +194,12 @@ def validate_dir(dir_path: Path, required_files: list, weight_exts: list):
                 validate_onnx(wf)
             elif lower.endswith((".ckpt", ".pt", ".pth")):
                 validate_torch_checkpoint(wf)
+            elif lower.endswith(".nemo"):
+                with tarfile.open(wf, "r:*") as tf:
+                    if not tf.getmembers():
+                        raise ValueError(f"{wf.name}: empty NeMo archive")
+            elif lower.endswith(".bin"):
+                check_no_error_payload(wf, allow_text=False)
             else:
                 check_no_error_payload(wf, allow_text=False)
 

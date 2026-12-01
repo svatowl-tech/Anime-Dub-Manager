@@ -621,14 +621,14 @@
       "id": "m2m100_1_2b",
       "category": "transformers_onnx",
       "title": "M2M-100 1.2B (ONNX Translation)",
-      "target": { "repo": "Xenova/m2m100_1.2b" },
-      "assetName": "transformers--Xenova--m2m100_1.2b.tar.gz",
+      "target": { "repo": "lopatnov/m2m100_1.2B-onnx" },
+      "assetName": "transformers--lopatnov--m2m100_1.2B-onnx.tar.gz",
       "packaging": "tar.gz",
       "sizeMb": 1200.0,
       "upstream": {
         "type": "hf_repo",
-        "repo": "Xenova/m2m100_1.2b",
-        "allowPatterns": ["*.json", "*.txt", "*.model", "onnx/*quantized.onnx"],
+        "repo": "lopatnov/m2m100_1.2B-onnx",
+        "allowPatterns": ["*.json", "*.txt", "*.model", "onnx/*quantized.onnx", "*.onnx"],
         "ignorePatterns": ["*fp16*", "*int4*", "*q4*", "*bnb4*"]
       },
       "validation": {
@@ -768,13 +768,13 @@
       "id": "ruaccent",
       "category": "qa_acting",
       "title": "RUAccent ONNX (ударения в русском языке)",
-      "target": { "qaModelId": "ruaccent", "repo": "ruaccent/turbo3.1", "kind": "ruaccent", "profile": "fast_diction" },
-      "assetName": "qa--ruaccent--turbo3.1.tar.gz",
+      "target": { "qaModelId": "ruaccent", "repo": "ruaccent/accentuator", "kind": "ruaccent", "profile": "fast_diction" },
+      "assetName": "qa--ruaccent--accentuator.tar.gz",
       "packaging": "tar.gz",
       "sizeMb": 210.0,
       "upstream": {
         "type": "hf_repo",
-        "repo": "ruaccent/turbo3.1",
+        "repo": "ruaccent/accentuator",
         "allowPatterns": ["*"],
         "ignorePatterns": ["*.h5", "*.msgpack"]
       },
@@ -930,6 +930,459 @@
         "minBytes": 50000000,
         "requiredFiles": ["config.json"],
         "requiredWeightExts": [".safetensors", ".bin"]
+      }
+    },
+    {
+      "id": "qa_whisper_medium",
+      "category": "qa_whisper_extra",
+      "title": "Whisper Medium (HuggingFace Transformers)",
+      "target": { "repo": "openai/whisper-medium" },
+      "assetName": "qa--openai--whisper-medium.tar.gz",
+      "packaging": "tar.gz",
+      "sizeMb": 1520.0,
+      "upstream": {
+        "type": "hf_repo",
+        "repo": "openai/whisper-medium",
+        "allowPatterns": ["*.json", "*.txt", "*.safetensors", "*.bin", "merges.txt", "vocab.json", "tokenizer*"],
+        "ignorePatterns": ["*.h5", "*.msgpack", "*.ot", "*.tflite"]
+      },
+      "validation": {
+        "format": "tar_gz",
+        "minBytes": 200000000,
+        "requiredFiles": ["config.json"],
+        "requiredWeightExts": [".safetensors", ".bin"]
+      }
+    },
+    {
+      "id": "qa_whisper_large_v3_turbo",
+      "category": "qa_whisper_extra",
+      "title": "Whisper Large v3 Turbo (HuggingFace Transformers)",
+      "target": { "repo": "openai/whisper-large-v3-turbo" },
+      "assetName": "qa--openai--whisper-large-v3-turbo.tar.gz",
+      "packaging": "tar.gz",
+      "sizeMb": 1620.0,
+      "upstream": {
+        "type": "hf_repo",
+        "repo": "openai/whisper-large-v3-turbo",
+        "allowPatterns": ["*.json", "*.txt", "*.safetensors", "*.bin", "merges.txt", "vocab.json", "tokenizer*"],
+        "ignorePatterns": ["*.h5", "*.msgpack", "*.ot", "*.tflite"]
+      },
+      "validation": {
+        "format": "tar_gz",
+        "minBytes": 200000000,
+        "requiredFiles": ["config.json"],
+        "requiredWeightExts": [".safetensors", ".bin"]
+      }
+    },
+    {
+      "id": "whisper_onnx_large_v3_turbo",
+      "category": "transformers_onnx",
+      "title": "Whisper Large v3 Turbo ONNX (Transformers.js)",
+      "target": { "repo": "onnx-community/whisper-large-v3-turbo" },
+      "assetName": "transformers--onnx-community--whisper-large-v3-turbo.tar.gz",
+      "packaging": "tar.gz",
+      "sizeMb": 1620.0,
+      "upstream": {
+        "type": "hf_repo",
+        "repo": "onnx-community/whisper-large-v3-turbo",
+        "allowPatterns": ["*.json", "*.txt", "onnx/*quantized.onnx", "onnx/encoder_model.onnx", "onnx/decoder_model_merged.onnx"],
+        "ignorePatterns": ["*fp16*", "*int4*", "*q4*", "*bnb4*"]
+      },
+      "validation": {
+        "format": "tar_gz",
+        "minBytes": 100000000,
+        "requiredFiles": ["config.json"],
+        "requiredWeightExts": [".onnx"]
+      }
+    },
+    {
+      "id": "tessdata_rus",
+      "category": "ocr_tessdata",
+      "title": "Tesseract OCR Russian Traineddata (best_int)",
+      "target": { "tessLang": "rus", "filename": "rus.traineddata.gz" },
+      "assetName": "rus.traineddata.gz",
+      "packaging": "file",
+      "sizeMb": 15.0,
+      "upstream": {
+        "type": "direct_urls",
+        "urls": [
+          "https://cdn.jsdelivr.net/npm/@tesseract.js-data/rus/4.0.0_best_int/rus.traineddata.gz",
+          "https://cdn.jsdelivr.net/npm/@tesseract.js-data/rus/4.0.0/rus.traineddata.gz"
+        ]
+      },
+      "validation": {
+        "format": "gzip",
+        "minBytes": 1000000
+      }
+    },
+    {
+      "id": "tessdata_eng",
+      "category": "ocr_tessdata",
+      "title": "Tesseract OCR English Traineddata (best_int)",
+      "target": { "tessLang": "eng", "filename": "eng.traineddata.gz" },
+      "assetName": "eng.traineddata.gz",
+      "packaging": "file",
+      "sizeMb": 15.0,
+      "upstream": {
+        "type": "direct_urls",
+        "urls": [
+          "https://cdn.jsdelivr.net/npm/@tesseract.js-data/eng/4.0.0_best_int/eng.traineddata.gz",
+          "https://cdn.jsdelivr.net/npm/@tesseract.js-data/eng/4.0.0/eng.traineddata.gz"
+        ]
+      },
+      "validation": {
+        "format": "gzip",
+        "minBytes": 1000000
+      }
+    },
+    {
+      "id": "tessdata_jpn",
+      "category": "ocr_tessdata",
+      "title": "Tesseract OCR Japanese Traineddata (best_int)",
+      "target": { "tessLang": "jpn", "filename": "jpn.traineddata.gz" },
+      "assetName": "jpn.traineddata.gz",
+      "packaging": "file",
+      "sizeMb": 34.0,
+      "upstream": {
+        "type": "direct_urls",
+        "urls": [
+          "https://cdn.jsdelivr.net/npm/@tesseract.js-data/jpn/4.0.0_best_int/jpn.traineddata.gz",
+          "https://cdn.jsdelivr.net/npm/@tesseract.js-data/jpn/4.0.0/jpn.traineddata.gz"
+        ]
+      },
+      "validation": {
+        "format": "gzip",
+        "minBytes": 1000000
+      }
+    },
+    {
+      "id": "tessdata_osd",
+      "category": "ocr_tessdata",
+      "title": "Tesseract OCR Orientation & Script Detection Traineddata",
+      "target": { "tessLang": "osd", "filename": "osd.traineddata.gz" },
+      "assetName": "osd.traineddata.gz",
+      "packaging": "file",
+      "sizeMb": 3.0,
+      "upstream": {
+        "type": "direct_urls",
+        "urls": [
+          "https://cdn.jsdelivr.net/npm/@tesseract.js-data/osd/4.0.0_best_int/osd.traineddata.gz",
+          "https://cdn.jsdelivr.net/npm/@tesseract.js-data/osd/4.0.0/osd.traineddata.gz"
+        ]
+      },
+      "validation": {
+        "format": "gzip",
+        "minBytes": 500000
+      }
+    },
+    {
+      "id": "faster_whisper_tiny",
+      "category": "faster_whisper",
+      "title": "Faster-Whisper Tiny (CTranslate2)",
+      "target": { "fastWhisperModel": "tiny", "repo": "Systran/faster-whisper-tiny" },
+      "assetName": "faster-whisper--Systran--faster-whisper-tiny.tar.gz",
+      "packaging": "tar.gz",
+      "sizeMb": 75.0,
+      "upstream": {
+        "type": "hf_repo",
+        "repo": "Systran/faster-whisper-tiny",
+        "allowPatterns": ["*.json", "*.txt", "model.bin"],
+        "ignorePatterns": []
+      },
+      "validation": {
+        "format": "tar_gz",
+        "minBytes": 15000000,
+        "requiredFiles": ["config.json"],
+        "requiredWeightExts": [".bin"]
+      }
+    },
+    {
+      "id": "faster_whisper_base",
+      "category": "faster_whisper",
+      "title": "Faster-Whisper Base (CTranslate2)",
+      "target": { "fastWhisperModel": "base", "repo": "Systran/faster-whisper-base" },
+      "assetName": "faster-whisper--Systran--faster-whisper-base.tar.gz",
+      "packaging": "tar.gz",
+      "sizeMb": 145.0,
+      "upstream": {
+        "type": "hf_repo",
+        "repo": "Systran/faster-whisper-base",
+        "allowPatterns": ["*.json", "*.txt", "model.bin"],
+        "ignorePatterns": []
+      },
+      "validation": {
+        "format": "tar_gz",
+        "minBytes": 30000000,
+        "requiredFiles": ["config.json"],
+        "requiredWeightExts": [".bin"]
+      }
+    },
+    {
+      "id": "faster_whisper_small",
+      "category": "faster_whisper",
+      "title": "Faster-Whisper Small (CTranslate2)",
+      "target": { "fastWhisperModel": "small", "repo": "Systran/faster-whisper-small" },
+      "assetName": "faster-whisper--Systran--faster-whisper-small.tar.gz",
+      "packaging": "tar.gz",
+      "sizeMb": 470.0,
+      "upstream": {
+        "type": "hf_repo",
+        "repo": "Systran/faster-whisper-small",
+        "allowPatterns": ["*.json", "*.txt", "model.bin"],
+        "ignorePatterns": []
+      },
+      "validation": {
+        "format": "tar_gz",
+        "minBytes": 100000000,
+        "requiredFiles": ["config.json"],
+        "requiredWeightExts": [".bin"]
+      }
+    },
+    {
+      "id": "faster_whisper_medium",
+      "category": "faster_whisper",
+      "title": "Faster-Whisper Medium (CTranslate2)",
+      "target": { "fastWhisperModel": "medium", "repo": "Systran/faster-whisper-medium" },
+      "assetName": "faster-whisper--Systran--faster-whisper-medium.tar.gz",
+      "packaging": "tar.gz",
+      "sizeMb": 1500.0,
+      "upstream": {
+        "type": "hf_repo",
+        "repo": "Systran/faster-whisper-medium",
+        "allowPatterns": ["*.json", "*.txt", "model.bin"],
+        "ignorePatterns": []
+      },
+      "validation": {
+        "format": "tar_gz",
+        "minBytes": 300000000,
+        "requiredFiles": ["config.json"],
+        "requiredWeightExts": [".bin"]
+      }
+    },
+    {
+      "id": "faster_whisper_large_v3",
+      "category": "faster_whisper",
+      "title": "Faster-Whisper Large v3 (CTranslate2)",
+      "target": { "fastWhisperModel": "large-v3", "repo": "Systran/faster-whisper-large-v3" },
+      "assetName": "faster-whisper--Systran--faster-whisper-large-v3.tar.gz",
+      "packaging": "tar.gz",
+      "sizeMb": 3000.0,
+      "upstream": {
+        "type": "hf_repo",
+        "repo": "Systran/faster-whisper-large-v3",
+        "allowPatterns": ["*.json", "*.txt", "model.bin"],
+        "ignorePatterns": []
+      },
+      "validation": {
+        "format": "tar_gz",
+        "minBytes": 600000000,
+        "requiredFiles": ["config.json"],
+        "requiredWeightExts": [".bin"]
+      }
+    },
+    {
+      "id": "faster_whisper_large_v3_turbo",
+      "category": "faster_whisper",
+      "title": "Faster-Whisper Large v3 Turbo (CTranslate2)",
+      "target": { "fastWhisperModel": "large-v3-turbo", "repo": "mobiuslabsgmbh/faster-whisper-large-v3-turbo" },
+      "assetName": "faster-whisper--mobiuslabsgmbh--faster-whisper-large-v3-turbo.tar.gz",
+      "packaging": "tar.gz",
+      "sizeMb": 1600.0,
+      "upstream": {
+        "type": "hf_repo",
+        "repo": "mobiuslabsgmbh/faster-whisper-large-v3-turbo",
+        "allowPatterns": ["*.json", "*.txt", "model.bin"],
+        "ignorePatterns": []
+      },
+      "validation": {
+        "format": "tar_gz",
+        "minBytes": 300000000,
+        "requiredFiles": ["config.json"],
+        "requiredWeightExts": [".bin"]
+      }
+    },
+    {
+      "id": "faster_distil_whisper_large_v3",
+      "category": "faster_whisper",
+      "title": "Faster-Distil-Whisper Large v3 (CTranslate2)",
+      "target": { "fastWhisperModel": "distil-large-v3", "repo": "Systran/faster-distil-whisper-large-v3" },
+      "assetName": "faster-whisper--Systran--faster-distil-whisper-large-v3.tar.gz",
+      "packaging": "tar.gz",
+      "sizeMb": 1510.0,
+      "upstream": {
+        "type": "hf_repo",
+        "repo": "Systran/faster-distil-whisper-large-v3",
+        "allowPatterns": ["*.json", "*.txt", "model.bin"],
+        "ignorePatterns": []
+      },
+      "validation": {
+        "format": "tar_gz",
+        "minBytes": 300000000,
+        "requiredFiles": ["config.json"],
+        "requiredWeightExts": [".bin"]
+      }
+    },
+    {
+      "id": "wav2vec2_ja_align",
+      "category": "alignment",
+      "title": "Wav2Vec2 XLSR-53 Japanese Alignment (WhisperX)",
+      "target": { "langCode": "ja", "repo": "jonatasgrosman/wav2vec2-large-xlsr-53-japanese" },
+      "assetName": "align--jonatasgrosman--wav2vec2-large-xlsr-53-japanese.tar.gz",
+      "packaging": "tar.gz",
+      "sizeMb": 1200.0,
+      "upstream": {
+        "type": "hf_repo",
+        "repo": "jonatasgrosman/wav2vec2-large-xlsr-53-japanese",
+        "allowPatterns": ["*.json", "*.txt", "*.safetensors", "*.bin", "vocab*"],
+        "ignorePatterns": ["*.h5", "*.msgpack", "*.ot", "*.tflite"]
+      },
+      "validation": {
+        "format": "tar_gz",
+        "minBytes": 300000000,
+        "requiredFiles": ["config.json"],
+        "requiredWeightExts": [".safetensors", ".bin"]
+      }
+    },
+    {
+      "id": "wav2vec2_en_align",
+      "category": "alignment",
+      "title": "Wav2Vec2 Base 960h English Alignment (WhisperX)",
+      "target": { "langCode": "en", "repo": "facebook/wav2vec2-base-960h" },
+      "assetName": "align--facebook--wav2vec2-base-960h.tar.gz",
+      "packaging": "tar.gz",
+      "sizeMb": 360.0,
+      "upstream": {
+        "type": "hf_repo",
+        "repo": "facebook/wav2vec2-base-960h",
+        "allowPatterns": ["*.json", "*.txt", "*.safetensors", "*.bin", "vocab*"],
+        "ignorePatterns": ["*.h5", "*.msgpack", "*.ot", "*.tflite"]
+      },
+      "validation": {
+        "format": "tar_gz",
+        "minBytes": 100000000,
+        "requiredFiles": ["config.json"],
+        "requiredWeightExts": [".safetensors", ".bin"]
+      }
+    },
+    {
+      "id": "sortformer_4spk_v2",
+      "category": "diarization",
+      "title": "Sortformer 4-Speaker Streaming Diarization v2 (NVIDIA NeMo)",
+      "target": { "repo": "nvidia/diar_streaming_sortformer_4spk-v2" },
+      "assetName": "diar--nvidia--diar_streaming_sortformer_4spk-v2.tar.gz",
+      "packaging": "tar.gz",
+      "sizeMb": 130.0,
+      "upstream": {
+        "type": "hf_repo",
+        "repo": "nvidia/diar_streaming_sortformer_4spk-v2",
+        "allowPatterns": ["*.nemo", "*.yaml", "*.json", "*.txt"],
+        "ignorePatterns": []
+      },
+      "validation": {
+        "format": "tar_gz",
+        "minBytes": 20000000,
+        "requiredFiles": [],
+        "requiredWeightExts": [".nemo"]
+      }
+    },
+    {
+      "id": "whisperx_vad_segmentation",
+      "category": "diarization",
+      "title": "WhisperX PyTorch VAD Segmentation Weights",
+      "target": { "filename": "whisperx-vad-segmentation.bin" },
+      "assetName": "whisperx-vad-segmentation.bin",
+      "packaging": "file",
+      "sizeMb": 5.8,
+      "upstream": {
+        "type": "direct_urls",
+        "urls": [
+          "https://whisperx.s3.eu-west-2.amazonaws.com/model_weights/segmentation/0b5b3216d60a2d32fc086b47ea8c67589aaeb26b7e07fcbe620d6d0b83e209ea/pytorch_model.bin"
+        ]
+      },
+      "validation": {
+        "format": "torch_zip_or_pickle",
+        "minBytes": 2000000
+      }
+    },
+    {
+      "id": "pyannote_speaker_diarization_3_1",
+      "category": "diarization",
+      "title": "Pyannote Speaker Diarization 3.1 Pipeline (PyTorch)",
+      "target": { "repo": "pyannote/speaker-diarization-3.1" },
+      "assetName": "diar--pyannote--speaker-diarization-3.1.tar.gz",
+      "packaging": "tar.gz",
+      "sizeMb": 25.0,
+      "allowSkipIfUpstreamGated": true,
+      "upstream": {
+        "type": "hf_repo",
+        "repo": "pyannote/speaker-diarization-3.1",
+        "allowPatterns": ["*.yaml", "*.json", "*.bin", "*.pt"],
+        "ignorePatterns": []
+      },
+      "validation": {
+        "format": "tar_gz",
+        "minBytes": 500000,
+        "requiredFiles": ["config.yaml"]
+      }
+    },
+    {
+      "id": "pyannote_segmentation_3_0_pt",
+      "category": "diarization",
+      "title": "Pyannote Segmentation 3.0 (PyTorch Weights)",
+      "target": { "repo": "pyannote/segmentation-3.0" },
+      "assetName": "diar--pyannote--segmentation-3.0.tar.gz",
+      "packaging": "tar.gz",
+      "sizeMb": 22.0,
+      "allowSkipIfUpstreamGated": true,
+      "upstream": {
+        "type": "hf_repo",
+        "repo": "pyannote/segmentation-3.0",
+        "allowPatterns": ["*.bin", "*.pt", "*.yaml", "*.json"],
+        "ignorePatterns": []
+      },
+      "validation": {
+        "format": "tar_gz",
+        "minBytes": 5000000,
+        "requiredFiles": ["config.yaml"],
+        "requiredWeightExts": [".bin", ".pt"]
+      }
+    },
+    {
+      "id": "demucs_htdemucs_weights",
+      "category": "demucs_checkpoints",
+      "title": "HTDemucs v4 Standard Checkpoint (PyTorch)",
+      "target": { "filename": "955717e8-8726e21a.th" },
+      "assetName": "955717e8-8726e21a.th",
+      "packaging": "file",
+      "sizeMb": 165.0,
+      "upstream": {
+        "type": "direct_urls",
+        "urls": [
+          "https://dl.fbaipublicfiles.com/demucs/hybrid_transformer/955717e8-8726e21a.th"
+        ]
+      },
+      "validation": {
+        "format": "torch_zip_or_pickle",
+        "minBytes": 50000000
+      }
+    },
+    {
+      "id": "demucs_htdemucs_ft_vocals",
+      "category": "demucs_checkpoints",
+      "title": "HTDemucs v4 Fine-Tuned Vocals Checkpoint (PyTorch)",
+      "target": { "filename": "04573f0d-f3cf25b2.th" },
+      "assetName": "04573f0d-f3cf25b2.th",
+      "packaging": "file",
+      "sizeMb": 165.0,
+      "upstream": {
+        "type": "direct_urls",
+        "urls": [
+          "https://dl.fbaipublicfiles.com/demucs/hybrid_transformer/04573f0d-f3cf25b2.th"
+        ]
+      },
+      "validation": {
+        "format": "torch_zip_or_pickle",
+        "minBytes": 50000000
       }
     }
   ]

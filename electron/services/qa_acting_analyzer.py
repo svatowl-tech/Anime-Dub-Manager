@@ -57,7 +57,7 @@ MODEL_SPECS = [
     },
     {
         "id": "ruaccent",
-        "repo": "ruaccent/turbo3.1",
+        "repo": "ruaccent/accentuator",
         "title": "RUAccent ONNX (ударения в русском языке)",
         "profile": "fast_diction",
         "sizeMb": 210,
@@ -1240,9 +1240,9 @@ def cmd_download_models(profile: str):
                     try:
                         from ruaccent import RUAccent
                         accentizer = RUAccent()
-                        accentizer.load(omograph_model_size="turbo3.1", use_dictionary=True)
+                        accentizer.load(omograph_model_size="turbo3", use_dictionary=True)
                         del accentizer
-                        emit_log("Веса RUAccent turbo3.1 успешно проверены.")
+                        emit_log("Веса RUAccent turbo3 успешно проверены.")
                     except Exception as acc_err:
                         emit_log(f"Замечание при тесте RUAccent: {acc_err} (некритично, веса сохранены)")
             elif kind == "speechbrain":

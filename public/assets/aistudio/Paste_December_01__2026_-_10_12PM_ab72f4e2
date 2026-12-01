@@ -1,0 +1,272 @@
+38m 31s
+Run ARGS=()
+[Mirror CI] Loaded 46 models from registry.
+[Mirror CI] Target repository: svatowl-tech/Anime-Dub-Manager, release tag: ai-models-mirror
+[Mirror CI] Plan: unchanged=0, toBuild=46, removed=0
+  -> BUILD [uvr_denoise_foxjoy] (new_model)
+  -> BUILD [deepfilternet3] (new_model)
+  -> BUILD [inworld_voice_isolator] (new_model)
+  -> BUILD [inworld_voice_isolator_realtime] (new_model)
+  -> BUILD [uvr_denoise_full] (new_model)
+  -> BUILD [uvr_denoise_lite] (new_model)
+  -> BUILD [reverb_foxjoy] (new_model)
+  -> BUILD [uvr_deecho_normal] (new_model)
+  -> BUILD [uvr_deecho_aggressive] (new_model)
+  -> BUILD [mdx_dereverb_room] (new_model)
+  -> BUILD [uvr_mdx_voc_ft] (new_model)
+  -> BUILD [uvr_mdx_inst_hq3] (new_model)
+  -> BUILD [kim_vocal_2] (new_model)
+  -> BUILD [htdemucs_ft] (new_model)
+  -> BUILD [htdemucs] (new_model)
+  -> BUILD [htdemucs_vocals_bgm] (new_model)
+  -> BUILD [mdx23c_8step] (new_model)
+  -> BUILD [hp_karaoke_uvr] (new_model)
+  -> BUILD [mel_band_roformer_vocals] (new_model)
+  -> BUILD [bs_roformer_viperx] (new_model)
+  -> BUILD [voicefixer_fe] (new_model)
+  -> BUILD [voicefixer_vocoder] (new_model)
+  -> BUILD [silero_vad] (new_model)
+  -> BUILD [whisper_ggml_tiny] (new_model)
+  -> BUILD [whisper_ggml_base] (new_model)
+  -> BUILD [whisper_ggml_small] (new_model)
+  -> BUILD [whisper_ggml_medium] (new_model)
+  -> BUILD [whisper_ggml_large_v3_turbo] (new_model)
+  -> BUILD [pyannote_segmentation_3_0] (new_model)
+  -> BUILD [m2m100_418M] (new_model)
+  -> BUILD [nllb_200_distilled_600M] (new_model)
+  -> BUILD [m2m100_1_2b] (new_model)
+  -> BUILD [whisper_onnx_tiny] (new_model)
+  -> BUILD [whisper_onnx_base] (new_model)
+  -> BUILD [whisper_onnx_small] (new_model)
+  -> BUILD [whisper_onnx_medium] (new_model)
+  -> BUILD [whisper_small] (new_model)
+  -> BUILD [wav2vec2_ru_gop] (new_model)
+  -> BUILD [ruaccent] (new_model)
+  -> BUILD [ast_audioset] (new_model)
+  -> BUILD [emotion_msp_dim] (new_model)
+  -> BUILD [emotion_ru] (new_model)
+  -> BUILD [age_gender] (new_model)
+  -> BUILD [ecapa_speaker] (new_model)
+  -> BUILD [qa_whisper_tiny] (new_model)
+  -> BUILD [qa_whisper_base] (new_model)
+[Mirror CI] Creating evergreen release 'ai-models-mirror' in svatowl-tech/Anime-Dub-Manager...
+https://github.com/svatowl-tech/Anime-Dub-Manager/releases/tag/ai-models-mirror
+[Mirror CI] Processing uvr_denoise_foxjoy (new_model)...
+  [uvr_denoise_foxjoy] Downloading from upstream: https://huggingface.co/Blane187/all_public_uvr_models/resolve/main/UVR-DeNoise.pth
+[VALIDATE FILE OK] /home/runner/work/Anime-Dub-Manager/Anime-Dub-Manager/out/models-mirror/stage/uvr_denoise_foxjoy/UVR-DeNoise.pth.download (127139365 bytes)
+  ✓ [uvr_denoise_foxjoy] Uploaded & verified (sha256=5addf43ece5b...).
+[Mirror CI] Processing deepfilternet3 (new_model)...
+  [deepfilternet3] Downloading from upstream: https://huggingface.co/bitsydarel/deepfilternet3-onnx/resolve/main/df_dec.onnx
+[VALIDATE FILE OK] /home/runner/work/Anime-Dub-Manager/Anime-Dub-Manager/out/models-mirror/stage/deepfilternet3/df_dec.onnx.download (3340803 bytes)
+  ✓ [deepfilternet3] Uploaded & verified (sha256=23114ce3b0f6...).
+[Mirror CI] Processing inworld_voice_isolator (new_model)...
+  [inworld_voice_isolator] Downloading from upstream: https://huggingface.co/inworld/voice-isolator/resolve/main/denoiser.safetensors
+[VALIDATE FILE OK] /home/runner/work/Anime-Dub-Manager/Anime-Dub-Manager/out/models-mirror/stage/inworld_voice_isolator/denoiser.safetensors.download (256260128 bytes)
+  ✓ [inworld_voice_isolator] Uploaded & verified (sha256=647335a6aeb4...).
+[Mirror CI] Processing inworld_voice_isolator_realtime (new_model)...
+  [inworld_voice_isolator_realtime] Downloading from upstream: https://huggingface.co/inworld/voice-isolator/resolve/main/denoiser_realtime.safetensors
+[VALIDATE FILE OK] /home/runner/work/Anime-Dub-Manager/Anime-Dub-Manager/out/models-mirror/stage/inworld_voice_isolator_realtime/denoiser_realtime.safetensors.download (232780800 bytes)
+  ✓ [inworld_voice_isolator_realtime] Uploaded & verified (sha256=76598f05523c...).
+Fetching 6 files:  17%|█▋        | 1/6 [00:00<00:00,  9.22it/s]
+Fetching 6 files:  50%|█████     | 3/6 [00:00<00:00,  3.68it/s]
+Fetching 6 files: 100%|██████████| 6/6 [00:00<00:00,  6.99it/s]
+[VALIDATE DIR OK] /home/runner/work/Anime-Dub-Manager/Anime-Dub-Manager/out/models-mirror/stage/pyannote_segmentation_3_0/snapshot
+  [pyannote_segmentation_3_0] Packaging deterministic archive transformers--onnx-community--pyannote-segmentation-3.0.tar.gz...
+[VALIDATE FILE OK] /home/runner/work/Anime-Dub-Manager/Anime-Dub-Manager/out/models-mirror/stage/pyannote_segmentation_3_0/transformers--onnx-community--pyannote-segmentation-3.0.tar.gz (9113884 bytes)
+  ✓ [pyannote_segmentation_3_0] Uploaded & verified (sha256=df670be317b3...).
+[Mirror CI] Processing m2m100_418M (new_model)...
+  [m2m100_418M] Fetching HF repo snapshot: Xenova/m2m100_418M
+/opt/hostedtoolcache/Python/3.10.22/x64/lib/python3.10/site-packages/huggingface_hub/constants.py:302: FutureWarning: The `HF_HUB_ENABLE_HF_TRANSFER` environment variable is deprecated as 'hf_transfer' is not used anymore. Please use `HF_XET_HIGH_PERFORMANCE` instead to enable high performance transfer with Xet. Visit https://huggingface.co/docs/huggingface_hub/package_reference/environment_variables#hfxethighperformance for more details.
+  warnings.warn(
+Fetching 12 files:   0%|          | 0/12 [00:00<?, ?it/s]Warning: You are sending unauthenticated requests to the HF Hub. Please set a HF_TOKEN to enable higher rate limits and faster downloads.
+Fetching 12 files:   8%|▊         | 1/12 [00:00<00:01,  5.56it/s]
+Fetching 12 files:  42%|████▏     | 5/12 [00:00<00:00, 15.89it/s]
+Fetching 12 files:  67%|██████▋   | 8/12 [00:01<00:00,  7.31it/s]
+Fetching 12 files:  83%|████████▎ | 10/12 [00:02<00:00,  3.71it/s]
+Fetching 12 files:  92%|█████████▏| 11/12 [00:02<00:00,  3.02it/s]
+Fetching 12 files: 100%|██████████| 12/12 [00:03<00:00,  2.29it/s]
+Fetching 12 files: 100%|██████████| 12/12 [00:03<00:00,  3.36it/s]
+[VALIDATE DIR OK] /home/runner/work/Anime-Dub-Manager/Anime-Dub-Manager/out/models-mirror/stage/m2m100_418M/snapshot
+  [m2m100_418M] Packaging deterministic archive transformers--Xenova--m2m100_418M.tar.gz...
+[VALIDATE FILE OK] /home/runner/work/Anime-Dub-Manager/Anime-Dub-Manager/out/models-mirror/stage/m2m100_418M/transformers--Xenova--m2m100_418M.tar.gz (1052695733 bytes)
+  ✓ [m2m100_418M] Uploaded & verified (sha256=e35e80b30476...).
+[Mirror CI] Processing nllb_200_distilled_600M (new_model)...
+  [nllb_200_distilled_600M] Fetching HF repo snapshot: Xenova/nllb-200-distilled-600M
+/opt/hostedtoolcache/Python/3.10.22/x64/lib/python3.10/site-packages/huggingface_hub/constants.py:302: FutureWarning: The `HF_HUB_ENABLE_HF_TRANSFER` environment variable is deprecated as 'hf_transfer' is not used anymore. Please use `HF_XET_HIGH_PERFORMANCE` instead to enable high performance transfer with Xet. Visit https://huggingface.co/docs/huggingface_hub/package_reference/environment_variables#hfxethighperformance for more details.
+  warnings.warn(
+Fetching 11 files:   0%|          | 0/11 [00:00<?, ?it/s]Warning: You are sending unauthenticated requests to the HF Hub. Please set a HF_TOKEN to enable higher rate limits and faster downloads.
+Fetching 11 files:   9%|▉         | 1/11 [00:00<00:01,  8.86it/s]
+Fetching 11 files:  27%|██▋       | 3/11 [00:00<00:00, 14.27it/s]
+Fetching 11 files:  55%|█████▍    | 6/11 [00:00<00:00,  5.73it/s]
+Fetching 11 files:  64%|██████▎   | 7/11 [00:01<00:00,  6.02it/s]
+Fetching 11 files:  73%|███████▎  | 8/11 [00:02<00:01,  2.40it/s]
+Fetching 11 files:  82%|████████▏ | 9/11 [00:04<00:01,  1.29it/s]
+Fetching 11 files:  91%|█████████ | 10/11 [00:05<00:00,  1.22it/s]
+Fetching 11 files: 100%|██████████| 11/11 [00:06<00:00,  1.11it/s]
+Fetching 11 files: 100%|██████████| 11/11 [00:06<00:00,  1.80it/s]
+[VALIDATE DIR OK] /home/runner/work/Anime-Dub-Manager/Anime-Dub-Manager/out/models-mirror/stage/nllb_200_distilled_600M/snapshot
+  [nllb_200_distilled_600M] Packaging deterministic archive transformers--Xenova--nllb-200-distilled-600M.tar.gz...
+[VALIDATE FILE OK] /home/runner/work/Anime-Dub-Manager/Anime-Dub-Manager/out/models-mirror/stage/nllb_200_distilled_600M/transformers--Xenova--nllb-200-distilled-600M.tar.gz (1388427813 bytes)
+  ✓ [nllb_200_distilled_600M] Uploaded & verified (sha256=e69c28b0e5b3...).
+[Mirror CI] Processing m2m100_1_2b (new_model)...
+  [m2m100_1_2b] Fetching HF repo snapshot: Xenova/m2m100_1.2b
+/opt/hostedtoolcache/Python/3.10.22/x64/lib/python3.10/site-packages/huggingface_hub/constants.py:302: FutureWarning: The `HF_HUB_ENABLE_HF_TRANSFER` environment variable is deprecated as 'hf_transfer' is not used anymore. Please use `HF_XET_HIGH_PERFORMANCE` instead to enable high performance transfer with Xet. Visit https://huggingface.co/docs/huggingface_hub/package_reference/environment_variables#hfxethighperformance for more details.
+  warnings.warn(
+[VALIDATION ERROR] 401 Client Error. (Request ID: Root=1-6b0f1380-384fca0f43e905bb619a3a0f;212a7f9c-fe5e-4fa1-87d2-bab257349c29)
+Repository Not Found for url: https://huggingface.co/api/models/Xenova/m2m100_1.2b/revision/main.
+Please make sure you specified the correct `repo_id` and `repo_type`.
+If you are trying to access a private or gated repo, make sure you are authenticated and your token has the required permissions.
+For more details, see https://huggingface.co/docs/huggingface_hub/authentication
+Invalid username or password.
+  ❌ [m2m100_1_2b] Failed: Command failed: python3 /home/runner/work/Anime-Dub-Manager/Anime-Dub-Manager/scripts/validate_model.py --fetch-hf Xenova/m2m100_1.2b --dest-dir /home/runner/work/Anime-Dub-Manager/Anime-Dub-Manager/out/models-mirror/stage/m2m100_1_2b/snapshot --allow-patterns-json ["*.json","*.txt","*.model","onnx/*quantized.onnx"] --ignore-patterns-json ["*fp16*","*int4*","*q4*","*bnb4*"] --validate-dir /home/runner/work/Anime-Dub-Manager/Anime-Dub-Manager/out/models-mirror/stage/m2m100_1_2b/snapshot --required-files-json ["config.json","tokenizer_config.json"] --weight-exts-json [".onnx"]
+[Mirror CI] Processing whisper_onnx_tiny (new_model)...
+  [whisper_onnx_tiny] Fetching HF repo snapshot: Xenova/whisper-tiny
+/opt/hostedtoolcache/Python/3.10.22/x64/lib/python3.10/site-packages/huggingface_hub/constants.py:302: FutureWarning: The `HF_HUB_ENABLE_HF_TRANSFER` environment variable is deprecated as 'hf_transfer' is not used anymore. Please use `HF_XET_HIGH_PERFORMANCE` instead to enable high performance transfer with Xet. Visit https://huggingface.co/docs/huggingface_hub/package_reference/environment_variables#hfxethighperformance for more details.
+  warnings.warn(
+Fetching 18 files:   0%|          | 0/18 [00:00<?, ?it/s]Warning: You are sending unauthenticated requests to the HF Hub. Please set a HF_TOKEN to enable higher rate limits and faster downloads.
+Fetching 18 files:   6%|▌         | 1/18 [00:00<00:02,  7.31it/s]
+Fetching 18 files:  28%|██▊       | 5/18 [00:00<00:00, 21.84it/s]
+Fetching 18 files:  44%|████▍     | 8/18 [00:00<00:00, 20.07it/s]
+Fetching 18 files:  61%|██████    | 11/18 [00:00<00:00, 21.73it/s]
+Fetching 18 files:  78%|███████▊  | 14/18 [00:00<00:00, 13.40it/s]
+Fetching 18 files:  89%|████████▉ | 16/18 [00:01<00:00, 10.73it/s]
+Fetching 18 files: 100%|██████████| 18/18 [00:01<00:00,  8.12it/s]
+Fetching 18 files: 100%|██████████| 18/18 [00:01<00:00, 11.15it/s]
+[VALIDATE DIR OK] /home/runner/work/Anime-Dub-Manager/Anime-Dub-Manager/out/models-mirror/stage/whisper_onnx_tiny/snapshot
+  [whisper_onnx_tiny] Packaging deterministic archive transformers--Xenova--whisper-tiny.tar.gz...
+[VALIDATE FILE OK] /home/runner/work/Anime-Dub-Manager/Anime-Dub-Manager/out/models-mirror/stage/whisper_onnx_tiny/transformers--Xenova--whisper-tiny.tar.gz (157685738 bytes)
+  ✓ [whisper_onnx_tiny] Uploaded & verified (sha256=74346807f415...).
+[Mirror CI] Processing whisper_onnx_base (new_model)...
+  [whisper_onnx_base] Fetching HF repo snapshot: Xenova/whisper-base
+/opt/hostedtoolcache/Python/3.10.22/x64/lib/python3.10/site-packages/huggingface_hub/constants.py:302: FutureWarning: The `HF_HUB_ENABLE_HF_TRANSFER` environment variable is deprecated as 'hf_transfer' is not used anymore. Please use `HF_XET_HIGH_PERFORMANCE` instead to enable high performance transfer with Xet. Visit https://huggingface.co/docs/huggingface_hub/package_reference/environment_variables#hfxethighperformance for more details.
+  warnings.warn(
+Fetching 18 files:   0%|          | 0/18 [00:00<?, ?it/s]Warning: You are sending unauthenticated requests to the HF Hub. Please set a HF_TOKEN to enable higher rate limits and faster downloads.
+Fetching 18 files:   6%|▌         | 1/18 [00:00<00:02,  6.63it/s]
+Fetching 18 files:  33%|███▎      | 6/18 [00:00<00:00, 25.24it/s]
+Fetching 18 files:  50%|█████     | 9/18 [00:00<00:00, 21.80it/s]
+Fetching 18 files:  67%|██████▋   | 12/18 [00:00<00:00, 19.46it/s]
+Fetching 18 files:  83%|████████▎ | 15/18 [00:01<00:00, 10.00it/s]
+Fetching 18 files:  94%|█████████▍| 17/18 [00:01<00:00,  6.28it/s]
+Fetching 18 files: 100%|██████████| 18/18 [00:02<00:00,  8.15it/s]
+[VALIDATE DIR OK] /home/runner/work/Anime-Dub-Manager/Anime-Dub-Manager/out/models-mirror/stage/whisper_onnx_base/snapshot
+  [whisper_onnx_base] Packaging deterministic archive transformers--Xenova--whisper-base.tar.gz...
+[VALIDATE FILE OK] /home/runner/work/Anime-Dub-Manager/Anime-Dub-Manager/out/models-mirror/stage/whisper_onnx_base/transformers--Xenova--whisper-base.tar.gz (290019478 bytes)
+  ✓ [whisper_onnx_base] Uploaded & verified (sha256=345e9e51072c...).
+[Mirror CI] Processing whisper_onnx_small (new_model)...
+  [whisper_onnx_small] Fetching HF repo snapshot: Xenova/whisper-small
+/opt/hostedtoolcache/Python/3.10.22/x64/lib/python3.10/site-packages/huggingface_hub/constants.py:302: FutureWarning: The `HF_HUB_ENABLE_HF_TRANSFER` environment variable is deprecated as 'hf_transfer' is not used anymore. Please use `HF_XET_HIGH_PERFORMANCE` instead to enable high performance transfer with Xet. Visit https://huggingface.co/docs/huggingface_hub/package_reference/environment_variables#hfxethighperformance for more details.
+  warnings.warn(
+Fetching 18 files:   0%|          | 0/18 [00:00<?, ?it/s]Warning: You are sending unauthenticated requests to the HF Hub. Please set a HF_TOKEN to enable higher rate limits and faster downloads.
+Fetching 18 files:   6%|▌         | 1/18 [00:00<00:01,  9.99it/s]
+Fetching 18 files:  17%|█▋        | 3/18 [00:00<00:00, 15.82it/s]
+Fetching 18 files:  33%|███▎      | 6/18 [00:00<00:00, 21.44it/s]
+Fetching 18 files:  50%|█████     | 9/18 [00:00<00:00, 17.05it/s]
+Fetching 18 files:  67%|██████▋   | 12/18 [00:00<00:00, 20.36it/s]
+Fetching 18 files:  83%|████████▎ | 15/18 [00:02<00:00,  4.06it/s]
+Fetching 18 files:  94%|█████████▍| 17/18 [00:04<00:00,  2.26it/s]
+Fetching 18 files: 100%|██████████| 18/18 [00:04<00:00,  3.66it/s]
+[VALIDATE DIR OK] /home/runner/work/Anime-Dub-Manager/Anime-Dub-Manager/out/models-mirror/stage/whisper_onnx_small/snapshot
+  [whisper_onnx_small] Packaging deterministic archive transformers--Xenova--whisper-small.tar.gz...
+[VALIDATE FILE OK] /home/runner/work/Anime-Dub-Manager/Anime-Dub-Manager/out/models-mirror/stage/whisper_onnx_small/transformers--Xenova--whisper-small.tar.gz (932891555 bytes)
+  ✓ [whisper_onnx_small] Uploaded & verified (sha256=810a21ee18cd...).
+[Mirror CI] Processing whisper_onnx_medium (new_model)...
+  [whisper_onnx_medium] Fetching HF repo snapshot: Xenova/whisper-medium
+/opt/hostedtoolcache/Python/3.10.22/x64/lib/python3.10/site-packages/huggingface_hub/constants.py:302: FutureWarning: The `HF_HUB_ENABLE_HF_TRANSFER` environment variable is deprecated as 'hf_transfer' is not used anymore. Please use `HF_XET_HIGH_PERFORMANCE` instead to enable high performance transfer with Xet. Visit https://huggingface.co/docs/huggingface_hub/package_reference/environment_variables#hfxethighperformance for more details.
+  warnings.warn(
+Fetching 16 files:   0%|          | 0/16 [00:00<?, ?it/s]Warning: You are sending unauthenticated requests to the HF Hub. Please set a HF_TOKEN to enable higher rate limits and faster downloads.
+Fetching 16 files:   6%|▋         | 1/16 [00:00<00:01,  8.52it/s]
+Fetching 16 files:  19%|█▉        | 3/16 [00:00<00:00, 14.72it/s]
+Fetching 16 files:  44%|████▍     | 7/16 [00:00<00:00, 22.95it/s]
+Fetching 16 files:  69%|██████▉   | 11/16 [00:00<00:00, 28.15it/s]
+Fetching 16 files:  88%|████████▊ | 14/16 [00:03<00:00,  2.93it/s]
+Fetching 16 files: 100%|██████████| 16/16 [00:05<00:00,  1.91it/s]
+Fetching 16 files: 100%|██████████| 16/16 [00:05<00:00,  2.97it/s]
+[VALIDATE DIR OK] /home/runner/work/Anime-Dub-Manager/Anime-Dub-Manager/out/models-mirror/stage/whisper_onnx_medium/snapshot
+  [whisper_onnx_medium] Packaging deterministic archive transformers--Xenova--whisper-medium.tar.gz...
+[VALIDATE FILE OK] /home/runner/work/Anime-Dub-Manager/Anime-Dub-Manager/out/models-mirror/stage/whisper_onnx_medium/transformers--Xenova--whisper-medium.tar.gz (1098917602 bytes)
+  ✓ [whisper_onnx_medium] Uploaded & verified (sha256=a309c4f4de8e...).
+[Mirror CI] Processing whisper_small (new_model)...
+  [whisper_small] Fetching HF repo snapshot: openai/whisper-small
+/opt/hostedtoolcache/Python/3.10.22/x64/lib/python3.10/site-packages/huggingface_hub/constants.py:302: FutureWarning: The `HF_HUB_ENABLE_HF_TRANSFER` environment variable is deprecated as 'hf_transfer' is not used anymore. Please use `HF_XET_HIGH_PERFORMANCE` instead to enable high performance transfer with Xet. Visit https://huggingface.co/docs/huggingface_hub/package_reference/environment_variables#hfxethighperformance for more details.
+  warnings.warn(
+Fetching 12 files:   0%|          | 0/12 [00:00<?, ?it/s]Warning: You are sending unauthenticated requests to the HF Hub. Please set a HF_TOKEN to enable higher rate limits and faster downloads.
+Fetching 12 files:  17%|█▋        | 2/12 [00:00<00:00, 15.20it/s]
+Fetching 12 files:  58%|█████▊    | 7/12 [00:00<00:00, 32.50it/s]
+Fetching 12 files:  92%|█████████▏| 11/12 [00:05<00:00,  1.66it/s]
+Fetching 12 files: 100%|██████████| 12/12 [00:06<00:00,  1.75it/s]
+[VALIDATE DIR OK] /home/runner/work/Anime-Dub-Manager/Anime-Dub-Manager/out/models-mirror/stage/whisper_small/snapshot
+  [whisper_small] Packaging deterministic archive qa--openai--whisper-small.tar.gz...
+[VALIDATE FILE OK] /home/runner/work/Anime-Dub-Manager/Anime-Dub-Manager/out/models-mirror/stage/whisper_small/qa--openai--whisper-small.tar.gz (1139486361 bytes)
+  ✓ [whisper_small] Uploaded & verified (sha256=9d04181b51df...).
+[Mirror CI] Processing wav2vec2_ru_gop (new_model)...
+  [wav2vec2_ru_gop] Fetching HF repo snapshot: jonatasgrosman/wav2vec2-large-xlsr-53-russian
+/opt/hostedtoolcache/Python/3.10.22/x64/lib/python3.10/site-packages/huggingface_hub/constants.py:302: FutureWarning: The `HF_HUB_ENABLE_HF_TRANSFER` environment variable is deprecated as 'hf_transfer' is not used anymore. Please use `HF_XET_HIGH_PERFORMANCE` instead to enable high performance transfer with Xet. Visit https://huggingface.co/docs/huggingface_hub/package_reference/environment_variables#hfxethighperformance for more details.
+  warnings.warn(
+Fetching 18 files:   0%|          | 0/18 [00:00<?, ?it/s]Warning: You are sending unauthenticated requests to the HF Hub. Please set a HF_TOKEN to enable higher rate limits and faster downloads.
+Fetching 18 files:   6%|▌         | 1/18 [00:00<00:03,  5.64it/s]
+Fetching 18 files:  39%|███▉      | 7/18 [00:00<00:00, 29.83it/s]
+Fetching 18 files:  61%|██████    | 11/18 [00:00<00:00, 33.30it/s]
+Fetching 18 files:  89%|████████▉ | 16/18 [00:00<00:00, 38.84it/s]
+Fetching 18 files: 100%|██████████| 18/18 [00:05<00:00,  3.51it/s]
+[VALIDATE DIR OK] /home/runner/work/Anime-Dub-Manager/Anime-Dub-Manager/out/models-mirror/stage/wav2vec2_ru_gop/snapshot
+  [wav2vec2_ru_gop] Packaging deterministic archive qa--jonatasgrosman--wav2vec2-large-xlsr-53-russian.tar.gz...
+[VALIDATE FILE OK] /home/runner/work/Anime-Dub-Manager/Anime-Dub-Manager/out/models-mirror/stage/wav2vec2_ru_gop/qa--jonatasgrosman--wav2vec2-large-xlsr-53-russian.tar.gz (1173560973 bytes)
+  ✓ [wav2vec2_ru_gop] Uploaded & verified (sha256=60d89bc6235d...).
+[Mirror CI] Processing ruaccent (new_model)...
+  [ruaccent] Fetching HF repo snapshot: ruaccent/turbo3.1
+/opt/hostedtoolcache/Python/3.10.22/x64/lib/python3.10/site-packages/huggingface_hub/constants.py:302: FutureWarning: The `HF_HUB_ENABLE_HF_TRANSFER` environment variable is deprecated as 'hf_transfer' is not used anymore. Please use `HF_XET_HIGH_PERFORMANCE` instead to enable high performance transfer with Xet. Visit https://huggingface.co/docs/huggingface_hub/package_reference/environment_variables#hfxethighperformance for more details.
+  warnings.warn(
+[VALIDATION ERROR] 401 Client Error. (Request ID: Root=1-6b0f1778-47adef6b391ff937766f0620;f2a20e3c-0084-4e74-8980-fe2ab1a4d365)
+Fetching 5 files:   0%|          | 0/5 [00:00<?, ?it/s]Warning: You are sending unauthenticated requests to the HF Hub. Please set a HF_TOKEN to enable higher rate limits and faster downloads.
+Fetching 5 files:  20%|██        | 1/5 [00:00<00:00,  7.21it/s]
+Fetching 5 files:  60%|██████    | 3/5 [00:00<00:00, 12.85it/s]
+Fetching 5 files: 100%|██████████| 5/5 [00:08<00:00,  2.13s/it]
+Fetching 5 files: 100%|██████████| 5/5 [00:08<00:00,  1.68s/it]
+[VALIDATE DIR OK] /home/runner/work/Anime-Dub-Manager/Anime-Dub-Manager/out/models-mirror/stage/age_gender/snapshot
+  [age_gender] Packaging deterministic archive qa--audeering--wav2vec2-large-robust-24-ft-age-gender.tar.gz...
+[VALIDATE FILE OK] /home/runner/work/Anime-Dub-Manager/Anime-Dub-Manager/out/models-mirror/stage/age_gender/qa--audeering--wav2vec2-large-robust-24-ft-age-gender.tar.gz (2349465545 bytes)
+  ✓ [age_gender] Uploaded & verified (sha256=716621156a5b...).
+[Mirror CI] Processing ecapa_speaker (new_model)...
+  [ecapa_speaker] Fetching HF repo snapshot: speechbrain/spkrec-ecapa-voxceleb
+/opt/hostedtoolcache/Python/3.10.22/x64/lib/python3.10/site-packages/huggingface_hub/constants.py:302: FutureWarning: The `HF_HUB_ENABLE_HF_TRANSFER` environment variable is deprecated as 'hf_transfer' is not used anymore. Please use `HF_XET_HIGH_PERFORMANCE` instead to enable high performance transfer with Xet. Visit https://huggingface.co/docs/huggingface_hub/package_reference/environment_variables#hfxethighperformance for more details.
+  warnings.warn(
+Fetching 6 files:   0%|          | 0/6 [00:00<?, ?it/s]Warning: You are sending unauthenticated requests to the HF Hub. Please set a HF_TOKEN to enable higher rate limits and faster downloads.
+Fetching 6 files:  33%|███▎      | 2/6 [00:00<00:00, 15.21it/s]
+Fetching 6 files:  83%|████████▎ | 5/6 [00:00<00:00,  5.85it/s]
+Fetching 6 files: 100%|██████████| 6/6 [00:01<00:00,  5.40it/s]
+Fetching 6 files: 100%|██████████| 6/6 [00:01<00:00,  5.88it/s]
+[VALIDATE DIR OK] /home/runner/work/Anime-Dub-Manager/Anime-Dub-Manager/out/models-mirror/stage/ecapa_speaker/snapshot
+  [ecapa_speaker] Packaging deterministic archive qa--speechbrain--spkrec-ecapa-voxceleb.tar.gz...
+[VALIDATE FILE OK] /home/runner/work/Anime-Dub-Manager/Anime-Dub-Manager/out/models-mirror/stage/ecapa_speaker/qa--speechbrain--spkrec-ecapa-voxceleb.tar.gz (82946631 bytes)
+  ✓ [ecapa_speaker] Uploaded & verified (sha256=38f719ec8b06...).
+[Mirror CI] Processing qa_whisper_tiny (new_model)...
+  [qa_whisper_tiny] Fetching HF repo snapshot: openai/whisper-tiny
+/opt/hostedtoolcache/Python/3.10.22/x64/lib/python3.10/site-packages/huggingface_hub/constants.py:302: FutureWarning: The `HF_HUB_ENABLE_HF_TRANSFER` environment variable is deprecated as 'hf_transfer' is not used anymore. Please use `HF_XET_HIGH_PERFORMANCE` instead to enable high performance transfer with Xet. Visit https://huggingface.co/docs/huggingface_hub/package_reference/environment_variables#hfxethighperformance for more details.
+  warnings.warn(
+Fetching 12 files:   0%|          | 0/12 [00:00<?, ?it/s]Warning: You are sending unauthenticated requests to the HF Hub. Please set a HF_TOKEN to enable higher rate limits and faster downloads.
+Fetching 12 files:  17%|█▋        | 2/12 [00:00<00:00, 11.81it/s]
+Fetching 12 files:  67%|██████▋   | 8/12 [00:00<00:00, 33.28it/s]
+Fetching 12 files: 100%|██████████| 12/12 [00:01<00:00,  6.59it/s]
+Fetching 12 files: 100%|██████████| 12/12 [00:01<00:00,  7.94it/s]
+[VALIDATE DIR OK] /home/runner/work/Anime-Dub-Manager/Anime-Dub-Manager/out/models-mirror/stage/qa_whisper_tiny/snapshot
+  [qa_whisper_tiny] Packaging deterministic archive qa--openai--whisper-tiny.tar.gz...
+[VALIDATE FILE OK] /home/runner/work/Anime-Dub-Manager/Anime-Dub-Manager/out/models-mirror/stage/qa_whisper_tiny/qa--openai--whisper-tiny.tar.gz (177112945 bytes)
+  ✓ [qa_whisper_tiny] Uploaded & verified (sha256=e83bd04953d2...).
+[Mirror CI] Processing qa_whisper_base (new_model)...
+  [qa_whisper_base] Fetching HF repo snapshot: openai/whisper-base
+/opt/hostedtoolcache/Python/3.10.22/x64/lib/python3.10/site-packages/huggingface_hub/constants.py:302: FutureWarning: The `HF_HUB_ENABLE_HF_TRANSFER` environment variable is deprecated as 'hf_transfer' is not used anymore. Please use `HF_XET_HIGH_PERFORMANCE` instead to enable high performance transfer with Xet. Visit https://huggingface.co/docs/huggingface_hub/package_reference/environment_variables#hfxethighperformance for more details.
+  warnings.warn(
+Fetching 12 files:   0%|          | 0/12 [00:00<?, ?it/s]Warning: You are sending unauthenticated requests to the HF Hub. Please set a HF_TOKEN to enable higher rate limits and faster downloads.
+Fetching 12 files:  17%|█▋        | 2/12 [00:00<00:00, 16.28it/s]
+Fetching 12 files:  50%|█████     | 6/12 [00:00<00:00, 28.76it/s]
+Fetching 12 files:  92%|█████████▏| 11/12 [00:01<00:00,  6.25it/s]
+Fetching 12 files: 100%|██████████| 12/12 [00:01<00:00,  6.43it/s]
+[VALIDATE DIR OK] /home/runner/work/Anime-Dub-Manager/Anime-Dub-Manager/out/models-mirror/stage/qa_whisper_base/snapshot
+  [qa_whisper_base] Packaging deterministic archive qa--openai--whisper-base.tar.gz...
+[VALIDATE FILE OK] /home/runner/work/Anime-Dub-Manager/Anime-Dub-Manager/out/models-mirror/stage/qa_whisper_base/qa--openai--whisper-base.tar.gz (337979746 bytes)
+  ✓ [qa_whisper_base] Uploaded & verified (sha256=3299c514c32a...).
+[Mirror CI] Published updated ai_models_manifest.json (43 models).
+[Mirror CI] Fatal error: Error: New model mirror build failed for: htdemucs (All upstream URLs failed for htdemucs: https://raw.githubusercontent.com/facebookresearch/demucs/main/demucs/remote/htdemucs.yaml -> Node validation failed: File size 21 bytes is below minimum threshold 40 bytes), m2m100_1_2b (Command failed: python3 /home/runner/work/Anime-Dub-Manager/Anime-Dub-Manager/scripts/validate_model.py --fetch-hf Xenova/m2m100_1.2b --dest-dir /home/runner/work/Anime-Dub-Manager/Anime-Dub-Manager/out/models-mirror/stage/m2m100_1_2b/snapshot --allow-patterns-json ["*.json","*.txt","*.model","onnx/*quantized.onnx"] --ignore-patterns-json ["*fp16*","*int4*","*q4*","*bnb4*"] --validate-dir /home/runner/work/Anime-Dub-Manager/Anime-Dub-Manager/out/models-mirror/stage/m2m100_1_2b/snapshot --required-files-json ["config.json","tokenizer_config.json"] --weight-exts-json [".onnx"]), ruaccent (Command failed: python3 /home/runner/work/Anime-Dub-Manager/Anime-Dub-Manager/scripts/validate_model.py --fetch-hf ruaccent/tu
+    at main (file:///home/runner/work/Anime-Dub-Manager/Anime-Dub-Manager/scripts/mirror-ai-models.mjs:681:11)
+    at process.processTicksAndRejections (node:internal/process/task_queues:103:5)
+Error: Process completed with exit code 1.

@@ -135,8 +135,27 @@ class WhisperLiveKitService {
     log.info(`[WhisperLiveKitService] Запуск sidecar процесса: python ${args.join(' ')}`);
     log.info(`[WhisperLiveKitService] Инициализация переменных окружения для Sidecar...`);
 
+    const ModelMirrorService = require('./ModelMirrorService.cjs');
+    const fasterWhisperMap = {
+      tiny: 'Systran/faster-whisper-tiny',
+      base: 'Systran/faster-whisper-base',
+      small: 'Systran/faster-whisper-small',
+      medium: 'Systran/faster-whisper-medium',
+      'large-v3': 'Systran/faster-whisper-large-v3',
+      'large-v3-turbo': 'Systran/faster-whisper-large-v3-turbo',
+      large: 'Systran/faster-whisper-large-v3',
+    };
+    const targetModel = (modelName || 'base').toLowerCase();
+    const repoId =
+      fasterWhisperMap[targetModel] ||
+      (targetModel.includes('/') ? targetModel : `Systran/faster-whisper-${targetModel}`);
+    await ModelMirrorService.ensureHfHubSnapshotModel({ repoId }).catch((err) => {
+      log.warn(`[WhisperLiveKitService] Pre-stage model ${repoId} skipped: ${err.message}`);
+    });
+
     const env = { 
       ...process.env, 
+      ...ModelMirrorService.getAiModelsEnv(),
       PYTHONIOENCODING: 'utf-8',
       PYTHONUTF8: '1',
       PYTHONPATH: wlkPythonPath

@@ -158,10 +158,20 @@ class WhisperLiveKitDiarizationService {
         log.info(`[WhisperLiveKitDiarizationService] Последняя реплика: [${subtitleLines[subtitleLines.length - 1].start} - ${subtitleLines[subtitleLines.length - 1].end}] "${subtitleLines[subtitleLines.length - 1].text}"`);
       }
 
+      const ModelMirrorService = require('./ModelMirrorService.cjs');
+      if (backend === 'sortformer') {
+        await ModelMirrorService.ensureHfHubSnapshotModel({
+          repoId: 'nvidia/diar_streaming_sortformer_4spk-v2',
+        }).catch((err) => {
+          log.warn(`[WhisperLiveKitDiarizationService] Mirror pre-stage for sortformer skipped: ${err.message}`);
+        });
+      }
+
       // Запуск дочернего процесса
       await new Promise((resolve, reject) => {
         const env = { 
           ...process.env, 
+          ...ModelMirrorService.getAiModelsEnv(),
           PYTHONIOENCODING: 'utf-8',
           PYTHONPATH: wlkPythonPath
         };

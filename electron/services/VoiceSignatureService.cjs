@@ -67,11 +67,11 @@ class VoiceSignatureService {
       const fullArgs = [scriptPath, ...args];
       log.info(`[VoiceSignatureService] Running: python ${fullArgs.join(' ')}`);
 
+      const ModelMirrorService = require('./ModelMirrorService.cjs');
       const child = spawn(pythonPath, fullArgs, {
         env: {
           ...process.env,
-          TORCH_HOME: process.env.TORCH_HOME || path.join(persistentModelsBase, 'models', 'torch'),
-          HF_HOME: process.env.HF_HOME || path.join(persistentModelsBase, 'models', 'huggingface'),
+          ...ModelMirrorService.getAiModelsEnv(),
         },
         windowsHide: true,
       });

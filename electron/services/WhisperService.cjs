@@ -342,6 +342,8 @@ class WhisperService {
       hfModelName = 'Xenova/whisper-small';
     } else if (modelName === 'medium') {
       hfModelName = 'Xenova/whisper-medium';
+    } else if (modelName === 'large-v3-turbo' || modelName === 'large-v3') {
+      hfModelName = 'onnx-community/whisper-large-v3-turbo';
     }
 
     let useBundled = false;

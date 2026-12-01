@@ -9,6 +9,56 @@ const { getFfmpegPath } = require('./ffmpegService.cjs');
 const { trackProcess } = require('../lib/ProcessTracker.cjs');
 
 class WhisperXDiarizationService {
+  async _preStageModels(model, language) {
+    try {
+      const ModelMirrorService = require('./ModelMirrorService.cjs');
+      const fasterWhisperMap = {
+        tiny: 'Systran/faster-whisper-tiny',
+        base: 'Systran/faster-whisper-base',
+        small: 'Systran/faster-whisper-small',
+        medium: 'Systran/faster-whisper-medium',
+        'large-v3': 'Systran/faster-whisper-large-v3',
+        'large-v3-turbo': 'Systran/faster-whisper-large-v3-turbo',
+        large: 'Systran/faster-whisper-large-v3',
+      };
+      const targetModel = (model || 'base').toLowerCase();
+      const repoId =
+        fasterWhisperMap[targetModel] ||
+        (targetModel.includes('/') ? targetModel : `Systran/faster-whisper-${targetModel}`);
+      await ModelMirrorService.ensureHfHubSnapshotModel({ repoId }).catch((err) => {
+        log.warn(`[WhisperXDiarizationService] Mirror pre-stage for ${repoId} skipped: ${err.message}`);
+      });
+
+      const alignMap = {
+        ru: 'jonatasgrosman/wav2vec2-large-xlsr-53-russian',
+        ja: 'jonatasgrosman/wav2vec2-large-xlsr-53-japanese',
+        en: 'jonatasgrosman/wav2vec2-large-xlsr-53-english',
+      };
+      const alignRepo = alignMap[(language || '').toLowerCase()];
+      if (alignRepo) {
+        await ModelMirrorService.ensureHfHubSnapshotModel({ repoId: alignRepo }).catch((err) => {
+          log.warn(`[WhisperXDiarizationService] Mirror pre-stage for alignment ${alignRepo} skipped: ${err.message}`);
+        });
+      }
+
+      const torchHome = process.env.TORCH_HOME || path.join(ModelMirrorService.getDefaultModelsRoot(), 'torch');
+      const vadDest = path.join(torchHome, 'whisperx-vad-segmentation.bin');
+      await ModelMirrorService.downloadSingleFileModel({
+        modelId: 'whisperx_vad_segmentation',
+        destPath: vadDest,
+        fallbackUrls: [
+          'https://whisperx.blob.core.windows.net/models/vad/whisperx-vad-segmentation.bin',
+        ],
+        format: 'torch_zip_or_pickle',
+        minBytes: 5000000,
+      }).catch((err) => {
+        log.warn(`[WhisperXDiarizationService] Mirror pre-stage for VAD skipped: ${err.message}`);
+      });
+    } catch (err) {
+      log.warn(`[WhisperXDiarizationService] Ошибка подготовки моделей из зеркала: ${err.message}`);
+    }
+  }
+
   /**
    * Запускает WhisperX для диаризации и сопоставляет результаты с существующими субтитрами.
    *
@@ -113,9 +163,16 @@ class WhisperXDiarizationService {
       log.info(`[WhisperXDiarizationService] Исполняемый файл: ${pythonPath}`);
       log.info(`[WhisperXDiarizationService] Аргументы запуска: python ${args.join(' ')}`);
 
+      await this._preStageModels(model, language);
+
       // 5. Запуск дочернего процесса WhisperX
       await new Promise((resolve, reject) => {
-        const env = { ...process.env, PYTHONIOENCODING: 'utf-8' };
+        const ModelMirrorService = require('./ModelMirrorService.cjs');
+        const env = {
+          ...process.env,
+          ...ModelMirrorService.getAiModelsEnv(),
+          PYTHONIOENCODING: 'utf-8',
+        };
         if (effectiveToken) {
           env.HF_TOKEN = effectiveToken;
         }
@@ -412,9 +469,16 @@ class WhisperXDiarizationService {
       log.info(`[WhisperXDiarizationService] Исполняемый файл: ${pythonPath}`);
       log.info(`[WhisperXDiarizationService] Аргументы запуска: python ${args.join(' ')}`);
 
+      await this._preStageModels(model, language);
+
       // 4. Запуск дочернего процесса WhisperX
       await new Promise((resolve, reject) => {
-        const env = { ...process.env, PYTHONIOENCODING: 'utf-8' };
+        const ModelMirrorService = require('./ModelMirrorService.cjs');
+        const env = {
+          ...process.env,
+          ...ModelMirrorService.getAiModelsEnv(),
+          PYTHONIOENCODING: 'utf-8',
+        };
         env.HF_TOKEN = tokenToUse;
         const ffmpegExec = getFfmpegPath();
         if (ffmpegExec) {

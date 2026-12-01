@@ -1386,6 +1386,30 @@ def process_demucs(args):
 
     emit_progress(15.0, f"Загрузка весов модели {model_name} через официальный API get_model()...")
     try:
+        import torch.hub
+        torch_hub_dir = torch.hub.get_dir()
+        ckpt_dir = os.path.join(torch_hub_dir, "checkpoints")
+        os.makedirs(ckpt_dir, exist_ok=True)
+        demucs_ckpt_map = {
+            "htdemucs": ("955717e8-8726e21a.th", "demucs_htdemucs_weights"),
+            "htdemucs_ft": ("04573f0d-f3cf25b2.th", "demucs_htdemucs_ft_vocals"),
+        }
+        ckpt_info = demucs_ckpt_map.get(model_name, ("955717e8-8726e21a.th", "demucs_htdemucs_weights"))
+        dest_ckpt = os.path.join(ckpt_dir, ckpt_info[0])
+        if not os.path.isfile(dest_ckpt) or os.path.getsize(dest_ckpt) < 50_000_000:
+            sys.stdout.write(f"LOG:[Demucs Mirror] Подготовка весов {ckpt_info[0]} перед вызовом get_model()...\n")
+            sys.stdout.flush()
+            from types import SimpleNamespace
+            fake_args = SimpleNamespace(
+                model_path=dest_ckpt,
+                model_id=ckpt_info[1],
+            )
+            download_model_cli(fake_args)
+    except Exception as d_pre_err:
+        sys.stdout.write(f"LOG:[Demucs Mirror] Предзагрузка весов через зеркало пропущена ({d_pre_err}), продолжение...\n")
+        sys.stdout.flush()
+
+    try:
         model = demucs.pretrained.get_model(model_name)
     except Exception as e:
         sys.stdout.write(f"LOG:Модель {model_name} недоступна ({e}), используется базовая 'htdemucs'...\n")
@@ -3365,6 +3389,10 @@ def download_model_cli(args):
         "htdemucs_ft": ["https://raw.githubusercontent.com/facebookresearch/demucs/main/demucs/remote/htdemucs_ft.yaml"],
         "htdemucs": ["https://raw.githubusercontent.com/facebookresearch/demucs/main/demucs/remote/htdemucs.yaml"],
         "htdemucs_vocals_bgm": ["https://raw.githubusercontent.com/facebookresearch/demucs/main/demucs/remote/htdemucs_ft.yaml"],
+        "demucs_htdemucs_weights": ["https://dl.fbaipublicfiles.com/demucs/hybrid_transformer/955717e8-8726e21a.th"],
+        "demucs_htdemucs_ft_vocals": ["https://dl.fbaipublicfiles.com/demucs/hybrid_transformer/04573f0d-f3cf25b2.th"],
+        "955717e8-8726e21a.th": ["https://dl.fbaipublicfiles.com/demucs/hybrid_transformer/955717e8-8726e21a.th"],
+        "04573f0d-f3cf25b2.th": ["https://dl.fbaipublicfiles.com/demucs/hybrid_transformer/04573f0d-f3cf25b2.th"],
         "mdx23c_8step": [
             "https://huggingface.co/Blane187/all_public_uvr_models/resolve/main/UVR_MDXNET_KARA_2.onnx",
             "https://huggingface.co/Blane187/all_public_uvr_models/resolve/main/MDX23C_D1581.ckpt",

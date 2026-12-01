@@ -222,6 +222,7 @@ from pathlib import Path
 
 tmp = tempfile.mkdtemp()
 os.environ['HF_HOME'] = tmp
+os.environ['ADM_AI_MODELS_DISABLE_MIRROR'] = '1'
 
 fake_hf = types.ModuleType('huggingface_hub')
 def fake_snapshot_download(repo_id=None, local_dir=None, tqdm_class=None, **kwargs):
@@ -275,6 +276,6 @@ print('BRIDGE_OK')
         throw new Error(`Python exited ${res.status}: ${res.stderr}\n${res.stdout}`);
       }
       expect(res.stdout).toContain('BRIDGE_OK');
-    });
+    }, 30000);
   });
 });

@@ -749,4 +749,226 @@ print('AUDIO_MIRROR_OK')
       }
     });
   });
+
+  describe('Subtitle & Review Models (OCR, Faster-Whisper, Alignment, Diarization, Demucs)', () => {
+    it('validates gzip OCR files and rejects invalid/HTML archives', async () => {
+      const dir = await makeTempDir();
+      const validGzPayload = zlib.gzipSync(Buffer.from('Tesseract trained data sample'));
+      const goodPath = path.join(dir, 'rus.traineddata.gz');
+      fs.writeFileSync(goodPath, validGzPayload);
+
+      expect(validator.validateDownloadedFile(goodPath, { format: 'gzip', minBytes: 10 }).valid).toBe(true);
+
+      const badPath = path.join(dir, 'bad.traineddata.gz');
+      fs.writeFileSync(badPath, '<!DOCTYPE html><html>404 Not Found</html>');
+      expect(validator.validateDownloadedFile(badPath, { format: 'gzip', minBytes: 10 }).valid).toBe(false);
+
+      const corruptPath = path.join(dir, 'corrupt.traineddata.gz');
+      fs.writeFileSync(corruptPath, Buffer.concat([Buffer.from([0x1f, 0x8b, 0x08]), Buffer.alloc(100, 0xff)]));
+      expect(validator.validateDownloadedFile(corruptPath, { format: 'gzip', minBytes: 10 }).valid).toBe(false);
+    });
+
+    it('validates CTranslate2 binary weights and NeMo directories', async () => {
+      const dir = await makeTempDir();
+      const ctranslateDir = path.join(dir, 'ctranslate_model');
+      fs.mkdirSync(ctranslateDir, { recursive: true });
+      fs.writeFileSync(path.join(ctranslateDir, 'config.json'), '{"vocab_size": 50000}');
+      fs.writeFileSync(path.join(ctranslateDir, 'model.bin'), Buffer.alloc(2048, 0x05));
+
+      const ctCheck = validator.validateExtractedModelDir(ctranslateDir, {
+        requiredFiles: ['config.json'],
+        requiredWeightExts: ['.bin'],
+      });
+      expect(ctCheck.valid).toBe(true);
+
+      const nemoDir = path.join(dir, 'nemo_model');
+      fs.mkdirSync(nemoDir, { recursive: true });
+      fs.writeFileSync(path.join(nemoDir, 'model_config.yaml'), 'sample_rate: 16000');
+      const ckptBuf = Buffer.alloc(2048, 0);
+      ckptBuf[0] = 0x50; // P
+      ckptBuf[1] = 0x4b; // K
+      ckptBuf[2] = 0x03;
+      ckptBuf[3] = 0x04;
+      fs.writeFileSync(path.join(nemoDir, 'model_weights.ckpt'), ckptBuf);
+
+      const nemoCheck = validator.validateExtractedModelDir(nemoDir, {
+        requiredFiles: ['model_config.yaml'],
+        requiredWeightExts: ['.ckpt', '.nemo'],
+      });
+      expect(nemoCheck.valid).toBe(true);
+    });
+
+    it('ensures all subtitle, OCR, alignment, diarization and review models exist in models-registry.json', () => {
+      const reg = validator.loadModelsRegistry();
+      const ids = reg.models.map((m: any) => m.id);
+
+      // OCR
+      expect(ids).toContain('tessdata_rus');
+      expect(ids).toContain('tessdata_eng');
+      expect(ids).toContain('tessdata_jpn');
+      expect(ids).toContain('tessdata_osd');
+
+      // Faster-Whisper
+      expect(ids).toContain('faster_whisper_tiny');
+      expect(ids).toContain('faster_whisper_base');
+      expect(ids).toContain('faster_whisper_small');
+      expect(ids).toContain('faster_whisper_medium');
+      expect(ids).toContain('faster_whisper_large_v3');
+      expect(ids).toContain('faster_whisper_large_v3_turbo');
+
+      // Subtitle ONNX
+      expect(ids).toContain('whisper_onnx_large_v3_turbo');
+
+      // Alignment
+      expect(ids).toContain('wav2vec2_ja_align');
+      expect(ids).toContain('wav2vec2_en_align');
+      expect(ids).toContain('wav2vec2_ru_gop');
+
+      // Diarization & VAD
+      expect(ids).toContain('sortformer_4spk_v2');
+      expect(ids).toContain('whisperx_vad_segmentation');
+      expect(ids).toContain('pyannote_speaker_diarization_3_1');
+
+      // Demucs stem checkpoints
+      expect(ids).toContain('demucs_htdemucs_weights');
+      expect(ids).toContain('demucs_htdemucs_ft_vocals');
+    });
+
+    it('ensureHfHubSnapshotModel unpacks snapshot and writes refs/main matching HF Hub layout', async () => {
+      const dir = await makeTempDir();
+      const hfHome = path.join(dir, 'hf_cache');
+      const snapTgz = makeUstarTarGz([
+        { name: 'config.json', content: Buffer.from('{"model_type":"faster_whisper"}', 'utf8') },
+        { name: 'model.bin', content: Buffer.alloc(2048, 0x07) },
+      ]);
+      const snapSha = sha256Hex(snapTgz);
+
+      const mirrorServer = http.createServer((req, res) => {
+        const port = (mirrorServer.address() as any).port;
+        if (req.url === '/ai_models_manifest.json') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              schemaVersion: 1,
+              models: {
+                faster_whisper_base: {
+                  id: 'faster_whisper_base',
+                  assetName: 'faster-whisper--Systran--faster-whisper-base.tar.gz',
+                  sha256: snapSha,
+                  size: snapTgz.length,
+                  url: `http://127.0.0.1:${port}/faster-whisper-base.tar.gz`,
+                },
+              },
+            })
+          );
+          return;
+        }
+        if (req.url === '/faster-whisper-base.tar.gz') {
+          res.writeHead(200, { 'Content-Length': snapTgz.length }).end(snapTgz);
+          return;
+        }
+        res.writeHead(404).end();
+      });
+
+      await new Promise<void>((r) => mirrorServer.listen(0, '127.0.0.1', r));
+      try {
+        const port = (mirrorServer.address() as any).port;
+        process.env.ADM_AI_MODELS_MANIFEST_URL = `http://127.0.0.1:${port}/ai_models_manifest.json`;
+        process.env.ADM_AI_MODELS_ASSET_BASE_URL = `http://127.0.0.1:${port}`;
+
+        const res = await ModelMirrorService.ensureHfHubSnapshotModel({
+          repoId: 'Systran/faster-whisper-base',
+          modelId: 'faster_whisper_base',
+          hfHome,
+          validationSpec: {
+            requiredFiles: ['config.json'],
+            requiredWeightExts: ['.bin'],
+            minBytes: 100,
+          },
+        });
+
+        expect(res.success).toBe(true);
+        expect(res.source).toBe('github-mirror');
+        const expectedSnapshot = path.join(
+          hfHome,
+          'hub',
+          'models--Systran--faster-whisper-base',
+          'snapshots',
+          'main'
+        );
+        expect(fs.existsSync(path.join(expectedSnapshot, 'config.json'))).toBe(true);
+        expect(fs.existsSync(path.join(expectedSnapshot, 'model.bin'))).toBe(true);
+        const refContent = fs.readFileSync(
+          path.join(hfHome, 'hub', 'models--Systran--faster-whisper-base', 'refs', 'main'),
+          'utf8'
+        );
+        expect(refContent.trim()).toBe('main');
+      } finally {
+        mirrorServer.close();
+      }
+    });
+
+    it('ocrService pre-stages tessdata models from mirror or fallback', async () => {
+      const dir = await makeTempDir();
+      const rusTessGz = zlib.gzipSync(Buffer.from('Tesseract Russian Model Data'));
+      const rusSha = sha256Hex(rusTessGz);
+
+      const mirrorServer = http.createServer((req, res) => {
+        const port = (mirrorServer.address() as any).port;
+        if (req.url === '/ai_models_manifest.json') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              schemaVersion: 1,
+              models: {
+                tessdata_rus: {
+                  id: 'tessdata_rus',
+                  assetName: 'rus.traineddata.gz',
+                  sha256: rusSha,
+                  size: rusTessGz.length,
+                  url: `http://127.0.0.1:${port}/rus.traineddata.gz`,
+                },
+              },
+            })
+          );
+          return;
+        }
+        if (req.url === '/rus.traineddata.gz') {
+          res.writeHead(200, { 'Content-Length': rusTessGz.length }).end(rusTessGz);
+          return;
+        }
+        res.writeHead(404).end();
+      });
+
+      await new Promise<void>((r) => mirrorServer.listen(0, '127.0.0.1', r));
+      try {
+        const port = (mirrorServer.address() as any).port;
+        process.env.ADM_AI_MODELS_MANIFEST_URL = `http://127.0.0.1:${port}/ai_models_manifest.json`;
+        process.env.ADM_AI_MODELS_ASSET_BASE_URL = `http://127.0.0.1:${port}`;
+        process.env.ADM_DATA_DIR = dir;
+
+        const origLoad = (Module as any)._load;
+        (Module as any)._load = function (request: string, parent: any, isMain: boolean) {
+          if (request === 'electron') {
+            return { app: { getPath: () => dir, getAppPath: () => process.cwd() } };
+          }
+          if (request === 'electron-log') {
+            return { info: () => {}, warn: () => {}, error: () => {} };
+          }
+          return origLoad.call(this, request, parent, isMain);
+        };
+
+        let ocrService: any;
+        try {
+          ocrService = require('../electron/services/ocrService.cjs');
+          const tessdataDir = await ocrService.ensureTessdataModels('rus');
+          expect(fs.existsSync(path.join(tessdataDir, 'rus.traineddata.gz'))).toBe(true);
+        } finally {
+          (Module as any)._load = origLoad;
+        }
+      } finally {
+        mirrorServer.close();
+      }
+    });
+  });
 });

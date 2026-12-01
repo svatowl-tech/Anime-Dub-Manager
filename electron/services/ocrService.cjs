@@ -3,8 +3,40 @@ const ffmpeg = require('fluent-ffmpeg');
 const fs = require('fs/promises');
 const path = require('path');
 const log = require('electron-log');
+const { app } = require('electron');
 const { cleanAssFile } = require('./subtitleService.cjs');
 const { addProcess, removeProcess } = require('./ffmpegService.cjs');
+const ModelMirrorService = require('./ModelMirrorService.cjs');
+
+async function ensureTessdataModels(language) {
+  const modelsRoot =
+    process.env.ADM_DATA_DIR ||
+    (app && typeof app.getPath === 'function' ? app.getPath('userData') : process.cwd());
+  const tessdataDir = path.join(modelsRoot, 'models', 'tessdata');
+  await fs.mkdir(tessdataDir, { recursive: true });
+
+  const langs = (typeof language === 'string' ? language.split('+') : [language]).map((l) => l.trim()).filter(Boolean);
+  for (const lang of langs) {
+    const destPath = path.join(tessdataDir, `${lang}.traineddata.gz`);
+    try {
+      await ModelMirrorService.downloadSingleFileModel({
+        modelId: `tessdata_${lang}`,
+        query: `${lang}.traineddata.gz`,
+        destPath,
+        fallbackUrls: [
+          `https://cdn.jsdelivr.net/npm/@tesseract.js-data/${lang}/4.0.0_best_int/${lang}.traineddata.gz`,
+          `https://cdn.jsdelivr.net/npm/@tesseract.js-data/${lang}/4.0.0/${lang}.traineddata.gz`,
+        ],
+        format: 'gzip',
+        minBytes: 500000,
+        onLog: (m) => log.info(`[OCR Mirror] ${m}`),
+      });
+    } catch (err) {
+      log.warn(`[OCR] Mirror download failed for tessdata_${lang} (${err.message}), worker will use upstream.`);
+    }
+  }
+  return tessdataDir;
+}
 
 async function extractHardsub(videoPath, outputAssPath, onProgress, options = {}) {
   const { 
@@ -67,7 +99,14 @@ async function extractHardsub(videoPath, outputAssPath, onProgress, options = {}
     log.info(`Performing OCR with language: ${language}...`);
     const files = (await fs.readdir(tempDir)).filter(f => f.endsWith('.png')).sort();
     log.info(`Extracted ${files.length} frames for processing.`);
-    let worker = await createWorker(language);
+
+    const tessdataDir = await ensureTessdataModels(language);
+    const workerOptions = {
+      langPath: tessdataDir,
+      cachePath: tessdataDir,
+      gzip: true,
+    };
+    let worker = await createWorker(language, undefined, workerOptions);
     const subtitles = [];
 
     if (files.length === 0) {
@@ -102,7 +141,7 @@ async function extractHardsub(videoPath, outputAssPath, onProgress, options = {}
       if ((i + 1) % 80 === 0 && i < files.length - 1) {
         log.info('Recycling Tesseract worker to free memory...');
         await worker.terminate().catch(() => {});
-        worker = await createWorker(language);
+        worker = await createWorker(language, undefined, workerOptions);
         if (global.gc) {
           try { global.gc(); } catch (e) {}
         }
@@ -180,4 +219,4 @@ Format: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text
   }
 }
 
-module.exports = { extractHardsub };
+module.exports = { extractHardsub, ensureTessdataModels };

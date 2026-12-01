@@ -88,6 +88,10 @@ function findModelSpec(query, registry = null) {
     reg.models.find((m) => m.id === q) ||
     reg.models.find((m) => m.target?.uvrModelId === q) ||
     reg.models.find((m) => m.target?.repo === q) ||
+    reg.models.find((m) => m.target?.fastWhisperModel === q) ||
+    reg.models.find((m) => m.target?.tessLang === q) ||
+    reg.models.find((m) => m.target?.langCode === q) ||
+    reg.models.find((m) => m.target?.qaModelId === q) ||
     reg.models.find((m) => m.target?.filename && m.target.filename.toLowerCase() === qLower) ||
     reg.models.find((m) => m.assetName && m.assetName.toLowerCase() === qLower) ||
     reg.models.find((m) => m.target?.modelName && m.target.modelName === q) ||
@@ -313,6 +317,27 @@ function validateDownloadedFile(filePath, opts = {}) {
       if (headerBuf.length < 2 || headerBuf[0] !== 0x1f || headerBuf[1] !== 0x8b) {
         return { valid: false, reason: 'Archive does not start with gzip magic bytes (1f 8b)' };
       }
+    } else if (format === 'gzip') {
+      if (headerBuf.length < 2 || headerBuf[0] !== 0x1f || headerBuf[1] !== 0x8b) {
+        return { valid: false, reason: 'File does not start with gzip magic bytes (1f 8b)' };
+      }
+      try {
+        const zlib = require('zlib');
+        if (stat.size <= 60 * 1024 * 1024) {
+          zlib.gunzipSync(fs.readFileSync(filePath));
+        } else {
+          const testChunk = Buffer.allocUnsafe(Math.min(65536, stat.size));
+          const fdRead = fs.openSync(filePath, 'r');
+          try {
+            fs.readSync(fdRead, testChunk, 0, testChunk.length, 0);
+          } finally {
+            fs.closeSync(fdRead);
+          }
+          zlib.inflateRawSync(testChunk.subarray(10));
+        }
+      } catch (gzErr) {
+        return { valid: false, reason: `Corrupted gzip payload: ${gzErr.message}` };
+      }
     } else if (format === 'yaml' || format === 'yml') {
       const text = fs.readFileSync(filePath, 'utf8');
       if (!text.includes(':')) {
@@ -384,8 +409,13 @@ function validateExtractedModelDir(dirPath, validationSpec = {}) {
 
   const requiredWeightExts = Array.isArray(validationSpec.requiredWeightExts) ? validationSpec.requiredWeightExts : [];
   if (requiredWeightExts.length > 0) {
+    const minWeightBytes =
+      typeof validationSpec.minWeightBytes === 'number'
+        ? validationSpec.minWeightBytes
+        : (typeof validationSpec.minBytes === 'number' ? Math.min(1000, validationSpec.minBytes) : 1000);
+
     const weightFiles = allFiles.filter(
-      (f) => requiredWeightExts.some((ext) => f.rel.toLowerCase().endsWith(ext.toLowerCase())) && f.size > 10000
+      (f) => requiredWeightExts.some((ext) => f.rel.toLowerCase().endsWith(ext.toLowerCase())) && f.size >= minWeightBytes
     );
     if (weightFiles.length === 0) {
       return {
@@ -400,8 +430,10 @@ function validateExtractedModelDir(dirPath, validationSpec = {}) {
       if (lower.endsWith('.onnx')) fmt = 'onnx';
       else if (lower.endsWith('.safetensors')) fmt = 'safetensors';
       else if (lower.endsWith('.ckpt') || lower.endsWith('.pt') || lower.endsWith('.pth')) fmt = 'torch_zip_or_pickle';
+      else if (lower.endsWith('.nemo')) fmt = 'tar_gz';
+      else if (lower.endsWith('.bin')) fmt = 'binary';
 
-      const wCheck = validateDownloadedFile(wf.abs, { format: fmt, minBytes: 10000 });
+      const wCheck = validateDownloadedFile(wf.abs, { format: fmt, minBytes: minWeightBytes });
       if (!wCheck.valid) {
         return { valid: false, reason: `Corrupted weight file ${wf.rel}: ${wCheck.reason}` };
       }

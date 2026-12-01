@@ -7,6 +7,7 @@ const https = require('https');
 const {
   getMirrorManifestUrl,
   getMirrorAssetBaseUrl,
+  resolveRegistryPath,
   loadModelsRegistry,
   findModelSpec,
   computeFileSha256,
@@ -51,6 +52,22 @@ class ModelMirrorService {
       } catch {}
     }
     return path.join(process.cwd(), 'models');
+  }
+
+  getAiModelsEnv(extra = {}) {
+    const persistentModelsBase =
+      process.env.ADM_DATA_DIR ||
+      (app && typeof app.getPath === 'function' ? app.getPath('userData') : process.cwd());
+    return {
+      TORCH_HOME: process.env.TORCH_HOME || path.join(persistentModelsBase, 'models', 'torch'),
+      HF_HOME: process.env.HF_HOME || path.join(persistentModelsBase, 'models', 'huggingface'),
+      DEEPFILTERNET_CACHE:
+        process.env.DEEPFILTERNET_CACHE || path.join(persistentModelsBase, 'models', 'deepfilternet'),
+      ADM_AI_MODELS_MANIFEST_URL: process.env.ADM_AI_MODELS_MANIFEST_URL || getMirrorManifestUrl(),
+      ADM_AI_MODELS_ASSET_BASE_URL: process.env.ADM_AI_MODELS_ASSET_BASE_URL || getMirrorAssetBaseUrl(),
+      ADM_AI_MODELS_REGISTRY_PATH: process.env.ADM_AI_MODELS_REGISTRY_PATH || resolveRegistryPath(),
+      ...extra,
+    };
   }
 
   _getManifestDiskCachePath(cacheDir = null) {
@@ -665,6 +682,132 @@ class ModelMirrorService {
       await fsp.rm(tempArchive, { force: true }).catch(() => {});
       await fsp.rm(stagingDir, { recursive: true, force: true }).catch(() => {});
     }
+  }
+
+  /**
+   * Ensures a HuggingFace hub snapshot is unpacked into $HF_HOME/hub/models--<org>--<repo>/snapshots/main
+   * with refs/main containing "main", matching the HuggingFace Hub directory cache layout.
+   */
+  async ensureHfHubSnapshotModel({
+    repoId,
+    modelId = null,
+    hfHome = null,
+    validationSpec = null,
+    onProgress = null,
+    onLog = null,
+  }) {
+    if (!repoId) throw new Error('repoId is required for ensureHfHubSnapshotModel');
+    const hubDir = hfHome
+      ? path.join(hfHome, 'hub')
+      : (process.env.HF_HOME ? path.join(process.env.HF_HOME, 'hub') : path.join(this.getDefaultModelsRoot(), 'huggingface', 'hub'));
+
+    const slug = 'models--' + String(repoId).replace(/\//g, '--');
+    const repoDir = path.join(hubDir, slug);
+    const snapshotDir = path.join(repoDir, 'snapshots', 'main');
+    const refFile = path.join(repoDir, 'refs', 'main');
+
+    let registry = null;
+    try {
+      registry = loadModelsRegistry();
+    } catch {}
+
+    const spec = findModelSpec(modelId || repoId, registry) || findModelSpec(repoId, registry);
+    const valSpec = validationSpec || spec?.validation || { requiredFiles: ['config.json'] };
+
+    // 1. Check existing snapshot
+    if (fs.existsSync(snapshotDir)) {
+      const check = validateExtractedModelDir(snapshotDir, valSpec);
+      if (check.valid) {
+        return { success: true, source: 'cache', snapshotDir, modelId: spec?.id || modelId || null };
+      }
+      if (onLog) onLog(`Локальный snapshot ${repoId} повреждён (${check.reason}), переустановка...`, 'warn');
+    }
+
+    if (process.env.ADM_AI_MODELS_DISABLE_MIRROR === '1' || !spec) {
+      return { success: false, source: 'mirror-skipped', snapshotDir, reason: spec ? 'Mirror disabled' : 'Not registered' };
+    }
+
+    const tempArchive = path.join(os.tmpdir(), `adm_hf_mirror_${spec.id}_${Date.now()}.tar.gz`);
+    const stagingDir = path.join(repoDir, `.staging_${spec.id}_${Date.now()}`);
+
+    try {
+      const manifest = await this.fetchManifest(false, hubDir);
+      const manifestEntry =
+        manifest?.models?.[spec.id] ||
+        Object.values(manifest?.models || {}).find((m) => m?.target?.repo === repoId) ||
+        null;
+
+      if (onLog) onLog(`[GitHub Mirror] Скачивание snapshot архива для ${repoId}...`);
+      const mirrorRes = await this._downloadFromMirrorEntry({
+        spec,
+        manifestEntry,
+        tempDest: tempArchive,
+        onProgress,
+        onLog,
+      });
+
+      const arcCheck = validateDownloadedFile(tempArchive, {
+        format: 'tar_gz',
+        minBytes: Number(valSpec.minBytes || spec.validation?.minBytes || 10000),
+        expectedSha256: mirrorRes.expectedSha256 || null,
+      });
+      if (!arcCheck.valid) {
+        throw new Error(`Повреждённый архив модели ${repoId}: ${arcCheck.reason}`);
+      }
+
+      await fsp.rm(stagingDir, { recursive: true, force: true }).catch(() => {});
+      await extractTarGz(tempArchive, stagingDir);
+
+      const dirCheck = validateExtractedModelDir(stagingDir, valSpec);
+      if (!dirCheck.valid) {
+        throw new Error(`Snapshot ${repoId} распакован с ошибкой: ${dirCheck.reason}`);
+      }
+
+      await this._moveDirAtomic(stagingDir, snapshotDir);
+      await fsp.mkdir(path.dirname(refFile), { recursive: true });
+      await fsp.writeFile(refFile, 'main', 'utf8');
+
+      if (onProgress) onProgress({ percent: 100, downloadedBytes: arcCheck.size, totalBytes: arcCheck.size });
+      if (onLog) onLog(`✓ HF snapshot ${repoId} успешно развернут в ${snapshotDir}`);
+      return {
+        success: true,
+        source: 'github-mirror',
+        snapshotDir,
+        sha256: mirrorRes.expectedSha256 || computeFileSha256(tempArchive),
+        modelId: spec.id,
+      };
+    } catch (err) {
+      log?.warn?.(`[ModelMirrorService] ensureHfHubSnapshotModel failed for ${repoId}: ${err.message}`);
+      return { success: false, source: 'mirror-failed', snapshotDir, error: err.message };
+    } finally {
+      await fsp.rm(tempArchive, { force: true }).catch(() => {});
+      await fsp.rm(stagingDir, { recursive: true, force: true }).catch(() => {});
+    }
+  }
+
+  /**
+   * Ensures a PyTorch torch.hub checkpoint file is present and validated under <torchHome>/hub/checkpoints/
+   */
+  async ensureTorchCheckpointFile({
+    modelId,
+    filename,
+    torchHome = null,
+    fallbackUrls = [],
+    format = 'torch_zip_or_pickle',
+    minBytes = 50000000,
+    onLog = null,
+  }) {
+    const baseDir = torchHome || (process.env.TORCH_HOME ? process.env.TORCH_HOME : path.join(this.getDefaultModelsRoot(), 'torch'));
+    const destPath = path.join(baseDir, 'hub', 'checkpoints', filename);
+    return this.downloadSingleFileModel({
+      modelId,
+      query: filename,
+      destPath,
+      fallbackUrls,
+      format,
+      minBytes,
+      onLog,
+    });
   }
 }
 
