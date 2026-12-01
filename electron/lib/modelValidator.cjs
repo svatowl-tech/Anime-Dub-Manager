@@ -433,7 +433,7 @@ function validateExtractedModelDir(dirPath, validationSpec = {}) {
       else if (lower.endsWith('.nemo')) fmt = 'tar_gz';
       else if (lower.endsWith('.bin')) fmt = 'binary';
 
-      const wCheck = validateDownloadedFile(wf.abs, { format: fmt, minBytes: minWeightBytes });
+      const wCheck = validateDownloadedFile(wf.abs, { format: lower.endsWith('.nemo') ? 'torch_zip_or_pickle' : fmt, minBytes: minWeightBytes });
       if (!wCheck.valid) {
         return { valid: false, reason: `Corrupted weight file ${wf.rel}: ${wCheck.reason}` };
       }

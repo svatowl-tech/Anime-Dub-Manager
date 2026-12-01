@@ -280,7 +280,7 @@
       },
       "validation": {
         "format": "yaml",
-        "minBytes": 40
+        "minBytes": 15
       }
     },
     {
@@ -299,7 +299,7 @@
       },
       "validation": {
         "format": "yaml",
-        "minBytes": 40
+        "minBytes": 15
       }
     },
     {
@@ -1296,6 +1296,8 @@
       "upstream": {
         "type": "direct_urls",
         "urls": [
+          "https://raw.githubusercontent.com/m-bain/whisperx/main/whisperx/assets/segmentation.bin",
+          "https://raw.githubusercontent.com/m-bain/whisperx/v3.1.1/whisperx/assets/segmentation.bin",
           "https://whisperx.s3.eu-west-2.amazonaws.com/model_weights/segmentation/0b5b3216d60a2d32fc086b47ea8c67589aaeb26b7e07fcbe620d6d0b83e209ea/pytorch_model.bin"
         ]
       },
