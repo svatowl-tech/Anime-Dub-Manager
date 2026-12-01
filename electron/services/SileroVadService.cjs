@@ -4,6 +4,8 @@ const { spawn } = require('child_process');
 const ort = require('onnxruntime-node');
 const log = require('electron-log');
 const { app } = require('electron');
+const ModelMirrorService = require('./ModelMirrorService.cjs');
+const { validateDownloadedFile } = require('../lib/modelValidator.cjs');
 
 let sessionCache = null;
 
@@ -29,11 +31,40 @@ function getSileroVadModelPath() {
     } catch (e) {}
   }
 
+  if (process.env.ADM_DATA_DIR) {
+    candidatePaths.unshift(path.join(process.env.ADM_DATA_DIR, 'models', 'silero_vad.onnx'));
+  }
+
   for (const p of candidatePaths) {
-    if (p && fs.existsSync(p)) return p;
+    if (p && validateDownloadedFile(p, { format: 'onnx', minBytes: 100000 }).valid) {
+      return p;
+    }
   }
 
   return null;
+}
+
+/**
+ * Гарантирует наличие валидной модели Silero VAD ONNX (скачивая с GitHub Mirror + upstream fallback при отсутствии)
+ */
+async function ensureSileroVadModel() {
+  const existing = getSileroVadModelPath();
+  if (existing) return existing;
+
+  const baseDir =
+    process.env.ADM_DATA_DIR ||
+    (app && typeof app.getPath === 'function' ? app.getPath('userData') : process.cwd());
+  const targetPath = path.join(baseDir, 'models', 'silero_vad.onnx');
+
+  const res = await ModelMirrorService.downloadSingleFileModel({
+    modelId: 'silero_vad',
+    query: 'silero_vad.onnx',
+    destPath: targetPath,
+    format: 'onnx',
+    minBytes: 100000,
+    onLog: (msg) => log.info(`[SileroVAD] ${msg}`),
+  });
+  return res.localPath;
 }
 
 /**
@@ -42,9 +73,9 @@ function getSileroVadModelPath() {
 async function getInferenceSession() {
   if (sessionCache) return sessionCache;
 
-  const modelPath = getSileroVadModelPath();
+  const modelPath = await ensureSileroVadModel();
   if (!modelPath) {
-    throw new Error('Модель Silero VAD (silero_vad.onnx) не найдена в ресурсах приложения');
+    throw new Error('Модель Silero VAD (silero_vad.onnx) не найдена и не удалось скачать');
   }
 
   log.info(`[SileroVAD] Загрузка ONNX модели из: ${modelPath}`);
@@ -257,5 +288,6 @@ async function detectSpeechWithSileroVad(filePath, options = {}, ffmpegExec = 'f
 
 module.exports = {
   detectSpeechWithSileroVad,
-  getSileroVadModelPath
+  getSileroVadModelPath,
+  ensureSileroVadModel
 };

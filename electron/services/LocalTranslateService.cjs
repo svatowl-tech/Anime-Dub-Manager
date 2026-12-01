@@ -3,6 +3,8 @@ const fs = require('fs/promises');
 const log = require('electron-log');
 const { app } = require('electron');
 const { initSharedOnnx } = require('../lib/onnxConfig.cjs');
+const ModelMirrorService = require('./ModelMirrorService.cjs');
+const { validateExtractedModelDir } = require('../lib/modelValidator.cjs');
 
 // Lazy loading of @huggingface/transformers with onnxruntime-web redirection
 let transformersCache = null;
@@ -82,16 +84,19 @@ class LocalTranslateService {
 
     const { pipeline, env } = getTransformers();
 
-    // Dynamically apply instance-specific local paths to the global environment
-    const fsSync = require('fs');
+    // Check if the specifically requested translation model exists in bundledModelsDir and passes validation
     let useBundled = false;
     try {
-      if (fsSync.existsSync(this.bundledModelsDir)) {
-        const contents = fsSync.readdirSync(this.bundledModelsDir);
-        log.info(`[TranslateService] Bundled models dir found. Contents: ${contents.join(', ')}`);
-        if (contents.length > 0) useBundled = true;
+      const bundledRepoPath = path.join(this.bundledModelsDir, ...this.modelName.split('/'));
+      const check = validateExtractedModelDir(bundledRepoPath, {
+        requiredFiles: ['config.json'],
+        requiredWeightExts: ['.onnx']
+      });
+      if (check.valid) {
+        log.info(`[TranslateService] Bundled model valid at: ${bundledRepoPath}`);
+        useBundled = true;
       }
-    } catch(e) {
+    } catch (e) {
       log.error(`[TranslateService] Error checking bundled models: ${e.message}`);
     }
 
@@ -109,6 +114,23 @@ class LocalTranslateService {
     this.downloadProgress = 0;
     this.loadingStatus = 'Инициализация и запуск загрузки...';
     log.info(`Starting to load translation model: ${this.modelName} from ${this.modelsDir}`);
+
+    let hasLocalMirrorFiles = useBundled;
+    if (!useBundled) {
+      const mirrorRes = await ModelMirrorService.ensureRepoModel({
+        repoId: this.modelName,
+        targetDir: this.modelsDir,
+        onProgress: (p) => {
+          if (p && typeof p.percent === 'number') {
+            this.downloadProgress = p.percent;
+            this.loadingStatus = `Загрузка модели с GitHub Mirror: ${p.percent}%`;
+            if (onProgress) onProgress(p.percent);
+          }
+        },
+        onLog: (msg) => log.info(`[TranslateService] ${msg}`),
+      });
+      hasLocalMirrorFiles = Boolean(mirrorRes.success);
+    }
     
     let lastLoggedFile = '';
     let lastLoggedProgress = 0;
@@ -178,7 +200,7 @@ class LocalTranslateService {
       }
     };
 
-    const loadWithTimeout = async () => {
+    const loadWithTimeout = async (localOnly = false) => {
       // 1200 second timeout promise (20 minutes to allow slow download on slow internet)
       const timeoutPromise = new Promise((_, reject) => {
         setTimeout(() => {
@@ -188,31 +210,48 @@ class LocalTranslateService {
 
       // Pipeline loading promise
       const pipelinePromise = (async () => {
-        log.info(`[TranslateService] Calling @xenova/transformers pipeline for model: ${this.modelName}`);
+        log.info(`[TranslateService] Calling @xenova/transformers pipeline for model: ${this.modelName} (localOnly=${localOnly})`);
         log.info(`[TranslateService] Environment: cacheDir=${env.cacheDir}, localModelPath=${env.localModelPath}, remoteHost=${env.remoteHost}`);
         this.loadingStatus = 'Запуск OnnxRuntime ядра и компиляция слоев нейросети в памяти... Пожалуйста, подождите (это может занять до 1-2 минут)...';
         const modelStartTime = Date.now();
-        
-        if (env.localModelPath) {
-          log.info(`[TranslateService] Checking if model files exist in ${env.localModelPath}/${this.modelName}`);
+
+        const prevAllowRemote = env.allowRemoteModels;
+        if (localOnly) {
+          env.allowLocalModels = true;
+          env.allowRemoteModels = false;
+        } else {
+          env.allowRemoteModels = true;
         }
 
-        const translator = await pipeline('translation', this.modelName, {
-          ...config,
-          device: 'cpu'
-        });
-        const modelDuration = Date.now() - modelStartTime;
-        log.info(`[TranslateService] Translation model ${this.modelName} loaded successfully in ${modelDuration}ms.`);
-        this.downloadProgress = 100;
-        this.loadingStatus = 'Готово';
-        return translator;
+        try {
+          const translator = await pipeline('translation', this.modelName, {
+            ...config,
+            ...(localOnly ? { local_files_only: true } : {}),
+            device: 'cpu'
+          });
+          const modelDuration = Date.now() - modelStartTime;
+          log.info(`[TranslateService] Translation model ${this.modelName} loaded successfully in ${modelDuration}ms.`);
+          this.downloadProgress = 100;
+          this.loadingStatus = 'Готово';
+          return translator;
+        } finally {
+          env.allowRemoteModels = prevAllowRemote;
+        }
       })();
 
       return Promise.race([pipelinePromise, timeoutPromise]);
     };
 
     try {
-      this.translator = await loadWithTimeout();
+      if (hasLocalMirrorFiles) {
+        try {
+          this.translator = await loadWithTimeout(true);
+          return this.translator;
+        } catch (localErr) {
+          log.warn(`[TranslateService] Local GitHub Mirror load fallback triggered (${localErr.message}), connecting upstream...`);
+        }
+      }
+      this.translator = await loadWithTimeout(false);
       return this.translator;
     } catch (err) {
       log.error(`[TranslateService] Failed to load translation model ${this.modelName} via primary host (${env.remoteHost}):`, err);

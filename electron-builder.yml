@@ -87,4 +87,7 @@ asarUnpack:
   - "**/node_modules/@xenova/transformers/**/*"
   - "**/node_modules/youtube-dl-exec/**/*"
   - "**/electron/sidecars/**/*"
+  - "**/electron/config/**/*"
+  - "**/electron/lib/**/*"
   - "**/electron/services/audio_ai_processor.py"
+  - "**/electron/services/qa_acting_analyzer.py"

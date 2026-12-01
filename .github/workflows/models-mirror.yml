@@ -1,0 +1,107 @@
+name: Sync & Validate AI Models Mirror Release
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    paths:
+      - 'electron/config/models-registry.json'
+      - 'electron/lib/modelValidator.cjs'
+      - 'scripts/mirror-ai-models.mjs'
+      - 'scripts/validate_model.py'
+      - '.github/workflows/models-mirror.yml'
+  workflow_dispatch:
+    inputs:
+      model_ids:
+        description: 'Comma-separated model IDs to rebuild (empty = only new/changed models)'
+        required: false
+        default: ''
+      force_rebuild_all:
+        description: 'Force rebuild & re-validate every model in registry'
+        type: boolean
+        required: false
+        default: false
+      delete_removed:
+        description: 'Delete GitHub Release assets for models removed from models-registry.json'
+        type: boolean
+        required: false
+        default: true
+      allow_partial:
+        description: 'Continue publishing manifest even if a brand-new model upstream fails'
+        type: boolean
+        required: false
+        default: false
+
+concurrency:
+  group: ai-models-mirror
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+env:
+  GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+  HF_TOKEN: ${{ secrets.HF_TOKEN }}
+  HF_HUB_ENABLE_HF_TRANSFER: "1"
+  PYTHONIOENCODING: "utf-8"
+  PYTHONUTF8: "1"
+
+jobs:
+  mirror_models:
+    name: Mirror & Validate AI Models
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - name: Maximize runner disk space for large model packaging
+        run: |
+          df -h
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc || true
+          df -h
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            electron/config/models-registry.json
+            electron/lib/modelValidator.cjs
+            scripts/mirror-ai-models.mjs
+            scripts/validate_model.py
+          sparse-checkout-cone-mode: false
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Setup Python 3.10
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+
+      - name: Install Python Validation & HuggingFace Dependencies
+        run: |
+          python3 -m pip install --upgrade pip
+          python3 -m pip install --no-cache-dir huggingface_hub hf_transfer safetensors onnx
+
+      - name: Sync Incremental AI Models Mirror to GitHub Release (ai-models-mirror)
+        env:
+          INPUT_MODEL_IDS: ${{ github.event.inputs.model_ids }}
+          INPUT_FORCE_REBUILD_ALL: ${{ github.event.inputs.force_rebuild_all }}
+          INPUT_DELETE_REMOVED: ${{ github.event.inputs.delete_removed }}
+          INPUT_ALLOW_PARTIAL: ${{ github.event.inputs.allow_partial }}
+        run: |
+          ARGS=()
+          if [ -n "${INPUT_MODEL_IDS}" ]; then
+            ARGS+=(--model-ids "${INPUT_MODEL_IDS}")
+          fi
+          if [ "${INPUT_FORCE_REBUILD_ALL}" = "true" ]; then
+            ARGS+=(--force-rebuild-all)
+          fi
+          if [ "${INPUT_DELETE_REMOVED}" = "false" ]; then
+            ARGS+=(--no-delete-removed)
+          fi
+          if [ "${INPUT_ALLOW_PARTIAL}" = "true" ]; then
+            ARGS+=(--allow-partial)
+          fi
+          node scripts/mirror-ai-models.mjs "${ARGS[@]}"

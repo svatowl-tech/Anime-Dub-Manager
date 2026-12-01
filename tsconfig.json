@@ -22,5 +22,14 @@
     },
     "allowImportingTsExtensions": true,
     "noEmit": true
-  }
+  },
+  "exclude": [
+    "node_modules",
+    "dist",
+    "dist-electron",
+    "mock_user_data",
+    "server_data",
+    "assets",
+    "whisperlivekit"
+  ]
 }

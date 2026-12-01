@@ -10,6 +10,8 @@ const axios = require('axios');
 const { addProcess, removeProcess, getVideoMetadata } = require('./ffmpegService.cjs');
 
 const { app } = require('electron');
+const ModelMirrorService = require('./ModelMirrorService.cjs');
+const { validateDownloadedFile, validateExtractedModelDir } = require('../lib/modelValidator.cjs');
 
 function formatSrtTime(seconds) {
   const h = Math.floor(seconds / 3600);
@@ -39,21 +41,21 @@ class WhisperService {
     const fileName = `ggml-${modelName}.bin`;
     const userPath = path.join(this.modelsDir, fileName);
 
-    try {
-      await fs.access(userPath);
+    if (validateDownloadedFile(userPath, { format: 'ggml', minBytes: 1000000 }).valid) {
       return userPath;
-    } catch {
-      if (this.bundledModelsDir) {
-        const bundledPath = path.join(this.bundledModelsDir, fileName);
-        try {
-          await fs.access(bundledPath);
-          return bundledPath;
-        } catch {
-          // ignore
-        }
-      }
-      return userPath; // Result path for downloading
     }
+
+    if (this.bundledModelsDir) {
+      const bundledPath = path.join(this.bundledModelsDir, fileName);
+      if (validateDownloadedFile(bundledPath, { format: 'ggml', minBytes: 1000000 }).valid) {
+        return bundledPath;
+      }
+      const bundledSubPath = path.join(this.bundledModelsDir, 'whisper', fileName);
+      if (validateDownloadedFile(bundledSubPath, { format: 'ggml', minBytes: 1000000 }).valid) {
+        return bundledSubPath;
+      }
+    }
+    return userPath; // Target path for downloading
   }
 
   /**
@@ -332,15 +334,23 @@ class WhisperService {
     if (onProgress) onProgress(10);
     
     const { pipeline, env } = require('@huggingface/transformers');
-    
-    const fsSync = require('fs');
+
+    let hfModelName = 'Xenova/whisper-tiny';
+    if (modelName === 'base') {
+      hfModelName = 'Xenova/whisper-base';
+    } else if (modelName === 'small') {
+      hfModelName = 'Xenova/whisper-small';
+    } else if (modelName === 'medium') {
+      hfModelName = 'Xenova/whisper-medium';
+    }
+
     let useBundled = false;
     try {
-      if (fsSync.existsSync(this.bundledModelsDir)) {
-        const contents = fsSync.readdirSync(this.bundledModelsDir);
-        if (contents.length > 0) useBundled = true;
+      const bundledRepoPath = path.join(this.bundledModelsDir, ...hfModelName.split('/'));
+      if (validateExtractedModelDir(bundledRepoPath, { requiredFiles: ['config.json'], requiredWeightExts: ['.onnx'] }).valid) {
+        useBundled = true;
       }
-    } catch(e) {
+    } catch (e) {
       log.error(`[WhisperService] Error checking bundled models in transcribeLocally: ${e.message}`);
     }
 
@@ -352,26 +362,52 @@ class WhisperService {
       env.cacheDir = this.modelsDir;
     }
 
-    let hfModelName = 'Xenova/whisper-tiny';
-    if (modelName === 'base') {
-      hfModelName = 'Xenova/whisper-base';
-    } else if (modelName === 'small') {
-      hfModelName = 'Xenova/whisper-small';
-    } else if (modelName === 'medium') {
-      hfModelName = 'Xenova/whisper-medium';
+    let hasLocalMirrorFiles = useBundled;
+    if (!useBundled) {
+      const mirrorRes = await ModelMirrorService.ensureRepoModel({
+        repoId: hfModelName,
+        targetDir: this.modelsDir,
+        onProgress: (p) => {
+          if (p && typeof p.percent === 'number' && onProgress) {
+            onProgress(Math.round(10 + (p.percent / 100) * 65));
+          }
+        },
+        onLog: (msg) => log.info(`[WhisperService] ${msg}`),
+      });
+      hasLocalMirrorFiles = Boolean(mirrorRes.success);
     }
 
-    log.info(`[WhisperService] Loading pipeline for ${hfModelName}...`);
+    log.info(`[WhisperService] Loading pipeline for ${hfModelName} (localReady=${hasLocalMirrorFiles})...`);
     if (onProgress) onProgress(20);
 
-    const transcriber = await pipeline('automatic-speech-recognition', hfModelName, {
-      progress_callback: (progress) => {
-        if (progress.status === 'progress' && onProgress) {
-          const downloadPercent = Math.round(20 + (progress.loaded / progress.total) * 60);
-          onProgress(downloadPercent);
-        }
+    let transcriber = null;
+    const prevAllowRemote = env.allowRemoteModels;
+    if (hasLocalMirrorFiles) {
+      try {
+        env.allowLocalModels = true;
+        env.allowRemoteModels = false;
+        transcriber = await pipeline('automatic-speech-recognition', hfModelName, {
+          local_files_only: true
+        });
+      } catch (localErr) {
+        log.warn(`[WhisperService] Local Whisper ONNX load fallback (${localErr.message}), connecting upstream...`);
+        transcriber = null;
+      } finally {
+        env.allowRemoteModels = prevAllowRemote;
       }
-    });
+    }
+
+    if (!transcriber) {
+      env.allowRemoteModels = true;
+      transcriber = await pipeline('automatic-speech-recognition', hfModelName, {
+        progress_callback: (progress) => {
+          if (progress.status === 'progress' && onProgress && progress.total) {
+            const downloadPercent = Math.round(20 + (progress.loaded / progress.total) * 60);
+            onProgress(downloadPercent);
+          }
+        }
+      });
+    }
 
     log.info('[WhisperService] Pipeline loaded. Reading and decoding WAV file...');
     if (onProgress) onProgress(80);

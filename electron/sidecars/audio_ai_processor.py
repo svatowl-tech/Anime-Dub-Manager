@@ -3182,73 +3182,406 @@ def process_uvr_inference(args):
     sys.stdout.write(f"RESULT:{json.dumps({'success': True, 'output': output_path, 'engine': 'uvr_neural', 'model': model_name})}\n")
     sys.stdout.flush()
 
+def _validate_binary_model_file(
+    file_path: str,
+    fmt: str = "binary",
+    min_bytes: int = 1024,
+    expected_sha256: str = None,
+    expected_size: int = None,
+):
+    import hashlib
+    import struct
+
+    if not file_path or not os.path.isfile(file_path):
+        return False, f"Файл не найден: {file_path}"
+    size = os.path.getsize(file_path)
+    eff_min = max(1, int(min_bytes or 1024))
+    if size < eff_min:
+        return False, f"Размер файла {size} байт меньше минимального порога {eff_min} байт"
+    if expected_size and int(expected_size) > 0 and size != int(expected_size):
+        return False, f"Несовпадение размера: ожидалось {expected_size}, получено {size}"
+
+    with open(file_path, "rb") as f:
+        header = f.read(512)
+
+    allow_text = fmt in ("yaml", "yml", "json")
+    snippet = header.decode("utf-8", errors="ignore").lstrip().lower()
+    err_prefixes = (
+        "<!doctype",
+        "<html",
+        "<head",
+        "<body",
+        "<?xml",
+        "version https://git-lfs.github.com/spec/v1",
+        "entry not found",
+        "404: not found",
+        "repository not found",
+    )
+    if any(snippet.startswith(p) for p in err_prefixes):
+        return False, f"Получена HTML/XML/Git-LFS заглушка вместо весов модели ({os.path.basename(file_path)})"
+    if not allow_text and snippet.startswith("{"):
+        try:
+            obj = json.loads(snippet)
+            if isinstance(obj, dict) and ("error" in obj or "message" in obj):
+                return False, f"Получен JSON ответа об ошибке: {obj.get('error') or obj.get('message')}"
+        except Exception:
+            if '"error"' in snippet or '"message"' in snippet:
+                return False, "Получен JSON об ошибке вместо бинарных весов"
+
+    if fmt == "safetensors":
+        if size < 16:
+            return False, "Слишком маленький safetensors файл"
+        hdr_len = struct.unpack("<Q", header[:8])[0]
+        if hdr_len < 2 or hdr_len > 100_000_000 or 8 + hdr_len > size:
+            return False, f"Повреждённый заголовок safetensors ({hdr_len})"
+        with open(file_path, "rb") as sf_f:
+            sf_f.seek(8)
+            hdr_obj = json.loads(sf_f.read(hdr_len).decode("utf-8"))
+        max_end = 0
+        t_cnt = 0
+        for k, v in hdr_obj.items():
+            if k == "__metadata__":
+                continue
+            if isinstance(v, dict) and isinstance(v.get("data_offsets"), list) and len(v["data_offsets"]) == 2:
+                t_cnt += 1
+                max_end = max(max_end, int(v["data_offsets"][1]))
+        if t_cnt == 0 or max_end > (size - 8 - hdr_len):
+            return False, f"Обрезанный файл safetensors (ожидалось {max_end}, доступно {size - 8 - hdr_len})"
+    elif fmt in ("pth", "pt", "ckpt", "torch_zip_or_pickle"):
+        is_zip = len(header) >= 4 and header[0:2] == b"PK" and header[2] in (3, 5)
+        is_pickle = len(header) >= 2 and header[0] == 0x80 and 2 <= header[1] <= 6
+        if not is_zip and not is_pickle:
+            return False, "Некорректная сигнатура PyTorch чекпойнта"
+    elif fmt == "onnx":
+        if len(header) < 8:
+            return False, "Слишком маленький ONNX файл"
+        tag = header[0]
+        if (tag & 0x07) > 5 or (tag >> 3) == 0:
+            return False, f"Некорректный protobuf-заголовок ONNX (0x{tag:02x})"
+    elif fmt == "onnx_or_torch":
+        ok_onnx, _ = _validate_binary_model_file(file_path, fmt="onnx", min_bytes=eff_min)
+        ok_torch, _ = _validate_binary_model_file(file_path, fmt="torch_zip_or_pickle", min_bytes=eff_min)
+        if not ok_onnx and not ok_torch:
+            return False, "Файл не является ни ONNX, ни PyTorch чекпойнтом"
+    elif fmt in ("yaml", "yml"):
+        with open(file_path, "r", encoding="utf-8", errors="replace") as yf:
+            if ":" not in yf.read():
+                return False, "Некорректный YAML файл"
+
+    if expected_sha256:
+        h = hashlib.sha256()
+        with open(file_path, "rb") as hf:
+            while True:
+                blk = hf.read(4 * 1024 * 1024)
+                if not blk:
+                    break
+                h.update(blk)
+        actual = h.hexdigest()
+        if actual.lower() != str(expected_sha256).strip().lower():
+            return False, f"Несовпадение SHA-256: ожидалось {expected_sha256}, получено {actual}"
+
+    return True, "ok"
+
+
+def _load_registry_spec_for_audio(model_id: str, filename: str) -> dict:
+    candidates = []
+    if os.environ.get("ADM_AI_MODELS_REGISTRY_PATH"):
+        candidates.append(os.environ["ADM_AI_MODELS_REGISTRY_PATH"])
+    here = os.path.dirname(os.path.abspath(__file__))
+    candidates.extend([
+        os.path.join(os.path.dirname(here), "config", "models-registry.json"),
+        os.path.join(os.getcwd(), "electron", "config", "models-registry.json"),
+    ])
+    fn_low = (filename or "").lower()
+    for cand in candidates:
+        if cand and os.path.isfile(cand):
+            try:
+                with open(cand, "r", encoding="utf-8") as f:
+                    reg = json.load(f)
+                for m in (reg.get("models") or []):
+                    tgt = m.get("target") or {}
+                    if (model_id and (m.get("id") == model_id or tgt.get("uvrModelId") == model_id)) or (
+                        fn_low and ((tgt.get("filename") or "").lower() == fn_low or (m.get("assetName") or "").lower() == fn_low)
+                    ):
+                        return m
+            except Exception:
+                pass
+    return {}
+
+
 def download_model_cli(args):
     """
-    Downloads model weights with real-time streaming progress.
+    Downloads model weights with GitHub Releases Mirror primary source,
+    strict binary/magic/SHA-256 validation, and validated upstream fallback.
     """
-    import urllib.request
+    import urllib.error
+
     target_path = args.model_path
     if not target_path:
         raise ValueError("Target --model_path is required for download_model mode")
-    
-    os.makedirs(os.path.dirname(target_path), exist_ok=True)
+
+    os.makedirs(os.path.dirname(os.path.abspath(target_path)), exist_ok=True)
     temp_target = target_path + ".download"
-    
-    # Model URLs mapping
-    url_map = {
-        "uvr_denoise_foxjoy": "https://huggingface.co/Blane187/all_public_uvr_models/resolve/main/UVR-DeNoise.pth",
-        "deepfilternet3": "https://huggingface.co/bitsydarel/deepfilternet3-onnx/resolve/main/df_dec.onnx",
-        "uvr_denoise_lite": "https://huggingface.co/Blane187/all_public_uvr_models/resolve/main/UVR-DeNoise-Lite.pth",
-        "uvr_denoise_full": "https://huggingface.co/Blane187/all_public_uvr_models/resolve/main/UVR-DeNoise.pth",
-        "reverb_foxjoy": "https://huggingface.co/Blane187/all_public_uvr_models/resolve/main/Reverb_HQ_By_FoxJoy.onnx",
-        "uvr_deecho_normal": "https://huggingface.co/Blane187/all_public_uvr_models/resolve/main/UVR-De-Echo-Normal.pth",
-        "uvr_deecho_aggressive": "https://huggingface.co/Blane187/all_public_uvr_models/resolve/main/UVR-De-Echo-Aggressive.pth",
-        "mdx_dereverb_room": "https://huggingface.co/Blane187/all_public_uvr_models/resolve/main/UVR-DeEcho-DeReverb.pth",
-        "uvr_mdx_voc_ft": "https://github.com/TRvlvr/model_repo/releases/download/all_public_uvr_models/UVR-MDX-NET-Voc_FT.onnx",
-        "uvr_mdx_inst_hq3": "https://github.com/TRvlvr/model_repo/releases/download/all_public_uvr_models/UVR-MDX-NET-Inst_HQ_3.onnx",
-        "kim_vocal_2": "https://github.com/TRvlvr/model_repo/releases/download/all_public_uvr_models/Kim_Vocal_2.onnx",
-        "voicefixer_fe": "https://huggingface.co/cqchangm/voicefixer/resolve/main/vf.ckpt",
-        "voicefixer_vocoder": "https://huggingface.co/cqchangm/voicefixer/resolve/main/model.ckpt-1490000_trimed.pt",
-        "vf.ckpt": "https://huggingface.co/cqchangm/voicefixer/resolve/main/vf.ckpt",
-        "model.ckpt-1490000_trimed.pt": "https://huggingface.co/cqchangm/voicefixer/resolve/main/model.ckpt-1490000_trimed.pt",
-        "inworld_voice_isolator": "https://huggingface.co/inworld/voice-isolator/resolve/main/denoiser.safetensors",
-        "inworld_voice_isolator_realtime": "https://huggingface.co/inworld/voice-isolator/resolve/main/denoiser_realtime.safetensors",
-        "denoiser.safetensors": "https://huggingface.co/inworld/voice-isolator/resolve/main/denoiser.safetensors",
-        "denoiser_realtime.safetensors": "https://huggingface.co/inworld/voice-isolator/resolve/main/denoiser_realtime.safetensors"
+    basename = os.path.basename(target_path)
+    model_id = getattr(args, "model_id", None) or ""
+    reg_spec = _load_registry_spec_for_audio(model_id, basename)
+
+    builtin_url_map = {
+        "uvr_denoise_foxjoy": ["https://huggingface.co/Blane187/all_public_uvr_models/resolve/main/UVR-DeNoise.pth"],
+        "deepfilternet3": ["https://huggingface.co/bitsydarel/deepfilternet3-onnx/resolve/main/df_dec.onnx"],
+        "uvr_denoise_lite": [
+            "https://huggingface.co/Blane187/all_public_uvr_models/resolve/main/UVR-DeNoise-Lite.pth",
+            "https://huggingface.co/comsharp/UVR_resources/resolve/main/models/VR_Arch/UVR-DeNoise-Lite.pth",
+        ],
+        "uvr_denoise_full": ["https://huggingface.co/Blane187/all_public_uvr_models/resolve/main/UVR-DeNoise.pth"],
+        "reverb_foxjoy": [
+            "https://huggingface.co/Blane187/all_public_uvr_models/resolve/main/Reverb_HQ_By_FoxJoy.onnx",
+            "https://github.com/TRvlvr/model_repo/releases/download/all_public_uvr_models/Reverb_HQ_By_FoxJoy.onnx",
+        ],
+        "uvr_deecho_normal": [
+            "https://huggingface.co/Blane187/all_public_uvr_models/resolve/main/UVR-De-Echo-Normal.pth",
+            "https://github.com/TRvlvr/model_repo/releases/download/all_public_uvr_models/UVR-De-Echo-Normal.pth",
+        ],
+        "uvr_deecho_aggressive": [
+            "https://huggingface.co/Blane187/all_public_uvr_models/resolve/main/UVR-De-Echo-Aggressive.pth",
+            "https://github.com/TRvlvr/model_repo/releases/download/all_public_uvr_models/UVR-De-Echo-Aggressive.pth",
+        ],
+        "mdx_dereverb_room": [
+            "https://huggingface.co/Blane187/all_public_uvr_models/resolve/main/UVR-DeEcho-DeReverb.pth",
+            "https://huggingface.co/Delik/uvr5_weights/resolve/main/VR-DeEchoDeReverb.pth",
+        ],
+        "uvr_mdx_voc_ft": [
+            "https://github.com/TRvlvr/model_repo/releases/download/all_public_uvr_models/UVR-MDX-NET-Voc_FT.onnx",
+            "https://huggingface.co/Politrees/UVR_resources/resolve/main/models/MDXNet/UVR-MDX-NET-Voc_FT.onnx",
+        ],
+        "uvr_mdx_inst_hq3": [
+            "https://github.com/TRvlvr/model_repo/releases/download/all_public_uvr_models/UVR-MDX-NET-Inst_HQ_3.onnx",
+            "https://huggingface.co/Politrees/UVR_resources/resolve/main/models/MDXNet/UVR-MDX-NET-Inst_HQ_3.onnx",
+        ],
+        "kim_vocal_2": [
+            "https://github.com/TRvlvr/model_repo/releases/download/all_public_uvr_models/Kim_Vocal_2.onnx",
+            "https://huggingface.co/Politrees/UVR_resources/resolve/main/models/MDXNet/Kim_Vocal_2.onnx",
+        ],
+        "htdemucs_ft": ["https://raw.githubusercontent.com/facebookresearch/demucs/main/demucs/remote/htdemucs_ft.yaml"],
+        "htdemucs": ["https://raw.githubusercontent.com/facebookresearch/demucs/main/demucs/remote/htdemucs.yaml"],
+        "htdemucs_vocals_bgm": ["https://raw.githubusercontent.com/facebookresearch/demucs/main/demucs/remote/htdemucs_ft.yaml"],
+        "mdx23c_8step": [
+            "https://huggingface.co/Blane187/all_public_uvr_models/resolve/main/UVR_MDXNET_KARA_2.onnx",
+            "https://huggingface.co/Blane187/all_public_uvr_models/resolve/main/MDX23C_D1581.ckpt",
+        ],
+        "hp_karaoke_uvr": [
+            "https://huggingface.co/Blane187/all_public_uvr_models/resolve/main/5_HP-Karaoke-UVR.pth",
+            "https://huggingface.co/comsharp/UVR_resources/resolve/main/models/VR_Arch/5_HP-Karaoke-UVR.pth",
+        ],
+        "mel_band_roformer_vocals": [
+            "https://huggingface.co/KimberleyJSN/melbandroformer/resolve/main/MelBandRoformer.ckpt",
+            "https://huggingface.co/Blane187/all_public_uvr_models/resolve/main/model_mel_band_roformer_ep_3005_sdr_11.4360.ckpt",
+        ],
+        "bs_roformer_viperx": [
+            "https://huggingface.co/anvuew/BS-RoFormer/resolve/main/bs_roformer_anvuew_sdr_12.45.ckpt",
+            "https://huggingface.co/Blane187/all_public_uvr_models/resolve/main/model_bs_roformer_ep_317_sdr_12.9755.ckpt",
+        ],
+        "voicefixer_fe": ["https://huggingface.co/cqchangm/voicefixer/resolve/main/vf.ckpt"],
+        "voicefixer_vocoder": ["https://huggingface.co/cqchangm/voicefixer/resolve/main/model.ckpt-1490000_trimed.pt"],
+        "vf.ckpt": ["https://huggingface.co/cqchangm/voicefixer/resolve/main/vf.ckpt"],
+        "model.ckpt-1490000_trimed.pt": ["https://huggingface.co/cqchangm/voicefixer/resolve/main/model.ckpt-1490000_trimed.pt"],
+        "inworld_voice_isolator": ["https://huggingface.co/inworld/voice-isolator/resolve/main/denoiser.safetensors"],
+        "inworld_voice_isolator_realtime": ["https://huggingface.co/inworld/voice-isolator/resolve/main/denoiser_realtime.safetensors"],
+        "denoiser.safetensors": ["https://huggingface.co/inworld/voice-isolator/resolve/main/denoiser.safetensors"],
+        "denoiser_realtime.safetensors": ["https://huggingface.co/inworld/voice-isolator/resolve/main/denoiser_realtime.safetensors"],
     }
 
-    url = url_map.get(args.model_id or "") or url_map.get(os.path.basename(target_path), "")
-    if not url:
-        raise ValueError(f"No known download URL for model_id: {args.model_id} / file: {os.path.basename(target_path)}")
+    ext_fmt = os.path.splitext(basename)[1].lower().lstrip(".")
+    expected_fmt = (reg_spec.get("validation") or {}).get("format") or (ext_fmt if ext_fmt else "binary")
+    default_min = 40 if expected_fmt in ("yaml", "yml") else 10240
+    expected_min_bytes = int((reg_spec.get("validation") or {}).get("minBytes") or default_min)
 
-    sys.stdout.write(f"LOG:Connecting to model download URL: {url}\n")
-    sys.stdout.flush()
+    def stream_to_file(url: str, out_path: str, total_expected: int = 0, offset: int = 0, timeout_s: float = 60.0):
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (compatible; AnimeDubManager/1.2)", "Accept": "*/*"})
+        with urllib.request.urlopen(req, timeout=timeout_s) as response, open(out_path, "wb") as out_file:
+            if response.status != 200:
+                raise RuntimeError(f"HTTP {response.status} ({url})")
+            hdr_size = int(response.headers.get("Content-Length") or 0)
+            total_size = total_expected or hdr_size
+            downloaded = 0
+            block_size = 1024 * 64
+            while True:
+                buf = response.read(block_size)
+                if not buf:
+                    break
+                downloaded += len(buf)
+                out_file.write(buf)
+                if total_size > 0:
+                    pct = min(99.0, ((offset + downloaded) / total_size) * 100.0)
+                    sys.stdout.write(f"PROGRESS:{pct:.1f}\n")
+                    sys.stdout.flush()
+            return downloaded
 
-    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"})
-    with urllib.request.urlopen(req, timeout=60) as response, open(temp_target, "wb") as out_file:
-        total_size = int(response.headers.get("Content-Length", 0))
-        downloaded = 0
-        block_size = 1024 * 64
-        while True:
-            buffer = response.read(block_size)
-            if not buffer:
-                break
-            downloaded += len(buffer)
-            out_file.write(buffer)
-            if total_size > 0:
-                pct = (downloaded / total_size) * 100.0
-                sys.stdout.write(f"PROGRESS:{pct:.1f}\n")
+    errors = []
+
+    # 1. Primary: GitHub Releases AI Models Mirror
+    if os.environ.get("ADM_AI_MODELS_DISABLE_MIRROR") != "1":
+        manifest_url = os.environ.get(
+            "ADM_AI_MODELS_MANIFEST_URL",
+            "https://github.com/svatowl-tech/Anime-Dub-Manager/releases/download/ai-models-mirror/ai_models_manifest.json",
+        )
+        asset_base = os.environ.get(
+            "ADM_AI_MODELS_ASSET_BASE_URL",
+            "https://github.com/svatowl-tech/Anime-Dub-Manager/releases/download/ai-models-mirror",
+        ).rstrip("/")
+        manifest_timeout = float(os.environ.get("ADM_MIRROR_TIMEOUT_SEC", "4"))
+        dl_timeout = float(os.environ.get("ADM_MIRROR_DOWNLOAD_TIMEOUT_SEC", "60"))
+
+        manifest_entry = None
+        mirror_network_down = False
+        try:
+            m_req = urllib.request.Request(manifest_url, headers={"User-Agent": "AnimeDubManager/1.2", "Accept": "application/json"})
+            with urllib.request.urlopen(m_req, timeout=manifest_timeout) as m_resp:
+                if m_resp.status == 200:
+                    m_json = json.loads(m_resp.read().decode("utf-8"))
+                    m_models = m_json.get("models") or {}
+                    manifest_entry = m_models.get(reg_spec.get("id") or model_id)
+                    if not manifest_entry:
+                        for ent in m_models.values():
+                            if isinstance(ent, dict) and ent.get("assetName") == (reg_spec.get("assetName") or basename):
+                                manifest_entry = ent
+                                break
+        except urllib.error.HTTPError:
+            pass
+        except Exception as m_err:
+            mirror_network_down = True
+            errors.append(f"GitHub Mirror manifest: {m_err}")
+
+        if not mirror_network_down:
+            asset_name = (manifest_entry or {}).get("assetName") or reg_spec.get("assetName") or basename
+            try:
+                if manifest_entry and manifest_entry.get("multipart") and manifest_entry.get("parts"):
+                    parts = manifest_entry["parts"]
+                    total_bytes = int(manifest_entry.get("size") or sum(int(p.get("size") or 0) for p in parts))
+                    part_paths = []
+                    offset = 0
+                    try:
+                        for p_i, part in enumerate(parts):
+                            p_file = f"{temp_target}.part{p_i + 1}"
+                            sys.stdout.write(f"LOG:[GitHub Mirror] Downloading part {p_i + 1}/{len(parts)}: {part.get('name')}\n")
+                            sys.stdout.flush()
+                            got = stream_to_file(part["url"], p_file, total_expected=total_bytes, offset=offset, timeout_s=dl_timeout)
+                            ok_p, reason_p = _validate_binary_model_file(
+                                p_file, fmt="binary", min_bytes=1, expected_sha256=part.get("sha256"), expected_size=part.get("size")
+                            )
+                            if not ok_p:
+                                raise RuntimeError(reason_p)
+                            part_paths.append(p_file)
+                            offset += got
+                        with open(temp_target, "wb") as merged_out:
+                            for pf in part_paths:
+                                with open(pf, "rb") as pin:
+                                    shutil.copyfileobj(pin, merged_out, length=1024 * 1024)
+                    finally:
+                        for pf in part_paths:
+                            if os.path.exists(pf):
+                                try:
+                                    os.remove(pf)
+                                except Exception:
+                                    pass
+                else:
+                    mirror_urls = []
+                    if manifest_entry and manifest_entry.get("url"):
+                        mirror_urls.append(manifest_entry["url"])
+                    direct_url = f"{asset_base}/{asset_name}"
+                    if direct_url not in mirror_urls:
+                        mirror_urls.append(direct_url)
+
+                    last_m_err = None
+                    for m_url in mirror_urls:
+                        try:
+                            sys.stdout.write(f"LOG:[GitHub Mirror] Connecting to mirror URL: {m_url}\n")
+                            sys.stdout.flush()
+                            stream_to_file(
+                                m_url,
+                                temp_target,
+                                total_expected=int((manifest_entry or {}).get("size") or 0),
+                                offset=0,
+                                timeout_s=dl_timeout if manifest_entry else min(manifest_timeout, dl_timeout),
+                            )
+                            last_m_err = None
+                            break
+                        except Exception as dl_e:
+                            last_m_err = dl_e
+                            if os.path.exists(temp_target):
+                                try:
+                                    os.remove(temp_target)
+                                except Exception:
+                                    pass
+                    if last_m_err is not None:
+                        raise last_m_err
+
+                ok, reason = _validate_binary_model_file(
+                    temp_target,
+                    fmt=expected_fmt,
+                    min_bytes=expected_min_bytes,
+                    expected_sha256=(manifest_entry or {}).get("sha256"),
+                )
+                if not ok:
+                    raise RuntimeError(f"GitHub Mirror validation failed: {reason}")
+
+                os.replace(temp_target, target_path)
+                sys.stdout.write("PROGRESS:100\n")
+                sys.stdout.write(f"LOG:[GitHub Mirror] Model verified and saved to {target_path} ({os.path.getsize(target_path)} bytes)\n")
                 sys.stdout.flush()
+                return
+            except Exception as mir_err:
+                errors.append(f"GitHub Mirror: {mir_err}")
+                sys.stdout.write(f"LOG:GitHub Mirror unavailable ({mir_err}), falling back to upstream source...\n")
+                sys.stdout.flush()
+                if os.path.exists(temp_target):
+                    try:
+                        os.remove(temp_target)
+                    except Exception:
+                        pass
 
-    if os.path.exists(temp_target) and os.path.getsize(temp_target) > 1024:
-        if os.path.exists(target_path):
-            os.remove(target_path)
-        os.rename(temp_target, target_path)
-        sys.stdout.write(f"PROGRESS:100\n")
-        sys.stdout.write(f"LOG:Model successfully downloaded to {target_path} ({os.path.getsize(target_path)} bytes)\n")
-        sys.stdout.flush()
-    else:
-        raise RuntimeError("Downloaded model file is corrupted or empty")
+    # 2. Fallback: Original upstream URLs (+ hf-mirror.com) with strict validation
+    base_urls = list(((reg_spec.get("upstream") or {}).get("urls") or []))
+    for b_u in (builtin_url_map.get(model_id) or builtin_url_map.get(basename) or []):
+        if b_u not in base_urls:
+            base_urls.append(b_u)
+
+    if not base_urls:
+        raise ValueError(f"No known download URL for model_id: {model_id} / file: {basename}")
+
+    fallback_urls = list(base_urls)
+    for u in base_urls:
+        if u.startswith("https://huggingface.co/"):
+            hf_m = u.replace("https://huggingface.co/", "https://hf-mirror.com/")
+            if hf_m not in fallback_urls:
+                fallback_urls.append(hf_m)
+
+    up_timeout = float(os.environ.get("ADM_UPSTREAM_DOWNLOAD_TIMEOUT_SEC", "60"))
+    for url in fallback_urls:
+        try:
+            sys.stdout.write(f"LOG:[Fallback Upstream] Connecting to model download URL: {url}\n")
+            sys.stdout.flush()
+            stream_to_file(url, temp_target, timeout_s=up_timeout)
+            ok, reason = _validate_binary_model_file(temp_target, fmt=expected_fmt, min_bytes=expected_min_bytes)
+            if not ok:
+                raise RuntimeError(f"Validation failed ({url}): {reason}")
+
+            os.replace(temp_target, target_path)
+            sys.stdout.write("PROGRESS:100\n")
+            sys.stdout.write(f"LOG:Model successfully downloaded and verified to {target_path} ({os.path.getsize(target_path)} bytes)\n")
+            sys.stdout.flush()
+            return
+        except Exception as up_err:
+            errors.append(f"{url}: {up_err}")
+            sys.stdout.write(f"LOG:Upstream attempt failed ({url}): {up_err}\n")
+            sys.stdout.flush()
+            if os.path.exists(temp_target):
+                try:
+                    os.remove(temp_target)
+                except Exception:
+                    pass
+
+    raise RuntimeError(f"Failed to download and validate {basename}: {' | '.join(errors)}")
 
 
 # ------------------------------------------------------------------------------

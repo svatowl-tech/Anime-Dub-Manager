@@ -1,0 +1,5 @@
+# Skip heavy desktop/binary postinstall scripts (electron, ffmpeg-static, youtube-dl-exec)
+# during Bun installs in web/preview containers so dev server startup stays fast.
+# Desktop/Electron CI builds continue to use npm ci / npm install normally.
+[install]
+ignoreScripts = true

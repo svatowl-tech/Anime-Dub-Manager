@@ -12,6 +12,8 @@ const AudioNeuralService = require('./AudioNeuralService.cjs');
 const AudioAnalysisService = require('./AudioAnalysisService.cjs');
 const { trackProcess, killAllActiveProcesses } = require('../lib/ProcessTracker.cjs');
 const { sanitizeProjectTitle, sanitizePath } = require('../lib/pathSanitizer.cjs');
+const ModelMirrorService = require('./ModelMirrorService.cjs');
+const { validateDownloadedFile } = require('../lib/modelValidator.cjs');
 
 /**
  * MODULE DATABASE (Реестр всех доступных модулей обработки с подробнейшими настройками и пресетами)
@@ -8945,12 +8947,21 @@ class MixingPipelineService {
     const modelDef = auxWeightsMap[modelId] || this.moduleDatabase.find(m => m.id === modelId) || this.moduleDatabase.find(m => m.id === 'uvr_denoise_lite');
     const filename = modelDef?.filename || (modelId === 'uvr_deecho_normal' ? 'UVR-De-Echo-Normal.pth' : 'UVR-DeNoise-Lite.pth');
     const localModelFile = path.join(uvrModelsDir, filename);
-    const isInstalled = fsSync.existsSync(localModelFile);
+    const isConfig = /\.(yaml|yml|json)$/i.test(filename);
+    const minValidBytes = isConfig ? 40 : 100000;
+    let isInstalled = false;
     let bytes = null;
-    if (isInstalled) {
-      try {
-        bytes = fsSync.statSync(localModelFile).size;
-      } catch (e) {}
+    if (fsSync.existsSync(localModelFile)) {
+      const check = validateDownloadedFile(localModelFile, {
+        format: modelDef?.format || (isConfig ? 'yaml' : 'pth'),
+        minBytes: minValidBytes
+      });
+      if (check.valid) {
+        isInstalled = true;
+        bytes = check.size;
+      } else {
+        log.warn(`[Mixing] Corrupt UVR model detected during status check (${check.reason}): ${localModelFile}`);
+      }
     }
     return {
       success: true,
@@ -8973,7 +8984,7 @@ class MixingPipelineService {
   }
 
   /**
-   * UVR MODEL: Download / Activate model file on disk
+   * UVR MODEL: Download / Activate model file on disk (GitHub Mirror primary + validated upstream fallback)
    */
   async downloadUvrModel({ modelId = 'uvr_denoise_lite', onProgress, onLog } = {}) {
     const rootUserData = app ? app.getPath('userData') : process.cwd();
@@ -8999,135 +9010,51 @@ class MixingPipelineService {
     const metaFile = `${localModelFile}.meta.json`;
     const urls = modelDef?.urls || [];
     const sizeMb = modelDef?.size_mb || 40.0;
-    const approxBytes = Math.round(sizeMb * 1024 * 1024);
-
     const isConfig = /\.(yaml|yml|json)$/i.test(filename);
-    const minValidExisting = isConfig ? 50 : 1024 * 1024;
-
-    // If an existing file on disk is smaller than threshold, it is likely a corrupted previous placeholder
-    if (fsSync.existsSync(localModelFile)) {
-      const existingSize = fsSync.statSync(localModelFile).size;
-      if (existingSize < minValidExisting) {
-        log.warn(`[Mixing] Deleting corrupted previous placeholder file (${existingSize} bytes): ${localModelFile}`);
-        try { fsSync.unlinkSync(localModelFile); } catch (e) {}
-      } else {
-        return {
-          success: true,
-          id: modelDef.id,
-          name: modelDef.name || modelDef.title,
-          filename: modelDef.filename,
-          installed_bytes: existingSize,
-          local_path: localModelFile
-        };
-      }
-    }
+    const minValidBytes = isConfig ? 40 : 100000;
+    const expectedFormat = modelDef?.format || (isConfig ? 'yaml' : 'pth');
 
     if (onLog) onLog(`Запуск загрузки модели ${filename} (${sizeMb} МБ)...`);
 
-    const downloadFromUrl = (targetUrl) => {
-      return new Promise((resolve, reject) => {
-        const https = require('https');
-        const http = require('http');
-
-        const requestWithRedirect = (curUrl, redirectCount = 0) => {
-          if (redirectCount > 8) {
-            return reject(new Error('Слишком много перенаправлений'));
-          }
-
-          const client = curUrl.startsWith('https') ? https : http;
-          const req = client.get(curUrl, {
-            headers: {
-              'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-              'Accept': '*/*'
-            }
-          }, (res) => {
-            if ([301, 302, 303, 307, 308].includes(res.statusCode) && res.headers.location) {
-              res.resume(); // CRITICAL: release socket stream before redirect
-              const redirectUrl = new URL(res.headers.location, curUrl).toString();
-              return requestWithRedirect(redirectUrl, redirectCount + 1);
-            }
-
-            if (res.statusCode !== 200) {
-              res.resume();
-              return reject(new Error(`HTTP статус: ${res.statusCode}`));
-            }
-
-            const totalBytes = parseInt(res.headers['content-length'] || String(approxBytes), 10);
-            let downloadedBytes = 0;
-            const tempFile = `${localModelFile}.download`;
-            const fileStream = fsSync.createWriteStream(tempFile);
-
-            res.on('data', (chunk) => {
-              downloadedBytes += chunk.length;
-              fileStream.write(chunk);
-              if (onProgress && totalBytes > 0) {
-                const percent = Math.min(100, Math.round((downloadedBytes / totalBytes) * 100));
-                onProgress({ percent, downloadedBytes, totalBytes });
-              }
-            });
-
-            res.on('end', () => {
-              fileStream.end(async () => {
-                try {
-                  const minTempValid = isConfig ? 50 : 1024 * 100;
-                  if (fsSync.existsSync(tempFile) && fsSync.statSync(tempFile).size > minTempValid) {
-                    await fs.rename(tempFile, localModelFile);
-                    const metaInfo = {
-                      id: modelDef.id,
-                      name: modelDef.name || modelDef.title,
-                      filename: modelDef.filename,
-                      category: modelDef.category,
-                      description: modelDef.description,
-                      size_mb: modelDef.size_mb,
-                      recommended_for: modelDef.recommended_for,
-                      engineArchitecture: modelDef.engineArchitecture,
-                      installed_bytes: downloadedBytes,
-                      local_path: localModelFile,
-                      format: modelDef.format || 'pth',
-                      installedAt: new Date().toISOString()
-                    };
-                    await fs.writeFile(metaFile, JSON.stringify(metaInfo, null, 2), 'utf8');
-                    resolve(metaInfo);
-                  } else {
-                    reject(new Error('Размер скачанного файла подозрительно мал'));
-                  }
-                } catch (err) {
-                  reject(err);
-                }
-              });
-            });
-
-            res.on('error', (err) => {
-              try { fsSync.unlinkSync(tempFile); } catch (e) {}
-              reject(err);
-            });
-          });
-
-          req.on('error', (err) => reject(err));
-          req.setTimeout(35000, () => {
-            req.destroy();
-            reject(new Error('Превышен таймаут загрузки'));
-          });
-        };
-
-        requestWithRedirect(targetUrl);
+    try {
+      const mirrorResult = await ModelMirrorService.downloadSingleFileModel({
+        modelId: modelDef.id,
+        query: filename,
+        destPath: localModelFile,
+        fallbackUrls: urls,
+        format: expectedFormat,
+        minBytes: minValidBytes,
+        onProgress,
+        onLog,
+        cacheDir: path.join(rootUserData, 'models')
       });
-    };
 
-    for (const url of urls) {
-      try {
-        if (onLog) onLog(`Подключение к источнику весов: ${url}...`);
-        const result = await downloadFromUrl(url);
-        if (onLog) onLog(`✓ Модель ${filename} успешно загружена!`);
-        return { success: true, ...result };
-      } catch (err) {
-        if (onLog) onLog(`Предупреждение при загрузке: ${err.message}`, 'warn');
-      }
+      const metaInfo = {
+        id: modelDef.id,
+        name: modelDef.name || modelDef.title,
+        filename: modelDef.filename,
+        category: modelDef.category,
+        description: modelDef.description,
+        size_mb: modelDef.size_mb,
+        recommended_for: modelDef.recommended_for,
+        engineArchitecture: modelDef.engineArchitecture,
+        installed_bytes: mirrorResult.size,
+        local_path: localModelFile,
+        format: expectedFormat,
+        source: mirrorResult.source,
+        sha256: mirrorResult.sha256 || null,
+        installedAt: new Date().toISOString()
+      };
+      await fs.writeFile(metaFile, JSON.stringify(metaInfo, null, 2), 'utf8');
+      if (onLog) onLog(`✓ Модель ${filename} готова (${mirrorResult.source})!`);
+      return { success: true, ...metaInfo };
+    } catch (mirrorOrHttpErr) {
+      if (onLog) onLog(`Предупреждение при Node-загрузке (${mirrorOrHttpErr.message}). Пробуем Python-загрузчик...`, 'warn');
     }
 
-    // Try secondary Python downloader with direct streaming
+    // Try secondary Python downloader (also checks GitHub Mirror first, then validated upstream fallback)
     try {
-      if (onLog) onLog(`Запуск прямого Python-загрузчика для ${filename}...`);
+      if (onLog) onLog(`Запуск резервного Python-загрузчика для ${filename}...`);
       await AudioNeuralService._runPythonSidecar([
         '--mode', 'download_model',
         '--model_path', localModelFile,
@@ -9138,21 +9065,27 @@ class MixingPipelineService {
         operationName: `Download Model ${filename}`
       });
 
-      const minPyValid = isConfig ? 50 : 1024 * 512;
-      if (fsSync.existsSync(localModelFile) && fsSync.statSync(localModelFile).size > minPyValid) {
-        const sz = fsSync.statSync(localModelFile).size;
+      const pyCheck = validateDownloadedFile(localModelFile, {
+        format: expectedFormat,
+        minBytes: minValidBytes
+      });
+      if (pyCheck.valid) {
         const metaInfo = {
           id: modelDef.id,
           name: modelDef.name || modelDef.title,
           filename: modelDef.filename,
-          installed_bytes: sz,
+          installed_bytes: pyCheck.size,
           local_path: localModelFile,
-          format: modelDef.format || 'pth',
+          format: expectedFormat,
+          source: 'python-sidecar',
           installedAt: new Date().toISOString()
         };
         await fs.writeFile(metaFile, JSON.stringify(metaInfo, null, 2), 'utf8');
-        if (onLog) onLog(`✓ Модель ${filename} успешно загружена через Python!`);
+        if (onLog) onLog(`✓ Модель ${filename} успешно загружена и проверена через Python!`);
         return { success: true, ...metaInfo };
+      } else {
+        try { fsSync.unlinkSync(localModelFile); } catch (e) {}
+        throw new Error(`Валидация файла из Python-загрузчика не пройдена: ${pyCheck.reason}`);
       }
     } catch (pyErr) {
       log.warn(`[Mixing] Python downloader fallback failed: ${pyErr.message}`);

@@ -50,9 +50,13 @@ export default defineConfig(({mode}) => {
       // HMR is disabled in AI Studio via DISABLE_HMR env var.
       // Do not modifyâfile watching is disabled to prevent flickering during agent edits.
       hmr: process.env.DISABLE_HMR !== 'true' && !process.env.CONTROL_PLANE_PORT,
-      watch: {
-        ignored: ['**/assets/models/**', '**/assets/ffmpeg/**', '**/dist/**']
-      }
+      ...(process.env.DISABLE_HMR === 'true' || Boolean(process.env.CONTROL_PLANE_PORT)
+        ? { ws: false as const, watch: null }
+        : {
+            watch: {
+              ignored: ['**/assets/models/**', '**/assets/ffmpeg/**', '**/dist/**', '**/mock_user_data/**'],
+            },
+          }),
     },
   };
 });

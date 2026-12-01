@@ -1,0 +1,936 @@
+{
+  "schemaVersion": 1,
+  "releaseTag": "ai-models-mirror",
+  "repository": "svatowl-tech/Anime-Dub-Manager",
+  "models": [
+    {
+      "id": "uvr_denoise_foxjoy",
+      "category": "uvr",
+      "title": "VR-DeNoise FoxJoy (Вокал / Речь)",
+      "target": { "uvrModelId": "uvr_denoise_foxjoy", "filename": "UVR-DeNoise.pth" },
+      "assetName": "UVR-DeNoise.pth",
+      "packaging": "file",
+      "sizeMb": 44.8,
+      "upstream": {
+        "type": "direct_urls",
+        "urls": [
+          "https://huggingface.co/Blane187/all_public_uvr_models/resolve/main/UVR-DeNoise.pth"
+        ]
+      },
+      "validation": {
+        "format": "pth",
+        "minBytes": 5000000
+      }
+    },
+    {
+      "id": "deepfilternet3",
+      "category": "uvr",
+      "title": "DeepFilterNet 3 ONNX (Перцептивный шумоподавитель)",
+      "target": { "uvrModelId": "deepfilternet3", "filename": "df_dec.onnx" },
+      "assetName": "df_dec.onnx",
+      "packaging": "file",
+      "sizeMb": 25.4,
+      "upstream": {
+        "type": "direct_urls",
+        "urls": [
+          "https://huggingface.co/bitsydarel/deepfilternet3-onnx/resolve/main/df_dec.onnx"
+        ]
+      },
+      "validation": {
+        "format": "onnx",
+        "minBytes": 1000000
+      }
+    },
+    {
+      "id": "inworld_voice_isolator",
+      "category": "uvr",
+      "title": "Inworld Voice Isolator v1 (48 kHz AI)",
+      "target": { "uvrModelId": "inworld_voice_isolator", "filename": "denoiser.safetensors" },
+      "assetName": "denoiser.safetensors",
+      "packaging": "file",
+      "sizeMb": 256.0,
+      "upstream": {
+        "type": "direct_urls",
+        "urls": [
+          "https://huggingface.co/inworld/voice-isolator/resolve/main/denoiser.safetensors"
+        ]
+      },
+      "validation": {
+        "format": "safetensors",
+        "minBytes": 50000000
+      }
+    },
+    {
+      "id": "inworld_voice_isolator_realtime",
+      "category": "uvr",
+      "title": "Inworld Voice Isolator v1 Realtime (58M)",
+      "target": { "uvrModelId": "inworld_voice_isolator_realtime", "filename": "denoiser_realtime.safetensors" },
+      "assetName": "denoiser_realtime.safetensors",
+      "packaging": "file",
+      "sizeMb": 233.0,
+      "upstream": {
+        "type": "direct_urls",
+        "urls": [
+          "https://huggingface.co/inworld/voice-isolator/resolve/main/denoiser_realtime.safetensors"
+        ]
+      },
+      "validation": {
+        "format": "safetensors",
+        "minBytes": 50000000
+      }
+    },
+    {
+      "id": "uvr_denoise_full",
+      "category": "uvr",
+      "title": "UVR-DeNoise Full (Глубокое подавление)",
+      "target": { "uvrModelId": "uvr_denoise_full", "filename": "UVR-DeNoise-Full.pth" },
+      "assetName": "UVR-DeNoise-Full.pth",
+      "packaging": "file",
+      "sizeMb": 44.8,
+      "upstream": {
+        "type": "direct_urls",
+        "urls": [
+          "https://huggingface.co/Blane187/all_public_uvr_models/resolve/main/UVR-DeNoise.pth"
+        ]
+      },
+      "validation": {
+        "format": "pth",
+        "minBytes": 5000000
+      }
+    },
+    {
+      "id": "uvr_denoise_lite",
+      "category": "uvr",
+      "title": "VR-DeNoise Lite (Быстрая очистка)",
+      "target": { "uvrModelId": "uvr_denoise_lite", "filename": "UVR-DeNoise-Lite.pth" },
+      "assetName": "UVR-DeNoise-Lite.pth",
+      "packaging": "file",
+      "sizeMb": 28.5,
+      "upstream": {
+        "type": "direct_urls",
+        "urls": [
+          "https://huggingface.co/Blane187/all_public_uvr_models/resolve/main/UVR-DeNoise-Lite.pth",
+          "https://huggingface.co/comsharp/UVR_resources/resolve/main/models/VR_Arch/UVR-DeNoise-Lite.pth"
+        ]
+      },
+      "validation": {
+        "format": "pth",
+        "minBytes": 5000000
+      }
+    },
+    {
+      "id": "reverb_foxjoy",
+      "category": "uvr",
+      "title": "Reverb HQ (FoxJoy)",
+      "target": { "uvrModelId": "reverb_foxjoy", "filename": "Reverb_HQ_By_FoxJoy.onnx" },
+      "assetName": "Reverb_HQ_By_FoxJoy.onnx",
+      "packaging": "file",
+      "sizeMb": 64.8,
+      "upstream": {
+        "type": "direct_urls",
+        "urls": [
+          "https://huggingface.co/Blane187/all_public_uvr_models/resolve/main/Reverb_HQ_By_FoxJoy.onnx",
+          "https://github.com/TRvlvr/model_repo/releases/download/all_public_uvr_models/Reverb_HQ_By_FoxJoy.onnx",
+          "https://huggingface.co/Politrees/UVR_resources/resolve/main/models/MDXNet/Reverb_HQ_By_FoxJoy.onnx"
+        ]
+      },
+      "validation": {
+        "format": "onnx",
+        "minBytes": 10000000
+      }
+    },
+    {
+      "id": "uvr_deecho_normal",
+      "category": "uvr",
+      "title": "UVR De-Echo Normal",
+      "target": { "uvrModelId": "uvr_deecho_normal", "filename": "UVR-De-Echo-Normal.pth" },
+      "assetName": "UVR-De-Echo-Normal.pth",
+      "packaging": "file",
+      "sizeMb": 44.5,
+      "upstream": {
+        "type": "direct_urls",
+        "urls": [
+          "https://huggingface.co/Blane187/all_public_uvr_models/resolve/main/UVR-De-Echo-Normal.pth",
+          "https://github.com/TRvlvr/model_repo/releases/download/all_public_uvr_models/UVR-De-Echo-Normal.pth",
+          "https://huggingface.co/Delik/uvr5_weights/resolve/main/VR-DeEchoNormal.pth"
+        ]
+      },
+      "validation": {
+        "format": "pth",
+        "minBytes": 10000000
+      }
+    },
+    {
+      "id": "uvr_deecho_aggressive",
+      "category": "uvr",
+      "title": "UVR De-Echo Aggressive",
+      "target": { "uvrModelId": "uvr_deecho_aggressive", "filename": "UVR-De-Echo-Aggressive.pth" },
+      "assetName": "UVR-De-Echo-Aggressive.pth",
+      "packaging": "file",
+      "sizeMb": 44.5,
+      "upstream": {
+        "type": "direct_urls",
+        "urls": [
+          "https://huggingface.co/Blane187/all_public_uvr_models/resolve/main/UVR-De-Echo-Aggressive.pth",
+          "https://github.com/TRvlvr/model_repo/releases/download/all_public_uvr_models/UVR-De-Echo-Aggressive.pth",
+          "https://huggingface.co/Delik/uvr5_weights/resolve/main/VR-DeEchoAggressive.pth"
+        ]
+      },
+      "validation": {
+        "format": "pth",
+        "minBytes": 10000000
+      }
+    },
+    {
+      "id": "mdx_dereverb_room",
+      "category": "uvr",
+      "title": "MDX Room DeReverb",
+      "target": { "uvrModelId": "mdx_dereverb_room", "filename": "UVR-DeEcho-DeReverb.pth" },
+      "assetName": "UVR-DeEcho-DeReverb.pth",
+      "packaging": "file",
+      "sizeMb": 55.2,
+      "upstream": {
+        "type": "direct_urls",
+        "urls": [
+          "https://huggingface.co/Blane187/all_public_uvr_models/resolve/main/UVR-DeEcho-DeReverb.pth",
+          "https://huggingface.co/Delik/uvr5_weights/resolve/main/VR-DeEchoDeReverb.pth"
+        ]
+      },
+      "validation": {
+        "format": "pth",
+        "minBytes": 10000000
+      }
+    },
+    {
+      "id": "uvr_mdx_voc_ft",
+      "category": "uvr",
+      "title": "UVR-MDX-NET Voc_FT (Изоляция вокала)",
+      "target": { "uvrModelId": "uvr_mdx_voc_ft", "filename": "UVR-MDX-NET-Voc_FT.onnx" },
+      "assetName": "UVR-MDX-NET-Voc_FT.onnx",
+      "packaging": "file",
+      "sizeMb": 60.5,
+      "upstream": {
+        "type": "direct_urls",
+        "urls": [
+          "https://github.com/TRvlvr/model_repo/releases/download/all_public_uvr_models/UVR-MDX-NET-Voc_FT.onnx",
+          "https://huggingface.co/Politrees/UVR_resources/resolve/main/models/MDXNet/UVR-MDX-NET-Voc_FT.onnx",
+          "https://huggingface.co/Blane187/all_public_uvr_models/resolve/main/UVR-MDX-NET-Voc_FT.onnx"
+        ]
+      },
+      "validation": {
+        "format": "onnx",
+        "minBytes": 10000000
+      }
+    },
+    {
+      "id": "uvr_mdx_inst_hq3",
+      "category": "uvr",
+      "title": "UVR-MDX-NET Inst_HQ_3 (Изоляция инструментала)",
+      "target": { "uvrModelId": "uvr_mdx_inst_hq3", "filename": "UVR-MDX-NET-Inst_HQ_3.onnx" },
+      "assetName": "UVR-MDX-NET-Inst_HQ_3.onnx",
+      "packaging": "file",
+      "sizeMb": 60.5,
+      "upstream": {
+        "type": "direct_urls",
+        "urls": [
+          "https://github.com/TRvlvr/model_repo/releases/download/all_public_uvr_models/UVR-MDX-NET-Inst_HQ_3.onnx",
+          "https://huggingface.co/Politrees/UVR_resources/resolve/main/models/MDXNet/UVR-MDX-NET-Inst_HQ_3.onnx",
+          "https://huggingface.co/Blane187/all_public_uvr_models/resolve/main/UVR-MDX-NET-Inst_HQ_3.onnx"
+        ]
+      },
+      "validation": {
+        "format": "onnx",
+        "minBytes": 10000000
+      }
+    },
+    {
+      "id": "kim_vocal_2",
+      "category": "uvr",
+      "title": "Kim Vocal 2 (MDX-Net)",
+      "target": { "uvrModelId": "kim_vocal_2", "filename": "Kim_Vocal_2.onnx" },
+      "assetName": "Kim_Vocal_2.onnx",
+      "packaging": "file",
+      "sizeMb": 65.2,
+      "upstream": {
+        "type": "direct_urls",
+        "urls": [
+          "https://github.com/TRvlvr/model_repo/releases/download/all_public_uvr_models/Kim_Vocal_2.onnx",
+          "https://huggingface.co/Politrees/UVR_resources/resolve/main/models/MDXNet/Kim_Vocal_2.onnx",
+          "https://huggingface.co/Blane187/all_public_uvr_models/resolve/main/Kim_Vocal_2.onnx"
+        ]
+      },
+      "validation": {
+        "format": "onnx",
+        "minBytes": 10000000
+      }
+    },
+    {
+      "id": "htdemucs_ft",
+      "category": "uvr",
+      "title": "HTDemucs v4 Fine-Tuned (Config Descriptor)",
+      "target": { "uvrModelId": "htdemucs_ft", "filename": "htdemucs_ft.yaml" },
+      "assetName": "htdemucs_ft.yaml",
+      "packaging": "file",
+      "sizeMb": 0.01,
+      "upstream": {
+        "type": "direct_urls",
+        "urls": [
+          "https://raw.githubusercontent.com/facebookresearch/demucs/main/demucs/remote/htdemucs_ft.yaml"
+        ]
+      },
+      "validation": {
+        "format": "yaml",
+        "minBytes": 40
+      }
+    },
+    {
+      "id": "htdemucs",
+      "category": "uvr",
+      "title": "HTDemucs v4 Standard (Config Descriptor)",
+      "target": { "uvrModelId": "htdemucs", "filename": "htdemucs.yaml" },
+      "assetName": "htdemucs.yaml",
+      "packaging": "file",
+      "sizeMb": 0.01,
+      "upstream": {
+        "type": "direct_urls",
+        "urls": [
+          "https://raw.githubusercontent.com/facebookresearch/demucs/main/demucs/remote/htdemucs.yaml"
+        ]
+      },
+      "validation": {
+        "format": "yaml",
+        "minBytes": 40
+      }
+    },
+    {
+      "id": "htdemucs_vocals_bgm",
+      "category": "uvr",
+      "title": "HTDemucs Vocals + BGM (Config Descriptor)",
+      "target": { "uvrModelId": "htdemucs_vocals_bgm", "filename": "htdemucs_vocals_bgm.yaml" },
+      "assetName": "htdemucs_vocals_bgm.yaml",
+      "packaging": "file",
+      "sizeMb": 0.01,
+      "upstream": {
+        "type": "direct_urls",
+        "urls": [
+          "https://raw.githubusercontent.com/facebookresearch/demucs/main/demucs/remote/htdemucs_ft.yaml",
+          "https://raw.githubusercontent.com/facebookresearch/demucs/main/demucs/remote/htdemucs.yaml"
+        ]
+      },
+      "validation": {
+        "format": "yaml",
+        "minBytes": 40
+      }
+    },
+    {
+      "id": "mdx23c_8step",
+      "category": "uvr",
+      "title": "MDX23C 8-Step Vocal FT",
+      "target": { "uvrModelId": "mdx23c_8step", "filename": "MDX23C-8Step-VocFT.onnx" },
+      "assetName": "MDX23C-8Step-VocFT.onnx",
+      "packaging": "file",
+      "sizeMb": 115.0,
+      "upstream": {
+        "type": "direct_urls",
+        "urls": [
+          "https://huggingface.co/Blane187/all_public_uvr_models/resolve/main/UVR_MDXNET_KARA_2.onnx",
+          "https://huggingface.co/Blane187/all_public_uvr_models/resolve/main/MDX23C_D1581.ckpt"
+        ]
+      },
+      "validation": {
+        "format": "onnx_or_torch",
+        "minBytes": 10000000
+      }
+    },
+    {
+      "id": "hp_karaoke_uvr",
+      "category": "uvr",
+      "title": "5_HP Karaoke UVR",
+      "target": { "uvrModelId": "hp_karaoke_uvr", "filename": "5_HP-Karaoke-UVR.pth" },
+      "assetName": "5_HP-Karaoke-UVR.pth",
+      "packaging": "file",
+      "sizeMb": 60.5,
+      "upstream": {
+        "type": "direct_urls",
+        "urls": [
+          "https://huggingface.co/Blane187/all_public_uvr_models/resolve/main/5_HP-Karaoke-UVR.pth",
+          "https://huggingface.co/comsharp/UVR_resources/resolve/main/models/VR_Arch/5_HP-Karaoke-UVR.pth"
+        ]
+      },
+      "validation": {
+        "format": "pth",
+        "minBytes": 10000000
+      }
+    },
+    {
+      "id": "mel_band_roformer_vocals",
+      "category": "uvr",
+      "title": "Mel-Band Roformer Vocals (SOTA)",
+      "target": { "uvrModelId": "mel_band_roformer_vocals", "filename": "mel_band_roformer_vocals_fv2.ckpt" },
+      "assetName": "mel_band_roformer_vocals_fv2.ckpt",
+      "packaging": "file",
+      "sizeMb": 182.0,
+      "upstream": {
+        "type": "direct_urls",
+        "urls": [
+          "https://huggingface.co/KimberleyJSN/melbandroformer/resolve/main/MelBandRoformer.ckpt",
+          "https://huggingface.co/Blane187/all_public_uvr_models/resolve/main/model_mel_band_roformer_ep_3005_sdr_11.4360.ckpt"
+        ]
+      },
+      "validation": {
+        "format": "ckpt",
+        "minBytes": 50000000
+      }
+    },
+    {
+      "id": "bs_roformer_viperx",
+      "category": "uvr",
+      "title": "BS-Roformer Viperx 1297",
+      "target": { "uvrModelId": "bs_roformer_viperx", "filename": "aufr33_jarredou_BS_Roformer.ckpt" },
+      "assetName": "aufr33_jarredou_BS_Roformer.ckpt",
+      "packaging": "file",
+      "sizeMb": 171.5,
+      "upstream": {
+        "type": "direct_urls",
+        "urls": [
+          "https://huggingface.co/anvuew/BS-RoFormer/resolve/main/bs_roformer_anvuew_sdr_12.45.ckpt",
+          "https://huggingface.co/Blane187/all_public_uvr_models/resolve/main/model_bs_roformer_ep_317_sdr_12.9755.ckpt"
+        ]
+      },
+      "validation": {
+        "format": "ckpt",
+        "minBytes": 50000000
+      }
+    },
+    {
+      "id": "voicefixer_fe",
+      "category": "uvr",
+      "title": "VoiceFixer Harmonic Restorer",
+      "target": { "uvrModelId": "voicefixer_fe", "filename": "vf.ckpt" },
+      "assetName": "vf.ckpt",
+      "packaging": "file",
+      "sizeMb": 112.0,
+      "upstream": {
+        "type": "direct_urls",
+        "urls": [
+          "https://huggingface.co/cqchangm/voicefixer/resolve/main/vf.ckpt"
+        ]
+      },
+      "validation": {
+        "format": "ckpt",
+        "minBytes": 20000000
+      }
+    },
+    {
+      "id": "voicefixer_vocoder",
+      "category": "uvr",
+      "title": "VoiceFixer TFGAN Neural Vocoder",
+      "target": { "uvrModelId": "voicefixer_vocoder", "filename": "model.ckpt-1490000_trimed.pt" },
+      "assetName": "model.ckpt-1490000_trimed.pt",
+      "packaging": "file",
+      "sizeMb": 130.0,
+      "upstream": {
+        "type": "direct_urls",
+        "urls": [
+          "https://huggingface.co/cqchangm/voicefixer/resolve/main/model.ckpt-1490000_trimed.pt"
+        ]
+      },
+      "validation": {
+        "format": "pt",
+        "minBytes": 20000000
+      }
+    },
+    {
+      "id": "silero_vad",
+      "category": "vad",
+      "title": "Silero VAD v5 ONNX",
+      "target": { "filename": "silero_vad.onnx" },
+      "assetName": "silero_vad.onnx",
+      "packaging": "file",
+      "sizeMb": 2.2,
+      "upstream": {
+        "type": "direct_urls",
+        "urls": [
+          "https://raw.githubusercontent.com/snakers4/silero-vad/v5.0/files/silero_vad.onnx"
+        ]
+      },
+      "validation": {
+        "format": "onnx",
+        "minBytes": 100000
+      }
+    },
+    {
+      "id": "whisper_ggml_tiny",
+      "category": "whisper_ggml",
+      "title": "Whisper GGML Tiny",
+      "target": { "modelName": "tiny", "filename": "ggml-tiny.bin" },
+      "assetName": "ggml-tiny.bin",
+      "packaging": "file",
+      "sizeMb": 75.0,
+      "upstream": {
+        "type": "direct_urls",
+        "urls": [
+          "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.bin"
+        ]
+      },
+      "validation": {
+        "format": "ggml",
+        "minBytes": 20000000
+      }
+    },
+    {
+      "id": "whisper_ggml_base",
+      "category": "whisper_ggml",
+      "title": "Whisper GGML Base",
+      "target": { "modelName": "base", "filename": "ggml-base.bin" },
+      "assetName": "ggml-base.bin",
+      "packaging": "file",
+      "sizeMb": 142.0,
+      "upstream": {
+        "type": "direct_urls",
+        "urls": [
+          "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin"
+        ]
+      },
+      "validation": {
+        "format": "ggml",
+        "minBytes": 50000000
+      }
+    },
+    {
+      "id": "whisper_ggml_small",
+      "category": "whisper_ggml",
+      "title": "Whisper GGML Small",
+      "target": { "modelName": "small", "filename": "ggml-small.bin" },
+      "assetName": "ggml-small.bin",
+      "packaging": "file",
+      "sizeMb": 466.0,
+      "upstream": {
+        "type": "direct_urls",
+        "urls": [
+          "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.bin"
+        ]
+      },
+      "validation": {
+        "format": "ggml",
+        "minBytes": 100000000
+      }
+    },
+    {
+      "id": "whisper_ggml_medium",
+      "category": "whisper_ggml",
+      "title": "Whisper GGML Medium",
+      "target": { "modelName": "medium", "filename": "ggml-medium.bin" },
+      "assetName": "ggml-medium.bin",
+      "packaging": "file",
+      "sizeMb": 1460.0,
+      "upstream": {
+        "type": "direct_urls",
+        "urls": [
+          "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-medium.bin"
+        ]
+      },
+      "validation": {
+        "format": "ggml",
+        "minBytes": 300000000
+      }
+    },
+    {
+      "id": "whisper_ggml_large_v3_turbo",
+      "category": "whisper_ggml",
+      "title": "Whisper GGML Large v3 Turbo",
+      "target": { "modelName": "large-v3-turbo", "filename": "ggml-large-v3-turbo.bin" },
+      "assetName": "ggml-large-v3-turbo.bin",
+      "packaging": "file",
+      "sizeMb": 1550.0,
+      "upstream": {
+        "type": "direct_urls",
+        "urls": [
+          "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo.bin"
+        ]
+      },
+      "validation": {
+        "format": "ggml",
+        "minBytes": 300000000
+      }
+    },
+    {
+      "id": "pyannote_segmentation_3_0",
+      "category": "transformers_onnx",
+      "title": "Pyannote Segmentation 3.0 (ONNX Diarization)",
+      "target": { "repo": "onnx-community/pyannote-segmentation-3.0" },
+      "assetName": "transformers--onnx-community--pyannote-segmentation-3.0.tar.gz",
+      "packaging": "tar.gz",
+      "sizeMb": 15.0,
+      "upstream": {
+        "type": "hf_repo",
+        "repo": "onnx-community/pyannote-segmentation-3.0",
+        "allowPatterns": ["*.json", "*.txt", "onnx/model*.onnx"],
+        "ignorePatterns": ["*fp16*", "*int4*", "*q4*", "*bnb4*"]
+      },
+      "validation": {
+        "format": "tar_gz",
+        "minBytes": 500000,
+        "requiredFiles": ["config.json", "preprocessor_config.json"],
+        "requiredWeightExts": [".onnx"]
+      }
+    },
+    {
+      "id": "m2m100_418M",
+      "category": "transformers_onnx",
+      "title": "M2M-100 418M (ONNX Translation)",
+      "target": { "repo": "Xenova/m2m100_418M" },
+      "assetName": "transformers--Xenova--m2m100_418M.tar.gz",
+      "packaging": "tar.gz",
+      "sizeMb": 410.0,
+      "upstream": {
+        "type": "hf_repo",
+        "repo": "Xenova/m2m100_418M",
+        "allowPatterns": ["*.json", "*.txt", "*.model", "onnx/*quantized.onnx"],
+        "ignorePatterns": ["*fp16*", "*int4*", "*q4*", "*bnb4*"]
+      },
+      "validation": {
+        "format": "tar_gz",
+        "minBytes": 100000000,
+        "requiredFiles": ["config.json", "tokenizer_config.json"],
+        "requiredWeightExts": [".onnx"]
+      }
+    },
+    {
+      "id": "nllb_200_distilled_600M",
+      "category": "transformers_onnx",
+      "title": "NLLB-200 Distilled 600M (ONNX Translation)",
+      "target": { "repo": "Xenova/nllb-200-distilled-600M" },
+      "assetName": "transformers--Xenova--nllb-200-distilled-600M.tar.gz",
+      "packaging": "tar.gz",
+      "sizeMb": 620.0,
+      "upstream": {
+        "type": "hf_repo",
+        "repo": "Xenova/nllb-200-distilled-600M",
+        "allowPatterns": ["*.json", "*.txt", "*.model", "onnx/*quantized.onnx"],
+        "ignorePatterns": ["*fp16*", "*int4*", "*q4*", "*bnb4*"]
+      },
+      "validation": {
+        "format": "tar_gz",
+        "minBytes": 150000000,
+        "requiredFiles": ["config.json", "tokenizer_config.json"],
+        "requiredWeightExts": [".onnx"]
+      }
+    },
+    {
+      "id": "m2m100_1_2b",
+      "category": "transformers_onnx",
+      "title": "M2M-100 1.2B (ONNX Translation)",
+      "target": { "repo": "Xenova/m2m100_1.2b" },
+      "assetName": "transformers--Xenova--m2m100_1.2b.tar.gz",
+      "packaging": "tar.gz",
+      "sizeMb": 1200.0,
+      "upstream": {
+        "type": "hf_repo",
+        "repo": "Xenova/m2m100_1.2b",
+        "allowPatterns": ["*.json", "*.txt", "*.model", "onnx/*quantized.onnx"],
+        "ignorePatterns": ["*fp16*", "*int4*", "*q4*", "*bnb4*"]
+      },
+      "validation": {
+        "format": "tar_gz",
+        "minBytes": 300000000,
+        "requiredFiles": ["config.json", "tokenizer_config.json"],
+        "requiredWeightExts": [".onnx"]
+      }
+    },
+    {
+      "id": "whisper_onnx_tiny",
+      "category": "transformers_onnx",
+      "title": "Whisper Tiny ONNX (Transformers.js)",
+      "target": { "repo": "Xenova/whisper-tiny" },
+      "assetName": "transformers--Xenova--whisper-tiny.tar.gz",
+      "packaging": "tar.gz",
+      "sizeMb": 95.0,
+      "upstream": {
+        "type": "hf_repo",
+        "repo": "Xenova/whisper-tiny",
+        "allowPatterns": ["*.json", "*.txt", "onnx/*quantized.onnx", "onnx/encoder_model.onnx", "onnx/decoder_model_merged.onnx"],
+        "ignorePatterns": ["*fp16*", "*int4*", "*q4*", "*bnb4*"]
+      },
+      "validation": {
+        "format": "tar_gz",
+        "minBytes": 20000000,
+        "requiredFiles": ["config.json"],
+        "requiredWeightExts": [".onnx"]
+      }
+    },
+    {
+      "id": "whisper_onnx_base",
+      "category": "transformers_onnx",
+      "title": "Whisper Base ONNX (Transformers.js)",
+      "target": { "repo": "Xenova/whisper-base" },
+      "assetName": "transformers--Xenova--whisper-base.tar.gz",
+      "packaging": "tar.gz",
+      "sizeMb": 165.0,
+      "upstream": {
+        "type": "hf_repo",
+        "repo": "Xenova/whisper-base",
+        "allowPatterns": ["*.json", "*.txt", "onnx/*quantized.onnx", "onnx/encoder_model.onnx", "onnx/decoder_model_merged.onnx"],
+        "ignorePatterns": ["*fp16*", "*int4*", "*q4*", "*bnb4*"]
+      },
+      "validation": {
+        "format": "tar_gz",
+        "minBytes": 40000000,
+        "requiredFiles": ["config.json"],
+        "requiredWeightExts": [".onnx"]
+      }
+    },
+    {
+      "id": "whisper_onnx_small",
+      "category": "transformers_onnx",
+      "title": "Whisper Small ONNX (Transformers.js)",
+      "target": { "repo": "Xenova/whisper-small" },
+      "assetName": "transformers--Xenova--whisper-small.tar.gz",
+      "packaging": "tar.gz",
+      "sizeMb": 510.0,
+      "upstream": {
+        "type": "hf_repo",
+        "repo": "Xenova/whisper-small",
+        "allowPatterns": ["*.json", "*.txt", "onnx/*quantized.onnx", "onnx/encoder_model.onnx", "onnx/decoder_model_merged.onnx"],
+        "ignorePatterns": ["*fp16*", "*int4*", "*q4*", "*bnb4*"]
+      },
+      "validation": {
+        "format": "tar_gz",
+        "minBytes": 120000000,
+        "requiredFiles": ["config.json"],
+        "requiredWeightExts": [".onnx"]
+      }
+    },
+    {
+      "id": "whisper_onnx_medium",
+      "category": "transformers_onnx",
+      "title": "Whisper Medium ONNX (Transformers.js)",
+      "target": { "repo": "Xenova/whisper-medium" },
+      "assetName": "transformers--Xenova--whisper-medium.tar.gz",
+      "packaging": "tar.gz",
+      "sizeMb": 1500.0,
+      "upstream": {
+        "type": "hf_repo",
+        "repo": "Xenova/whisper-medium",
+        "allowPatterns": ["*.json", "*.txt", "onnx/*quantized.onnx"],
+        "ignorePatterns": ["*fp16*", "*int4*", "*q4*", "*bnb4*"]
+      },
+      "validation": {
+        "format": "tar_gz",
+        "minBytes": 300000000,
+        "requiredFiles": ["config.json"],
+        "requiredWeightExts": [".onnx"]
+      }
+    },
+    {
+      "id": "whisper_small",
+      "category": "qa_acting",
+      "title": "Whisper Small (сбивки и тайминги слов)",
+      "target": { "qaModelId": "whisper_small", "repo": "openai/whisper-small", "kind": "hf_snapshot", "profile": "fast_diction" },
+      "assetName": "qa--openai--whisper-small.tar.gz",
+      "packaging": "tar.gz",
+      "sizeMb": 960.0,
+      "upstream": {
+        "type": "hf_repo",
+        "repo": "openai/whisper-small",
+        "allowPatterns": ["*.json", "*.txt", "*.safetensors", "*.bin", "merges.txt", "vocab.json", "tokenizer*"],
+        "ignorePatterns": ["*.h5", "*.msgpack", "*.ot", "*.tflite"]
+      },
+      "validation": {
+        "format": "tar_gz",
+        "minBytes": 200000000,
+        "requiredFiles": ["config.json"],
+        "requiredWeightExts": [".safetensors", ".bin"]
+      }
+    },
+    {
+      "id": "wav2vec2_ru_gop",
+      "category": "qa_acting",
+      "title": "Wav2Vec2 XLSR-53 Russian (чёткость дикции и фонемы)",
+      "target": { "qaModelId": "wav2vec2_ru_gop", "repo": "jonatasgrosman/wav2vec2-large-xlsr-53-russian", "kind": "hf_snapshot", "profile": "fast_diction" },
+      "assetName": "qa--jonatasgrosman--wav2vec2-large-xlsr-53-russian.tar.gz",
+      "packaging": "tar.gz",
+      "sizeMb": 1200.0,
+      "upstream": {
+        "type": "hf_repo",
+        "repo": "jonatasgrosman/wav2vec2-large-xlsr-53-russian",
+        "allowPatterns": ["*.json", "*.txt", "*.safetensors", "*.bin", "vocab*"],
+        "ignorePatterns": ["*.h5", "*.msgpack", "*.ot", "*.tflite"]
+      },
+      "validation": {
+        "format": "tar_gz",
+        "minBytes": 300000000,
+        "requiredFiles": ["config.json"],
+        "requiredWeightExts": [".safetensors", ".bin"]
+      }
+    },
+    {
+      "id": "ruaccent",
+      "category": "qa_acting",
+      "title": "RUAccent ONNX (ударения в русском языке)",
+      "target": { "qaModelId": "ruaccent", "repo": "ruaccent/turbo3.1", "kind": "ruaccent", "profile": "fast_diction" },
+      "assetName": "qa--ruaccent--turbo3.1.tar.gz",
+      "packaging": "tar.gz",
+      "sizeMb": 210.0,
+      "upstream": {
+        "type": "hf_repo",
+        "repo": "ruaccent/turbo3.1",
+        "allowPatterns": ["*"],
+        "ignorePatterns": ["*.h5", "*.msgpack"]
+      },
+      "validation": {
+        "format": "tar_gz",
+        "minBytes": 10000000,
+        "requiredFiles": [],
+        "requiredWeightExts": [".onnx", ".bin", ".safetensors"]
+      }
+    },
+    {
+      "id": "ast_audioset",
+      "category": "qa_acting",
+      "title": "AST AudioSet (кашель, вздохи, клики, оговорки)",
+      "target": { "qaModelId": "ast_audioset", "repo": "MIT/ast-finetuned-audioset-10-10-0.4593", "kind": "hf_snapshot", "profile": "full_acting" },
+      "assetName": "qa--MIT--ast-finetuned-audioset-10-10-0.4593.tar.gz",
+      "packaging": "tar.gz",
+      "sizeMb": 345.0,
+      "upstream": {
+        "type": "hf_repo",
+        "repo": "MIT/ast-finetuned-audioset-10-10-0.4593",
+        "allowPatterns": ["*.json", "*.txt", "*.safetensors", "*.bin"],
+        "ignorePatterns": ["*.h5", "*.msgpack", "*.ot", "*.tflite"]
+      },
+      "validation": {
+        "format": "tar_gz",
+        "minBytes": 100000000,
+        "requiredFiles": ["config.json"],
+        "requiredWeightExts": [".safetensors", ".bin"]
+      }
+    },
+    {
+      "id": "emotion_msp_dim",
+      "category": "qa_acting",
+      "title": "MSP-Dim Emotion (энергетика, доминантность, валентность JP↔RU)",
+      "target": { "qaModelId": "emotion_msp_dim", "repo": "audeering/wav2vec2-large-robust-12-ft-emotion-msp-dim", "kind": "hf_snapshot", "profile": "full_acting" },
+      "assetName": "qa--audeering--wav2vec2-large-robust-12-ft-emotion-msp-dim.tar.gz",
+      "packaging": "tar.gz",
+      "sizeMb": 660.0,
+      "upstream": {
+        "type": "hf_repo",
+        "repo": "audeering/wav2vec2-large-robust-12-ft-emotion-msp-dim",
+        "allowPatterns": ["*.json", "*.txt", "*.safetensors", "*.bin", "vocab*"],
+        "ignorePatterns": ["*.h5", "*.msgpack", "*.ot", "*.tflite"]
+      },
+      "validation": {
+        "format": "tar_gz",
+        "minBytes": 150000000,
+        "requiredFiles": ["config.json"],
+        "requiredWeightExts": [".safetensors", ".bin"]
+      }
+    },
+    {
+      "id": "emotion_ru",
+      "category": "qa_acting",
+      "title": "Aniemore Russian Emotion (эмоции в русской речи)",
+      "target": { "qaModelId": "emotion_ru", "repo": "Aniemore/wav2vec2-xlsr-53-russian-emotion-recognition", "kind": "hf_snapshot", "profile": "full_acting" },
+      "assetName": "qa--Aniemore--wav2vec2-xlsr-53-russian-emotion-recognition.tar.gz",
+      "packaging": "tar.gz",
+      "sizeMb": 1200.0,
+      "upstream": {
+        "type": "hf_repo",
+        "repo": "Aniemore/wav2vec2-xlsr-53-russian-emotion-recognition",
+        "allowPatterns": ["*.json", "*.txt", "*.safetensors", "*.bin", "*.py", "vocab*"],
+        "ignorePatterns": ["*.h5", "*.msgpack", "*.ot", "*.tflite"]
+      },
+      "validation": {
+        "format": "tar_gz",
+        "minBytes": 300000000,
+        "requiredFiles": ["config.json"],
+        "requiredWeightExts": [".safetensors", ".bin"]
+      }
+    },
+    {
+      "id": "age_gender",
+      "category": "qa_acting",
+      "title": "Wav2Vec2 Age & Gender (возраст и тембр персонажа)",
+      "target": { "qaModelId": "age_gender", "repo": "audeering/wav2vec2-large-robust-24-ft-age-gender", "kind": "hf_snapshot", "profile": "full_acting" },
+      "assetName": "qa--audeering--wav2vec2-large-robust-24-ft-age-gender.tar.gz",
+      "packaging": "tar.gz",
+      "sizeMb": 1250.0,
+      "upstream": {
+        "type": "hf_repo",
+        "repo": "audeering/wav2vec2-large-robust-24-ft-age-gender",
+        "allowPatterns": ["*.json", "*.txt", "*.safetensors", "*.bin", "vocab*"],
+        "ignorePatterns": ["*.h5", "*.msgpack", "*.ot", "*.tflite"]
+      },
+      "validation": {
+        "format": "tar_gz",
+        "minBytes": 300000000,
+        "requiredFiles": ["config.json"],
+        "requiredWeightExts": [".safetensors", ".bin"]
+      }
+    },
+    {
+      "id": "ecapa_speaker",
+      "category": "qa_acting",
+      "title": "SpeechBrain ECAPA-TDNN (сходство голоса с базой ролей)",
+      "target": { "qaModelId": "ecapa_speaker", "repo": "speechbrain/spkrec-ecapa-voxceleb", "kind": "speechbrain", "profile": "full_acting" },
+      "assetName": "qa--speechbrain--spkrec-ecapa-voxceleb.tar.gz",
+      "packaging": "tar.gz",
+      "sizeMb": 95.0,
+      "upstream": {
+        "type": "hf_repo",
+        "repo": "speechbrain/spkrec-ecapa-voxceleb",
+        "allowPatterns": ["*.ckpt", "*.pt", "*.yaml", "*.yml", "*.json", "*.txt", "*.py"],
+        "ignorePatterns": ["*.h5", "*.msgpack"]
+      },
+      "validation": {
+        "format": "tar_gz",
+        "minBytes": 20000000,
+        "requiredFiles": ["hyperparams.yaml"],
+        "requiredWeightExts": [".ckpt", ".pt"]
+      }
+    },
+    {
+      "id": "qa_whisper_tiny",
+      "category": "qa_whisper_extra",
+      "title": "Whisper Tiny (HuggingFace Transformers)",
+      "target": { "repo": "openai/whisper-tiny" },
+      "assetName": "qa--openai--whisper-tiny.tar.gz",
+      "packaging": "tar.gz",
+      "sizeMb": 150.0,
+      "upstream": {
+        "type": "hf_repo",
+        "repo": "openai/whisper-tiny",
+        "allowPatterns": ["*.json", "*.txt", "*.safetensors", "*.bin", "merges.txt", "vocab.json", "tokenizer*"],
+        "ignorePatterns": ["*.h5", "*.msgpack", "*.ot", "*.tflite"]
+      },
+      "validation": {
+        "format": "tar_gz",
+        "minBytes": 30000000,
+        "requiredFiles": ["config.json"],
+        "requiredWeightExts": [".safetensors", ".bin"]
+      }
+    },
+    {
+      "id": "qa_whisper_base",
+      "category": "qa_whisper_extra",
+      "title": "Whisper Base (HuggingFace Transformers)",
+      "target": { "repo": "openai/whisper-base" },
+      "assetName": "qa--openai--whisper-base.tar.gz",
+      "packaging": "tar.gz",
+      "sizeMb": 290.0,
+      "upstream": {
+        "type": "hf_repo",
+        "repo": "openai/whisper-base",
+        "allowPatterns": ["*.json", "*.txt", "*.safetensors", "*.bin", "merges.txt", "vocab.json", "tokenizer*"],
+        "ignorePatterns": ["*.h5", "*.msgpack", "*.ot", "*.tflite"]
+      },
+      "validation": {
+        "format": "tar_gz",
+        "minBytes": 50000000,
+        "requiredFiles": ["config.json"],
+        "requiredWeightExts": [".safetensors", ".bin"]
+      }
+    }
+  ]
+}

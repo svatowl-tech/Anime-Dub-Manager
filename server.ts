@@ -652,10 +652,15 @@ async function startServer() {
 
   // Vite middleware for development or static build in production
   if (process.env.NODE_ENV !== 'production') {
+    const enableHmr =
+      process.env.ENABLE_HMR === 'true' &&
+      process.env.DISABLE_HMR !== 'true' &&
+      !process.env.CONTROL_PLANE_PORT;
     const vite = await createViteServer({
       server: {
         middlewareMode: true,
-        hmr: process.env.ENABLE_HMR === 'true' ? { server: httpServer } : false,
+        hmr: enableHmr ? { server: httpServer } : false,
+        ...(enableHmr ? {} : { ws: false as const, watch: null }),
       },
       appType: 'spa',
     });

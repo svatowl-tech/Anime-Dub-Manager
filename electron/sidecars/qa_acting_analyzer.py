@@ -16,10 +16,18 @@ import gc
 import json
 import math
 import time
+import struct
+import shutil
+import hashlib
+import tarfile
+import tempfile
 import inspect
 import threading
+import contextlib
 import argparse
 import traceback
+import urllib.request
+import urllib.error
 from pathlib import Path
 
 if hasattr(sys.stdout, 'reconfigure'):
@@ -118,6 +126,273 @@ def emit_result(payload: dict):
     print("RESULT:" + json.dumps(payload, ensure_ascii=False), flush=True)
 
 
+DEFAULT_MIRROR_REPOSITORY = "svatowl-tech/Anime-Dub-Manager"
+DEFAULT_MIRROR_RELEASE_TAG = "ai-models-mirror"
+DEFAULT_MIRROR_MANIFEST_URL = f"https://github.com/{DEFAULT_MIRROR_REPOSITORY}/releases/download/{DEFAULT_MIRROR_RELEASE_TAG}/ai_models_manifest.json"
+DEFAULT_MIRROR_ASSET_BASE = f"https://github.com/{DEFAULT_MIRROR_REPOSITORY}/releases/download/{DEFAULT_MIRROR_RELEASE_TAG}"
+
+_MIRROR_SESSION_STATE = {
+    "manifest_attempted": False,
+    "manifest": None,
+    "unreachable": False,
+}
+
+
+def get_mirror_manifest_url() -> str:
+    return os.environ.get("ADM_AI_MODELS_MANIFEST_URL") or DEFAULT_MIRROR_MANIFEST_URL
+
+
+def get_mirror_asset_base_url() -> str:
+    return os.environ.get("ADM_AI_MODELS_ASSET_BASE_URL") or DEFAULT_MIRROR_ASSET_BASE
+
+
+def load_models_registry() -> dict:
+    candidates = []
+    env_reg = os.environ.get("ADM_AI_MODELS_REGISTRY_PATH")
+    if env_reg:
+        candidates.append(Path(env_reg))
+    here = Path(__file__).resolve().parent
+    candidates.extend([
+        here.parent / "config" / "models-registry.json",
+        Path.cwd() / "electron" / "config" / "models-registry.json",
+    ])
+    for cand in candidates:
+        try:
+            if cand and cand.is_file():
+                with open(cand, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if isinstance(data, dict) and isinstance(data.get("models"), list):
+                    return data
+        except Exception:
+            pass
+    return {"models": []}
+
+
+def find_registry_spec(model_id: str, repo_id: str) -> dict:
+    reg = load_models_registry()
+    for m in reg.get("models", []):
+        if m.get("id") == model_id or (m.get("target") or {}).get("repo") == repo_id:
+            return m
+    return {}
+
+
+def _is_error_payload_file(file_path: Path) -> bool:
+    try:
+        if not file_path.is_file():
+            return True
+        size = file_path.stat().st_size
+        if size == 0:
+            return True
+        with open(file_path, "rb") as f:
+            raw = f.read(512)
+        snippet = raw.decode("utf-8", errors="ignore").lstrip().lower()
+        error_prefixes = (
+            "<!doctype",
+            "<html",
+            "<head",
+            "<body",
+            "<?xml",
+            "version https://git-lfs.github.com/spec/v1",
+            "entry not found",
+            "404: not found",
+            "repository not found",
+            "invalid username or password",
+        )
+        if any(snippet.startswith(p) for p in error_prefixes):
+            return True
+        if not file_path.name.lower().endswith(".json") and snippet.startswith("{"):
+            try:
+                obj = json.loads(snippet)
+                if isinstance(obj, dict) and ("error" in obj or "message" in obj):
+                    return True
+            except Exception:
+                if '"error"' in snippet or '"message"' in snippet:
+                    return True
+        return False
+    except Exception:
+        return True
+
+
+def _compute_file_sha256(file_path: Path) -> str:
+    h = hashlib.sha256()
+    with open(file_path, "rb") as f:
+        while True:
+            chunk = f.read(4 * 1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _validate_binary_file(
+    file_path: Path,
+    fmt: str = "binary",
+    min_bytes: int = 1,
+    expected_sha256: str = None,
+    expected_size: int = None,
+) -> tuple:
+    if not file_path.is_file():
+        return False, f"File does not exist: {file_path}"
+    size = file_path.stat().st_size
+    if size < max(1, int(min_bytes or 1)):
+        return False, f"File size {size} is below minimum {min_bytes}"
+    if expected_size and int(expected_size) > 0 and size != int(expected_size):
+        return False, f"File size mismatch: expected {expected_size}, got {size}"
+    if _is_error_payload_file(file_path):
+        return False, f"Error/HTML/Git-LFS payload detected in {file_path.name}"
+
+    with open(file_path, "rb") as f:
+        header = f.read(64)
+
+    if fmt == "tar_gz":
+        if len(header) < 2 or header[0:2] != b"\x1f\x8b":
+            return False, "Not a valid gzip archive"
+    elif fmt == "onnx":
+        if len(header) < 8:
+            return False, "ONNX file too small"
+        tag = header[0]
+        if (tag & 0x07) > 5 or (tag >> 3) == 0:
+            return False, f"Invalid ONNX protobuf header byte: 0x{tag:02x}"
+    elif fmt == "safetensors":
+        if size < 16:
+            return False, "Safetensors too small"
+        header_len = struct.unpack("<Q", header[:8])[0]
+        if header_len < 2 or header_len > 100_000_000 or 8 + header_len > size:
+            return False, f"Invalid safetensors header length {header_len}"
+        with open(file_path, "rb") as f:
+            f.seek(8)
+            hdr_obj = json.loads(f.read(header_len).decode("utf-8"))
+        max_end = 0
+        tensor_count = 0
+        for k, v in hdr_obj.items():
+            if k == "__metadata__":
+                continue
+            if isinstance(v, dict) and isinstance(v.get("data_offsets"), list) and len(v["data_offsets"]) == 2:
+                tensor_count += 1
+                max_end = max(max_end, int(v["data_offsets"][1]))
+        if tensor_count == 0 or max_end > (size - 8 - header_len):
+            return False, f"Truncated safetensors weights (expected {max_end}, have {size - 8 - header_len})"
+    elif fmt in ("pth", "pt", "ckpt", "torch_zip_or_pickle"):
+        is_zip = len(header) >= 4 and header[0:2] == b"PK" and header[2] in (3, 5)
+        is_pickle = len(header) >= 2 and header[0] == 0x80 and 2 <= header[1] <= 6
+        if not is_zip and not is_pickle:
+            return False, "Invalid PyTorch checkpoint magic bytes"
+
+    if expected_sha256:
+        actual = _compute_file_sha256(file_path)
+        if actual.lower() != str(expected_sha256).strip().lower():
+            return False, f"SHA-256 mismatch: expected {expected_sha256}, got {actual}"
+
+    return True, "ok"
+
+
+def _validate_extracted_model_dir(dir_path: Path, val_spec: dict) -> tuple:
+    if not dir_path.is_dir():
+        return False, "Extracted directory missing"
+    files = [p for p in dir_path.rglob("*") if p.is_file()]
+    if not files:
+        return False, "Extracted directory is empty"
+
+    for req_rel in (val_spec.get("requiredFiles") or []):
+        matched = [
+            f for f in files
+            if f.relative_to(dir_path).as_posix() == req_rel
+            or f.relative_to(dir_path).as_posix().endswith("/" + req_rel)
+        ]
+        if not matched or _is_error_payload_file(matched[0]):
+            return False, f"Missing or invalid required file: {req_rel}"
+        if req_rel.endswith(".json"):
+            try:
+                with open(matched[0], "r", encoding="utf-8") as jf:
+                    json.load(jf)
+            except Exception as j_err:
+                return False, f"Corrupt JSON {req_rel}: {j_err}"
+
+    weight_exts = tuple(e.lower() for e in (val_spec.get("requiredWeightExts") or []))
+    if weight_exts:
+        weight_files = [
+            f for f in files
+            if f.name.lower().endswith(weight_exts) and f.stat().st_size > 10000
+        ]
+        if not weight_files:
+            return False, f"No weight files found matching {weight_exts}"
+        for wf in weight_files:
+            low = wf.name.lower()
+            fmt = "binary"
+            if low.endswith(".onnx"):
+                fmt = "onnx"
+            elif low.endswith(".safetensors"):
+                fmt = "safetensors"
+            elif low.endswith((".ckpt", ".pt", ".pth")):
+                fmt = "torch_zip_or_pickle"
+            ok, reason = _validate_binary_file(wf, fmt=fmt, min_bytes=10000)
+            if not ok:
+                return False, f"Corrupt weight {wf.name}: {reason}"
+
+    return True, "ok"
+
+
+def _safe_extract_tar_gz(archive_path: Path, dest_dir: Path):
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest_resolved = dest_dir.resolve()
+    with tarfile.open(archive_path, "r:gz") as tf:
+        for member in tf.getmembers():
+            if not member.name or member.issym() or member.islnk():
+                continue
+            clean_parts = [p for p in Path(member.name).parts if p not in ("", ".")]
+            if not clean_parts or any(p == ".." for p in clean_parts) or member.name.startswith("/"):
+                raise ValueError(f"Unsafe path in tar archive: {member.name}")
+            target_path = (dest_resolved.joinpath(*clean_parts)).resolve()
+            if dest_resolved not in target_path.parents and target_path != dest_resolved:
+                raise ValueError(f"Tar path escapes destination directory: {member.name}")
+            if member.isdir():
+                target_path.mkdir(parents=True, exist_ok=True)
+            elif member.isfile():
+                target_path.parent.mkdir(parents=True, exist_ok=True)
+                src_f = tf.extractfile(member)
+                if src_f is None:
+                    continue
+                with src_f, open(target_path, "wb") as out_f:
+                    shutil.copyfileobj(src_f, out_f, length=256 * 1024)
+
+
+def _fetch_mirror_manifest() -> dict:
+    if os.environ.get("ADM_AI_MODELS_DISABLE_MIRROR") == "1":
+        return {}
+    if _MIRROR_SESSION_STATE["unreachable"]:
+        return {}
+    if _MIRROR_SESSION_STATE["manifest_attempted"]:
+        return _MIRROR_SESSION_STATE["manifest"] or {}
+
+    _MIRROR_SESSION_STATE["manifest_attempted"] = True
+    url = get_mirror_manifest_url()
+    timeout_sec = float(os.environ.get("ADM_MIRROR_TIMEOUT_SEC", "4"))
+
+    try:
+        req = urllib.request.Request(
+            url,
+            headers={
+                "User-Agent": "AnimeDubManager-QASidecar/1.0",
+                "Accept": "application/json",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+            if resp.status != 200:
+                return {}
+            parsed = json.loads(resp.read().decode("utf-8"))
+            if isinstance(parsed, dict) and isinstance(parsed.get("models"), dict):
+                _MIRROR_SESSION_STATE["manifest"] = parsed
+                return parsed
+    except urllib.error.HTTPError:
+        # 404 or server error for manifest — caller may still try direct URL probe unless unreachable
+        return {}
+    except Exception:
+        # DNS / connection / timeout failure -> mark GitHub Mirror unreachable for this run
+        _MIRROR_SESSION_STATE["unreachable"] = True
+        return {}
+    return {}
+
+
 def get_hf_cache_dir() -> Path:
     hf_home = os.environ.get("HF_HOME")
     if hf_home:
@@ -132,33 +407,58 @@ def get_ruaccent_cache_dir() -> Path:
     return Path.home() / ".cache" / "ruaccent"
 
 
-def _hf_repo_cached(repo_id: str) -> bool:
+def _resolve_local_snapshot_dir(repo_id: str):
+    if not repo_id:
+        return None
     cache_hub = get_hf_cache_dir()
     slug = "models--" + repo_id.replace("/", "--")
     repo_dir = cache_hub / slug
     if not repo_dir.exists():
-        return False
+        return None
+
     snapshots_dir = repo_dir / "snapshots"
     if not snapshots_dir.exists():
-        return False
+        return None
+
+    candidates = []
+    ref_main = repo_dir / "refs" / "main"
+    if ref_main.is_file():
+        try:
+            rev = ref_main.read_text(encoding="utf-8").strip()
+            if rev and (snapshots_dir / rev).is_dir():
+                candidates.append(snapshots_dir / rev)
+        except Exception:
+            pass
     for snap in snapshots_dir.iterdir():
-        if snap.is_dir():
-            has_weights = any(
-                snap.rglob(pat)
-                for pat in ("*.safetensors", "*.bin", "*.onnx", "*.ckpt", "model.bin")
-            )
-            if has_weights or any(snap.glob("config.json")):
-                # Ensure config + weights exist
-                if any(snap.glob("model.bin")) or any(snap.glob("*.safetensors")) or any(snap.glob("*.bin")) or any(snap.glob("*.ckpt")):
-                    return True
-    return False
+        if snap.is_dir() and snap not in candidates:
+            candidates.append(snap)
+
+    for snap in candidates:
+        weight_files = []
+        for pat in ("*.safetensors", "*.bin", "*.onnx", "*.ckpt", "model.bin"):
+            weight_files.extend(snap.rglob(pat))
+        valid_weights = [wf for wf in weight_files if not _is_error_payload_file(wf)]
+        has_cfg = any(
+            not _is_error_payload_file(cf)
+            for cf in (list(snap.glob("config.json")) + list(snap.glob("hyperparams.yaml")))
+        )
+        if valid_weights and (has_cfg or any(snap.rglob("*.onnx"))):
+            return str(snap)
+    return None
+
+
+def _hf_repo_cached(repo_id: str) -> bool:
+    return _resolve_local_snapshot_dir(repo_id) is not None
 
 
 def _speechbrain_cached(repo_id: str) -> bool:
     if _hf_repo_cached(repo_id):
         return True
     sb_dir = get_hf_cache_dir().parent / "speechbrain_ecapa"
-    return sb_dir.exists() and any(sb_dir.glob("*.ckpt"))
+    if not sb_dir.exists():
+        return False
+    ckpts = [p for p in sb_dir.glob("*.ckpt") if not _is_error_payload_file(p)]
+    return len(ckpts) > 0
 
 
 def _ruaccent_cached() -> bool:
@@ -166,12 +466,12 @@ def _ruaccent_cached() -> bool:
         hub = get_hf_cache_dir()
         if hub.exists():
             for d in hub.glob("models--*ruaccent*"):
-                if (d / "snapshots").exists() and (
-                    any((d / "snapshots").rglob("*.onnx"))
-                    or any((d / "snapshots").rglob("*.bin"))
-                    or any((d / "snapshots").rglob("*.json"))
-                ):
-                    return True
+                snaps = d / "snapshots"
+                if snaps.exists():
+                    for pat in ("*.onnx", "*.bin", "*.json"):
+                        for item in snaps.rglob(pat):
+                            if not _is_error_payload_file(item):
+                                return True
     except Exception:
         pass
 
@@ -184,8 +484,11 @@ def _ruaccent_cached() -> bool:
             get_ruaccent_cache_dir(),
             Path.home() / ".cache" / "ruaccent",
         ]:
-            if cand.exists() and (any(cand.rglob("*.onnx")) or any(cand.rglob("*.json"))):
-                return True
+            if cand.exists():
+                for pat in ("*.onnx", "*.json"):
+                    for item in cand.rglob(pat):
+                        if not _is_error_payload_file(item):
+                            return True
     except Exception:
         pass
     return False
@@ -308,6 +611,191 @@ def _measure_model_download_bytes(spec: dict) -> tuple:
     return total_bytes, newest_incomplete
 
 
+def _stream_http_download(url: str, dest_path: Path, expected_total: int = 0, offset_bytes: int = 0, progress_cb=None, timeout_sec: float = 60.0):
+    req = urllib.request.Request(url, headers={"User-Agent": "AnimeDubManager-QASidecar/1.0", "Accept": "*/*"})
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+        if resp.status != 200:
+            raise RuntimeError(f"HTTP {resp.status} for {url}")
+        hdr_len = int(resp.headers.get("Content-Length") or 0)
+        total_len = expected_total or hdr_len
+        dl = 0
+        last_emit = 0.0
+        t0 = time.time()
+        with open(dest_path, "wb") as out_f:
+            while True:
+                buf = resp.read(256 * 1024)
+                if not buf:
+                    break
+                out_f.write(buf)
+                dl += len(buf)
+                now = time.time()
+                if progress_cb and (now - last_emit >= 0.4):
+                    last_emit = now
+                    elapsed = max(0.1, now - t0)
+                    speed_mb_s = (dl / (1024.0 * 1024.0)) / elapsed
+                    progress_cb(offset_bytes + dl, total_len, speed_mb_s)
+        return dl
+
+
+def _download_from_github_mirror_qa(spec: dict, idx: int, total: int, start_pct: float, span_pct: float) -> bool:
+    if os.environ.get("ADM_AI_MODELS_DISABLE_MIRROR") == "1" or _MIRROR_SESSION_STATE["unreachable"]:
+        return False
+
+    repo = spec["repo"]
+    model_id = spec["id"]
+    kind = spec["kind"]
+    reg_spec = find_registry_spec(model_id, repo)
+    manifest = _fetch_mirror_manifest()
+    if _MIRROR_SESSION_STATE["unreachable"]:
+        return False
+
+    manifest_models = manifest.get("models") or {}
+    manifest_entry = manifest_models.get(model_id)
+    if not manifest_entry:
+        for entry in manifest_models.values():
+            if isinstance(entry, dict) and (entry.get("target") or {}).get("repo") == repo:
+                manifest_entry = entry
+                break
+
+    asset_name = (manifest_entry or {}).get("assetName") or reg_spec.get("assetName")
+    if not asset_name:
+        return False
+
+    val_spec = reg_spec.get("validation") or {"requiredFiles": ["config.json"], "minBytes": 10240}
+    tmp_dir = Path(tempfile.mkdtemp(prefix=f"adm_qa_mirror_{model_id}_"))
+    archive_path = tmp_dir / asset_name
+    stage_dir = tmp_dir / "extracted"
+
+    def report_bytes(cur_bytes: int, total_bytes: int, speed_mb_s: float):
+        denom = float(total_bytes or (spec.get("sizeMb", 100) * 1024 * 1024))
+        frac = min(0.95, cur_bytes / max(1.0, denom))
+        pct = min(98.9, start_pct + span_pct * frac)
+        cur_mb = cur_bytes / (1024.0 * 1024.0)
+        tot_mb = denom / (1024.0 * 1024.0)
+        spd_str = f" · {speed_mb_s:.1f} МБ/с" if speed_mb_s >= 0.05 else ""
+        emit_progress(pct, f"[{idx + 1}/{total}] [GitHub Mirror] {model_id}: {int(round(cur_mb))} / {int(round(tot_mb))} МБ{spd_str}")
+
+    try:
+        dl_timeout = float(os.environ.get("ADM_MIRROR_DOWNLOAD_TIMEOUT_SEC", "60"))
+        probe_timeout = float(os.environ.get("ADM_MIRROR_TIMEOUT_SEC", "4"))
+
+        if manifest_entry and manifest_entry.get("multipart") and manifest_entry.get("parts"):
+            parts = manifest_entry["parts"]
+            total_bytes = int(manifest_entry.get("size") or sum(int(p.get("size") or 0) for p in parts))
+            emit_log(f"[{idx + 1}/{total}] [GitHub Mirror] Загрузка архива ({len(parts)} частей): {asset_name}")
+            part_paths = []
+            offset = 0
+            for p_idx, part in enumerate(parts):
+                p_path = tmp_dir / f"part_{p_idx + 1}"
+                emit_log(f"[{idx + 1}/{total}] [GitHub Mirror] Часть {p_idx + 1}/{len(parts)}: {part.get('name')}")
+                dl_len = _stream_http_download(
+                    part["url"],
+                    p_path,
+                    expected_total=total_bytes,
+                    offset_bytes=offset,
+                    progress_cb=report_bytes,
+                    timeout_sec=dl_timeout,
+                )
+                ok_part, reason_part = _validate_binary_file(
+                    p_path,
+                    fmt="binary",
+                    min_bytes=1,
+                    expected_sha256=part.get("sha256"),
+                    expected_size=part.get("size"),
+                )
+                if not ok_part:
+                    raise RuntimeError(f"Ошибка проверки части {part.get('name')}: {reason_part}")
+                part_paths.append(p_path)
+                offset += dl_len
+
+            with open(archive_path, "wb") as merged_f:
+                for p_path in part_paths:
+                    with open(p_path, "rb") as pf:
+                        shutil.copyfileobj(pf, merged_f, length=1024 * 1024)
+                    p_path.unlink(missing_ok=True)
+        else:
+            candidate_urls = []
+            if manifest_entry and manifest_entry.get("url"):
+                candidate_urls.append(manifest_entry["url"])
+            direct_url = f"{get_mirror_asset_base_url().rstrip('/')}/{asset_name}"
+            if direct_url not in candidate_urls:
+                candidate_urls.append(direct_url)
+
+            last_dl_err = None
+            for url in candidate_urls:
+                try:
+                    emit_log(f"[{idx + 1}/{total}] [GitHub Mirror] Подключение к зеркалу: {url}")
+                    req_timeout = dl_timeout if manifest_entry else min(probe_timeout, dl_timeout)
+                    _stream_http_download(
+                        url,
+                        archive_path,
+                        expected_total=int((manifest_entry or {}).get("size") or 0),
+                        offset_bytes=0,
+                        progress_cb=report_bytes,
+                        timeout_sec=req_timeout,
+                    )
+                    last_dl_err = None
+                    break
+                except urllib.error.HTTPError as http_err:
+                    last_dl_err = http_err
+                    if archive_path.exists():
+                        archive_path.unlink(missing_ok=True)
+                except Exception as net_err:
+                    last_dl_err = net_err
+                    if archive_path.exists():
+                        archive_path.unlink(missing_ok=True)
+                    _MIRROR_SESSION_STATE["unreachable"] = True
+                    break
+
+            if last_dl_err is not None:
+                if isinstance(last_dl_err, urllib.error.HTTPError) and last_dl_err.code == 404 and not manifest:
+                    _MIRROR_SESSION_STATE["unreachable"] = True
+                raise last_dl_err
+
+        expected_sha = (manifest_entry or {}).get("sha256")
+        ok_arc, reason_arc = _validate_binary_file(
+            archive_path,
+            fmt="tar_gz",
+            min_bytes=int(val_spec.get("minBytes") or 10240),
+            expected_sha256=expected_sha,
+        )
+        if not ok_arc:
+            raise RuntimeError(f"Повреждённый архив {asset_name}: {reason_arc}")
+
+        emit_progress(min(98.9, start_pct + span_pct * 0.96), f"[{idx + 1}/{total}] Распаковка и проверка {model_id}...")
+        _safe_extract_tar_gz(archive_path, stage_dir)
+
+        ok_dir, reason_dir = _validate_extracted_model_dir(stage_dir, val_spec)
+        if not ok_dir:
+            raise RuntimeError(f"Распакованные файлы {repo} не прошли проверку: {reason_dir}")
+
+        slug = "models--" + repo.replace("/", "--")
+        repo_dir = get_hf_cache_dir() / slug
+        snap_main = repo_dir / "snapshots" / "main"
+        refs_dir = repo_dir / "refs"
+        if snap_main.exists():
+            shutil.rmtree(snap_main, ignore_errors=True)
+        snap_main.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(stage_dir, snap_main, dirs_exist_ok=True)
+        refs_dir.mkdir(parents=True, exist_ok=True)
+        (refs_dir / "main").write_text("main", encoding="utf-8")
+
+        if kind == "speechbrain":
+            sb_savedir = get_hf_cache_dir().parent / "speechbrain_ecapa"
+            if sb_savedir.exists():
+                shutil.rmtree(sb_savedir, ignore_errors=True)
+            shutil.copytree(snap_main, sb_savedir, dirs_exist_ok=True)
+
+        emit_log(f"[{idx + 1}/{total}] ✓ Модель {repo} развёрнута из GitHub Mirror и прошла проверку целостности.")
+        return True
+    except Exception as err:
+        emit_log(f"[{idx + 1}/{total}] GitHub Mirror недоступен для {model_id} ({err}). Переход на оригинальный HuggingFace...")
+        return False
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
 def _format_size_mb(size_mb: float) -> str:
     if size_mb >= 1024:
         return f"{size_mb / 1024.0:.2f} ГБ"
@@ -332,7 +820,7 @@ def cmd_download_models(profile: str):
     total = len(missing)
     total_missing_mb = sum(max(1, int(s.get("sizeMb", 100))) for s in missing)
     emit_log(
-        f"Необходимо скачать {total} моделей (суммарно ~{_format_size_mb(total_missing_mb)}). Инициализация HuggingFace Hub..."
+        f"Необходимо скачать {total} моделей (суммарно ~{_format_size_mb(total_missing_mb)}). Приоритетный источник: GitHub Releases (ai-models-mirror)..."
     )
     emit_progress(1.0, f"Подготовка загрузки {total} моделей (~{_format_size_mb(total_missing_mb)})...")
 
@@ -353,18 +841,43 @@ def cmd_download_models(profile: str):
         model_bytes_expected = model_mb * 1024.0 * 1024.0
         start_pct = 1.0 + (completed_mb / total_missing_mb) * 97.0
         span_pct = (model_mb / total_missing_mb) * 97.0
+        t_start = time.time()
 
         emit_progress(
             start_pct,
-            f"[{idx + 1}/{total}] Подключение к {repo} (~{_format_size_mb(model_mb)})...",
+            f"[{idx + 1}/{total}] Проверка GitHub Mirror для {repo} (~{_format_size_mb(model_mb)})...",
         )
         emit_log(f"[{idx + 1}/{total}] Начинаем загрузку: {spec['title']} [{repo}, ~{_format_size_mb(model_mb)}]")
+
+        if _download_from_github_mirror_qa(spec, idx, total, start_pct, span_pct):
+            if kind == "ruaccent":
+                try:
+                    from ruaccent import RUAccent
+                    accentizer = RUAccent()
+                    accentizer.load(omograph_model_size="turbo3.1", use_dictionary=True)
+                    del accentizer
+                    emit_log("Веса RUAccent turbo3.1 успешно проверены.")
+                except Exception as acc_err:
+                    emit_log(f"Замечание при тесте RUAccent: {acc_err} (некритично, веса из GitHub Mirror сохранены)")
+            completed_mb += model_mb
+            done_pct = min(99.0, 1.0 + (completed_mb / total_missing_mb) * 97.0)
+            took_sec = time.time() - t_start
+            emit_log(f"[{idx + 1}/{total}] Модель «{spec['title']}» готова ({took_sec:.1f} сек).")
+            emit_progress(done_pct, f"[{idx + 1}/{total}] Готово: {spec['id']} ({int(round(done_pct))}%)")
+            gc.collect()
+            continue
+
+        emit_progress(
+            start_pct,
+            f"[{idx + 1}/{total}] Подключение к HuggingFace {repo} (~{_format_size_mb(model_mb)})...",
+        )
 
         base_disk_bytes, _ = _measure_model_download_bytes(spec)
         state_lock = threading.Lock()
         shared_state = {
             "files_done": 0,
             "files_total": 0,
+            "byte_bars": {},
             "last_bytes": base_disk_bytes,
             "last_time": time.time(),
             "speed_mb_s": 0.0,
@@ -375,49 +888,249 @@ def cmd_download_models(profile: str):
         stop_event = threading.Event()
 
         class BridgeTqdm:
-            def __init__(self, *args, **kwargs):
-                self.total = kwargs.get("total") or 0
+            _lock = threading.RLock()
+
+            @classmethod
+            def get_lock(cls):
+                return cls._lock
+
+            @classmethod
+            def set_lock(cls, lock):
+                cls._lock = lock
+
+            @classmethod
+            def write(cls, s, file=None, end="\n", nolock=False):
+                pass
+
+            @classmethod
+            def external_write_mode(cls, file=None, nolock=False):
+                return contextlib.nullcontext()
+
+            @staticmethod
+            def format_sizeof(num, suffix="", divisor=1000):
+                for unit in ["", "k", "M", "G", "T", "P", "E", "Z"]:
+                    if abs(num) < 999.5:
+                        if abs(num) < 99.95:
+                            if abs(num) < 9.995:
+                                return f"{num:1.2f}{unit}{suffix}"
+                            return f"{num:2.1f}{unit}{suffix}"
+                        return f"{num:3.0f}{unit}{suffix}"
+                    num /= divisor
+                return f"{num:3.1f}Y{suffix}"
+
+            @staticmethod
+            def format_interval(t):
+                mins, s = divmod(int(t), 60)
+                h, m = divmod(mins, 60)
+                if h:
+                    return f"{h:d}:{m:02d}:{s:02d}"
+                return f"{m:02d}:{s:02d}"
+
+            @staticmethod
+            def format_num(n):
+                return str(n)
+
+            @staticmethod
+            def format_meter(n, total, elapsed, **kwargs):
+                return ""
+
+            @staticmethod
+            def status_printer(file):
+                def print_status(s):
+                    pass
+                return print_status
+
+            @classmethod
+            def pandas(cls, **kwargs):
+                pass
+
+            def __init__(self, iterable=None, *args, **kwargs):
+                self._iterable = iterable
+                total_arg = kwargs.get("total")
+                if total_arg is None and iterable is not None:
+                    try:
+                        total_arg = len(iterable)
+                    except Exception:
+                        total_arg = 0
+                self.total = total_arg or 0
                 self.n = kwargs.get("initial") or 0
+                self.initial = self.n
                 self.desc = str(kwargs.get("desc") or "")
+                self.disable = bool(kwargs.get("disable", False))
+                self.unit = str(kwargs.get("unit") or "it")
+                self.unit_scale = kwargs.get("unit_scale", False)
+                self.unit_divisor = kwargs.get("unit_divisor", 1000)
+                self.pos = kwargs.get("position") or 0
+                self.leave = kwargs.get("leave", True)
+                self.miniters = kwargs.get("miniters") or 1
+                self.mininterval = kwargs.get("mininterval", 0.1)
+                self.maxinterval = kwargs.get("maxinterval", 10.0)
+                self.dynamic_miniters = kwargs.get("dynamic_miniters", False)
+                self.ascii = kwargs.get("ascii", None)
+                self.ncols = kwargs.get("ncols", None)
+                self.nrows = kwargs.get("nrows", None)
+                self.smoothing = kwargs.get("smoothing", 0.3)
+                self.bar_format = kwargs.get("bar_format", None)
+                self.colour = kwargs.get("colour", None)
+                self.delay = kwargs.get("delay", 0)
+                self.gui = kwargs.get("gui", False)
+                self.postfix = kwargs.get("postfix") or ""
+                now = time.time()
+                self.start_t = now
+                self.last_print_t = now
+                self.last_print_n = self.n
+                self._last_rate_t = now
+                self._last_rate_n = self.n
+                self._rate = None
+                self._bar_id = id(self)
+
                 if "Fetching" in self.desc and self.total:
                     with state_lock:
                         shared_state["files_total"] = int(self.total)
                         shared_state["files_done"] = int(self.n)
                     emit_log(f"[{idx + 1}/{total}] {repo}: найдено {int(self.total)} файлов для скачивания")
 
+            @property
+            def format_dict(self):
+                now = time.time()
+                elapsed = max(0.0, now - self.start_t)
+                rate = self._rate
+                if rate is None and elapsed > 0 and self.n > 0:
+                    rate = self.n / elapsed
+                return {
+                    "n": self.n,
+                    "total": self.total,
+                    "elapsed": elapsed,
+                    "ncols": self.ncols,
+                    "nrows": self.nrows,
+                    "prefix": self.desc,
+                    "ascii": self.ascii,
+                    "unit": self.unit,
+                    "unit_scale": self.unit_scale,
+                    "rate": rate,
+                    "bar_format": self.bar_format,
+                    "postfix": self.postfix,
+                    "unit_divisor": self.unit_divisor,
+                    "initial": self.initial,
+                    "colour": self.colour,
+                }
+
+            def _sync_shared_state(self):
+                if "Fetching" in self.desc and self.total:
+                    with state_lock:
+                        shared_state["files_total"] = int(self.total)
+                        shared_state["files_done"] = int(self.n)
+                elif (self.unit == "B" or self.unit_scale) and self.n > 0:
+                    desc_l = self.desc.lower()
+                    is_agg = desc_l.startswith("download")
+                    with state_lock:
+                        shared_state["byte_bars"][self._bar_id] = {
+                            "n": float(self.n),
+                            "total": float(self.total or 0),
+                            "is_agg": is_agg,
+                        }
+
             def update(self, n=1):
+                if n is None:
+                    return True
                 self.n += n
+                now = time.time()
+                dt = now - self._last_rate_t
+                if dt >= 0.25:
+                    dn = self.n - self._last_rate_n
+                    inst_rate = max(0.0, dn / dt)
+                    self._rate = inst_rate if self._rate is None else (self._rate * 0.7 + inst_rate * 0.3)
+                    self._last_rate_t = now
+                    self._last_rate_n = self.n
+                self.last_print_t = now
+                self.last_print_n = self.n
+                self._sync_shared_state()
+                return True
+
+            def close(self):
+                self._sync_shared_state()
+
+            def refresh(self, nolock=False, lock_args=None):
+                return True
+
+            def reset(self, total=None):
+                self.n = 0
+                self.initial = 0
+                self.last_print_n = 0
+                now = time.time()
+                self.start_t = now
+                self.last_print_t = now
+                self._last_rate_t = now
+                self._last_rate_n = 0
+                self._rate = None
+                if total is not None:
+                    self.total = total
+
+            def clear(self, nolock=False):
+                pass
+
+            def display(self, msg=None, pos=None):
+                return True
+
+            def moveto(self, n):
+                pass
+
+            def unpause(self):
+                now = time.time()
+                self.start_t = now
+                self.last_print_t = now
+                self._last_rate_t = now
+
+            def set_description(self, desc=None, refresh=True):
+                self.desc = str(desc) if desc else ""
                 if "Fetching" in self.desc and self.total:
                     with state_lock:
                         shared_state["files_total"] = int(self.total)
                         shared_state["files_done"] = int(self.n)
 
-            def close(self):
+            def set_description_str(self, desc=None, refresh=True):
+                self.set_description(desc, refresh=refresh)
+
+            def set_postfix(self, ordered_dict=None, refresh=True, **kwargs):
+                parts = []
+                if ordered_dict:
+                    if hasattr(ordered_dict, "items"):
+                        for k, v in ordered_dict.items():
+                            parts.append(f"{k}={v}")
+                    else:
+                        parts.append(str(ordered_dict))
+                for k, v in kwargs.items():
+                    parts.append(f"{k}={v}")
+                self.postfix = ", ".join(parts)
+
+            def set_postfix_str(self, s="", refresh=True):
+                self.postfix = str(s) if s is not None else ""
+
+            def fp_write(self, s):
                 pass
 
-            def refresh(self, *args, **kwargs):
-                pass
+            def __iter__(self):
+                if self._iterable is None:
+                    return iter(())
+                try:
+                    for obj in self._iterable:
+                        yield obj
+                        self.update(1)
+                finally:
+                    self.close()
 
-            def reset(self, total=None):
-                self.n = 0
-                if total is not None:
-                    self.total = total
+            def __len__(self):
+                if self.total:
+                    try:
+                        return int(self.total)
+                    except Exception:
+                        pass
+                if self._iterable is not None and hasattr(self._iterable, "__len__"):
+                    return len(self._iterable)
+                return 0
 
-            def clear(self, *args, **kwargs):
-                pass
-
-            def display(self, *args, **kwargs):
-                pass
-
-            def set_description(self, desc=None, refresh=True):
-                if desc:
-                    self.desc = str(desc)
-
-            def set_postfix(self, *args, **kwargs):
-                pass
-
-            def set_postfix_str(self, *args, **kwargs):
-                pass
+            def __bool__(self):
+                return True
 
             def __enter__(self):
                 return self
@@ -430,8 +1143,23 @@ def cmd_download_models(profile: str):
                 now = time.time()
                 cur_bytes, _ = _measure_model_download_bytes(spec)
                 with state_lock:
+                    agg_bytes = 0.0
+                    file_bytes = 0.0
+                    agg_total = 0.0
+                    file_total = 0.0
+                    for b in shared_state["byte_bars"].values():
+                        if b["is_agg"]:
+                            agg_bytes = max(agg_bytes, b["n"])
+                            agg_total = max(agg_total, b["total"])
+                        else:
+                            file_bytes += b["n"]
+                            file_total += b["total"]
+                    tqdm_bytes = max(agg_bytes, file_bytes)
+                    tqdm_total_bytes = max(agg_total, file_total)
+                    effective_bytes = max(float(cur_bytes), tqdm_bytes)
+
                     dt = max(0.1, now - shared_state["last_time"])
-                    delta = max(0, cur_bytes - shared_state["last_bytes"])
+                    delta = max(0.0, effective_bytes - shared_state["last_bytes"])
                     inst_mb_s = (delta / (1024.0 * 1024.0)) / dt
                     if delta > 0:
                         shared_state["speed_mb_s"] = (
@@ -441,11 +1169,13 @@ def cmd_download_models(profile: str):
                         )
                     elif now - shared_state["last_time"] > 3.0:
                         shared_state["speed_mb_s"] *= 0.5
-                    shared_state["last_bytes"] = cur_bytes
+                    shared_state["last_bytes"] = effective_bytes
                     shared_state["last_time"] = now
 
-                    dl_mb = cur_bytes / (1024.0 * 1024.0)
-                    byte_frac = min(0.98, cur_bytes / model_bytes_expected) if model_bytes_expected > 0 else 0.0
+                    dl_mb = effective_bytes / (1024.0 * 1024.0)
+                    denom_bytes = max(model_bytes_expected, tqdm_total_bytes)
+                    effective_model_mb = denom_bytes / (1024.0 * 1024.0)
+                    byte_frac = min(0.98, effective_bytes / denom_bytes) if denom_bytes > 0 else 0.0
                     ftot = shared_state["files_total"]
                     fdone = shared_state["files_done"]
                     file_frac = (fdone / ftot) * 0.95 if ftot > 0 else 0.0
@@ -458,7 +1188,7 @@ def cmd_download_models(profile: str):
                     if dl_mb >= 1.0:
                         spd_str = f" · {spd:.1f} МБ/с" if spd >= 0.1 else ""
                         files_str = f" · файл {min(fdone + 1, ftot)}/{ftot}" if ftot > 0 else ""
-                        msg = f"[{idx + 1}/{total}] {spec['id']}: {int(round(dl_mb))} / {int(round(model_mb))} МБ{spd_str}{files_str}"
+                        msg = f"[{idx + 1}/{total}] {spec['id']}: {int(round(dl_mb))} / {int(round(effective_model_mb))} МБ{spd_str}{files_str}"
                     else:
                         msg = f"[{idx + 1}/{total}] {spec['id']}: получение файлов с HuggingFace ({elapsed}с)..."
 
@@ -534,6 +1264,11 @@ def cmd_download_models(profile: str):
             stop_event.set()
             watcher.join(timeout=1.5)
 
+        if not is_model_downloaded(spec):
+            raise RuntimeError(
+                f"Загруженные файлы модели {repo} отсутствуют или содержат повреждённую HTML/LFS-страницу вместо весов"
+            )
+
         completed_mb += model_mb
         done_pct = min(99.0, 1.0 + (completed_mb / total_missing_mb) * 97.0)
         took_sec = time.time() - t_start
@@ -544,6 +1279,16 @@ def cmd_download_models(profile: str):
     emit_log("Все выбранные локальные модели AI QA успешно скачаны и проверены.")
     emit_progress(100.0, "Локальные модели для AI QA успешно загружены.")
     cmd_check_models(profile)
+
+
+def _load_hf_pretrained(cls, repo_id: str, **kwargs):
+    local_dir = _resolve_local_snapshot_dir(repo_id)
+    if local_dir:
+        try:
+            return cls.from_pretrained(local_dir, local_files_only=True, **kwargs)
+        except Exception as local_err:
+            emit_log(f"Локальный снимок {repo_id} недоступен ({local_err}), обращение к HuggingFace...")
+    return cls.from_pretrained(repo_id, **kwargs)
 
 
 def load_wav_16k(path_str: str):
@@ -736,11 +1481,24 @@ def run_stage1_asr_and_diction(lines: list, settings: dict, profile: str, issues
             whisper_size = str(settings.get("whisperModel", "small") or "small")
             if whisper_size not in ("tiny", "base", "small", "medium"):
                 whisper_size = "small"
-            whisper_pipe = hf_pipeline(
-                "automatic-speech-recognition",
-                model=f"openai/whisper-{whisper_size}",
-                device="cpu",
-            )
+            whisper_repo = f"openai/whisper-{whisper_size}"
+            local_whisper = _resolve_local_snapshot_dir(whisper_repo)
+            if local_whisper:
+                try:
+                    whisper_pipe = hf_pipeline(
+                        "automatic-speech-recognition",
+                        model=local_whisper,
+                        device="cpu",
+                        model_kwargs={"local_files_only": True},
+                    )
+                except Exception:
+                    whisper_pipe = None
+            if whisper_pipe is None:
+                whisper_pipe = hf_pipeline(
+                    "automatic-speech-recognition",
+                    model=whisper_repo,
+                    device="cpu",
+                )
         except Exception as e:
             print(f"LOG: Transformers Whisper unavailable in Stage 1: {e}", flush=True)
 
@@ -867,8 +1625,8 @@ def run_stage1_asr_and_diction(lines: list, settings: dict, profile: str, issues
         try:
             from transformers import Wav2Vec2ForCTC, Wav2Vec2Processor
             repo_id = "jonatasgrosman/wav2vec2-large-xlsr-53-russian"
-            w2v_processor = Wav2Vec2Processor.from_pretrained(repo_id)
-            w2v_model = Wav2Vec2ForCTC.from_pretrained(repo_id)
+            w2v_processor = _load_hf_pretrained(Wav2Vec2Processor, repo_id)
+            w2v_model = _load_hf_pretrained(Wav2Vec2ForCTC, repo_id)
             w2v_model.eval()
             vocab = w2v_processor.tokenizer.get_vocab()
             id_to_char = {v: k for k, v in vocab.items()}
@@ -1172,8 +1930,8 @@ def run_stage3_events_and_emotion(lines: list, settings: dict, profile: str, iss
         try:
             from transformers import ASTForAudioClassification, ASTFeatureExtractor
             repo_id = "MIT/ast-finetuned-audioset-10-10-0.4593"
-            ast_feat = ASTFeatureExtractor.from_pretrained(repo_id)
-            ast_model = ASTForAudioClassification.from_pretrained(repo_id)
+            ast_feat = _load_hf_pretrained(ASTFeatureExtractor, repo_id)
+            ast_model = _load_hf_pretrained(ASTForAudioClassification, repo_id)
             ast_model.eval()
         except Exception as e:
             print(f"LOG: AST AudioSet unavailable: {e}", flush=True)
@@ -1282,8 +2040,8 @@ def run_stage3_events_and_emotion(lines: list, settings: dict, profile: str, iss
                     return hidden, logits
 
             repo_id = "audeering/wav2vec2-large-robust-12-ft-emotion-msp-dim"
-            emo_proc = Wav2Vec2Processor.from_pretrained(repo_id)
-            emo_model = EmotionModel.from_pretrained(repo_id)
+            emo_proc = _load_hf_pretrained(Wav2Vec2Processor, repo_id)
+            emo_model = _load_hf_pretrained(EmotionModel, repo_id)
             emo_model.eval()
         except Exception as e:
             print(f"LOG: MSP-Dim emotion model unavailable: {e}", flush=True)
@@ -1441,8 +2199,8 @@ def run_stage4_persona_and_voice_base(lines: list, profiles: list, voice_base_di
                 return hidden, logits_age, logits_gender
 
         repo_id = "audeering/wav2vec2-large-robust-24-ft-age-gender"
-        ag_proc = Wav2Vec2Processor.from_pretrained(repo_id)
-        ag_model = AgeGenderModel.from_pretrained(repo_id)
+        ag_proc = _load_hf_pretrained(Wav2Vec2Processor, repo_id)
+        ag_model = _load_hf_pretrained(AgeGenderModel, repo_id)
         ag_model.eval()
     except Exception as e:
         print(f"LOG: Age/Gender model unavailable: {e}", flush=True)
@@ -1519,11 +2277,17 @@ def run_stage4_persona_and_voice_base(lines: list, profiles: list, voice_base_di
         if sb_savedir.exists() and any(sb_savedir.glob("*.ckpt")):
             ecapa_cls = EncoderClassifier.from_hparams(source=str(sb_savedir), savedir=str(sb_savedir))
         else:
-            sb_savedir.mkdir(parents=True, exist_ok=True)
-            ecapa_cls = EncoderClassifier.from_hparams(
-                source="speechbrain/spkrec-ecapa-voxceleb",
-                savedir=str(sb_savedir),
-            )
+            local_sb_snap = _resolve_local_snapshot_dir("speechbrain/spkrec-ecapa-voxceleb")
+            if local_sb_snap:
+                sb_savedir.mkdir(parents=True, exist_ok=True)
+                shutil.copytree(local_sb_snap, sb_savedir, dirs_exist_ok=True)
+                ecapa_cls = EncoderClassifier.from_hparams(source=str(sb_savedir), savedir=str(sb_savedir))
+            else:
+                sb_savedir.mkdir(parents=True, exist_ok=True)
+                ecapa_cls = EncoderClassifier.from_hparams(
+                    source="speechbrain/spkrec-ecapa-voxceleb",
+                    savedir=str(sb_savedir),
+                )
     except Exception as e:
         print(f"LOG: SpeechBrain ECAPA unavailable: {e}", flush=True)
         ecapa_cls = None

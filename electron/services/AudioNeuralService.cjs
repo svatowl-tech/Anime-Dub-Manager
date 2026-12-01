@@ -6,6 +6,11 @@ const log = require('electron-log');
 const { app } = require('electron');
 const { trackProcess } = require('../lib/ProcessTracker.cjs');
 const EnvironmentManager = require('./EnvironmentManager.cjs');
+const {
+  getMirrorManifestUrl,
+  getMirrorAssetBaseUrl,
+  resolveRegistryPath,
+} = require('../lib/modelValidator.cjs');
 
 class AudioNeuralService {
   constructor() {
@@ -265,7 +270,10 @@ class AudioNeuralService {
         PYTHONIOENCODING: 'utf-8',
         PYTHONUTF8: '1',
         TORCH_HOME: path.join(typeof app !== 'undefined' && app.getPath ? app.getPath('userData') : process.cwd(), 'models', 'torch'),
-        HF_HOME: path.join(typeof app !== 'undefined' && app.getPath ? app.getPath('userData') : process.cwd(), 'models', 'huggingface')
+        HF_HOME: path.join(typeof app !== 'undefined' && app.getPath ? app.getPath('userData') : process.cwd(), 'models', 'huggingface'),
+        ADM_AI_MODELS_MANIFEST_URL: process.env.ADM_AI_MODELS_MANIFEST_URL || getMirrorManifestUrl(),
+        ADM_AI_MODELS_ASSET_BASE_URL: process.env.ADM_AI_MODELS_ASSET_BASE_URL || getMirrorAssetBaseUrl(),
+        ADM_AI_MODELS_REGISTRY_PATH: process.env.ADM_AI_MODELS_REGISTRY_PATH || resolveRegistryPath(),
       };
 
       // Determine safe working directory: NEVER use a path inside an app.asar

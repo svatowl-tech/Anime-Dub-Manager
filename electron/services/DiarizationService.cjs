@@ -5,6 +5,8 @@ const { app } = require('electron');
 const { spawn } = require('child_process');
 const { trackProcess } = require('../lib/ProcessTracker.cjs');
 const { initSharedOnnx } = require('../lib/onnxConfig.cjs');
+const ModelMirrorService = require('./ModelMirrorService.cjs');
+const { validateExtractedModelDir } = require('../lib/modelValidator.cjs');
 
 // Lazy loading of @huggingface/transformers with onnxruntime-web redirection
 let transformersCache = null;
@@ -69,16 +71,19 @@ class DiarizationService {
 
     const { AutoProcessor, AutoModelForAudioFrameClassification, env } = getTransformers();
 
-    // Check if bundled models exist
-    const fsSync = require('fs');
+    // Check if specific bundled model exists and passes integrity check
     let useBundled = false;
     try {
-      if (fsSync.existsSync(this.bundledModelsDir)) {
-        const contents = fsSync.readdirSync(this.bundledModelsDir);
-        log.info(`[DiarizationService] Bundled models dir found. Contents: ${contents.join(', ')}`);
-        if (contents.length > 0) useBundled = true;
+      const bundledRepoPath = path.join(this.bundledModelsDir, ...this.modelName.split('/'));
+      const check = validateExtractedModelDir(bundledRepoPath, {
+        requiredFiles: ['config.json', 'preprocessor_config.json'],
+        requiredWeightExts: ['.onnx']
+      });
+      if (check.valid) {
+        log.info(`[DiarizationService] Bundled model valid at: ${bundledRepoPath}`);
+        useBundled = true;
       }
-    } catch(e) {
+    } catch (e) {
       log.error(`[DiarizationService] Error checking bundled models: ${e.message}`);
     }
 
@@ -96,6 +101,24 @@ class DiarizationService {
     this.downloadProgress = 0;
     this.loadingStatus = 'Инициализация и запуск загрузки...';
     log.info(`Starting to load diarization models: ${this.modelName}`);
+
+    let hasLocalMirrorFiles = useBundled;
+    if (!useBundled) {
+      const mirrorRes = await ModelMirrorService.ensureRepoModel({
+        repoId: this.modelName,
+        modelId: 'pyannote_segmentation_3_0',
+        targetDir: this.modelsDir,
+        onProgress: (p) => {
+          if (p && typeof p.percent === 'number') {
+            this.downloadProgress = p.percent;
+            this.loadingStatus = `Загрузка модели с GitHub Mirror: ${p.percent}%`;
+            if (onProgress) onProgress(p.percent);
+          }
+        },
+        onLog: (msg) => log.info(`[DiarizationService] ${msg}`),
+      });
+      hasLocalMirrorFiles = Boolean(mirrorRes.success);
+    }
 
     const downloadStats = new Map();
     const config = {
@@ -133,8 +156,35 @@ class DiarizationService {
 
     try {
       this.loadingStatus = 'Запуск OnnxRuntime ядра и компиляция pyannote-segmentation-3.0...';
-      log.info(`[DiarizationService] Attempting to load processor and model: ${this.modelName}`);
-      
+      log.info(`[DiarizationService] Attempting to load processor and model: ${this.modelName} (localReady=${hasLocalMirrorFiles})`);
+
+      if (hasLocalMirrorFiles) {
+        const prevAllowRemote = env.allowRemoteModels;
+        try {
+          env.allowLocalModels = true;
+          env.allowRemoteModels = false;
+          this.processor = await AutoProcessor.from_pretrained(this.modelName, {
+            ...config,
+            local_files_only: true,
+            device: 'cpu'
+          });
+          this.model = await AutoModelForAudioFrameClassification.from_pretrained(this.modelName, {
+            ...config,
+            local_files_only: true,
+            device: 'cpu'
+          });
+          env.allowRemoteModels = prevAllowRemote;
+          this.downloadProgress = 100;
+          this.loadingStatus = 'Готово';
+          log.info(`Model ${this.modelName} loaded cleanly from local GitHub Mirror cache.`);
+          return { processor: this.processor, model: this.model };
+        } catch (localErr) {
+          env.allowRemoteModels = prevAllowRemote;
+          log.warn(`[DiarizationService] Local load failed, falling back to upstream host: ${localErr.message}`);
+        }
+      }
+
+      env.allowRemoteModels = true;
       this.processor = await AutoProcessor.from_pretrained(this.modelName, {
         ...config,
         device: 'cpu'

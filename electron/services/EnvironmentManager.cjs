@@ -3,6 +3,11 @@ const path = require('path');
 const fs = require('fs');
 const fsPromises = fs.promises;
 const log = require('electron-log');
+const {
+  getMirrorManifestUrl,
+  getMirrorAssetBaseUrl,
+  resolveRegistryPath,
+} = require('../lib/modelValidator.cjs');
 
 class EnvironmentManager {
   constructor() {
@@ -633,22 +638,14 @@ class EnvironmentManager {
               oldHome.includes('_ai_env_staging_') ||
               oldHome.includes('_ai_env_prev_') ||
               oldHome.includes('hostedtoolcache');
-            const isSelfContainedRelative =
-              (oldHome === '.' && isWin && hasApplocal && hasPortableStdlib) ||
-              (oldHome === 'bin' && !isWin && fs.existsSync(path.join(envDir, 'bin', 'python')));
+            const absEnvDir = path.resolve(envDir);
+            const expectedHome = workingPythonPath ? path.dirname(path.resolve(workingPythonPath)) : absEnvDir;
+            const isRelativeHome = oldHome === '.' || oldHome === 'bin' || !path.isAbsolute(oldHome);
 
-            if (isSelfContainedRelative && !workingPythonPath) {
-              return line;
-            }
-
-            if (isStaleStagingOrCi || !oldHome || oldHome === '.' || !fs.existsSync(oldHome)) {
-              const targetHome = workingPythonPath
-                ? path.dirname(workingPythonPath)
-                : isWin && hasApplocal && hasPortableStdlib
-                ? '.'
-                : envDir;
+            if (isStaleStagingOrCi || isRelativeHome || !oldHome || !fs.existsSync(oldHome) || oldHome !== expectedHome) {
+              const targetHome = expectedHome;
               if (targetHome !== oldHome) {
-                log.info(`[EnvironmentManager] Авто-ремонт pyvenv.cfg: ${oldHome} -> ${targetHome}`);
+                log.info(`[EnvironmentManager] Авто-ремонт pyvenv.cfg: "${oldHome}" -> "${targetHome}"`);
                 modified = true;
                 return `home = ${targetHome}`;
               }
@@ -1120,6 +1117,9 @@ amp = _Amp()
       TORCH_HOME: process.env.TORCH_HOME || path.join(persistentModelsBase, 'models', 'torch'),
       HF_HOME: process.env.HF_HOME || path.join(persistentModelsBase, 'models', 'huggingface'),
       DEEPFILTERNET_CACHE: process.env.DEEPFILTERNET_CACHE || path.join(persistentModelsBase, 'models', 'deepfilternet'),
+      ADM_AI_MODELS_MANIFEST_URL: process.env.ADM_AI_MODELS_MANIFEST_URL || getMirrorManifestUrl(),
+      ADM_AI_MODELS_ASSET_BASE_URL: process.env.ADM_AI_MODELS_ASSET_BASE_URL || getMirrorAssetBaseUrl(),
+      ADM_AI_MODELS_REGISTRY_PATH: process.env.ADM_AI_MODELS_REGISTRY_PATH || resolveRegistryPath(),
       ...(options.env || {})
     };
 

@@ -4,6 +4,11 @@ import os from 'os';
 import axios from 'axios';
 import { fileURLToPath } from 'url';
 import { execSync } from 'child_process';
+import { createRequire } from 'module';
+
+const require = createRequire(import.meta.url);
+const ModelMirrorService = require('../electron/services/ModelMirrorService.cjs');
+const { validateDownloadedFile } = require('../electron/lib/modelValidator.cjs');
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -154,17 +159,22 @@ async function prepareBinaries() {
 /**
  * 2. Загрузка офлайн моделей ИИ (Diarization, Translation, Whisper)
  */
-async function downloadFileWithProgress(url, destPath) {
+async function downloadFileWithProgress(url, destPath, validationOpts = {}) {
   const dirName = path.dirname(destPath);
   if (!fs.existsSync(dirName)) {
     fs.mkdirSync(dirName, { recursive: true });
   }
 
   if (fs.existsSync(destPath)) {
-    console.log(`  [Уже готов] ${path.relative(MODELS_DIR, destPath)}`);
-    return;
+    const existing = validateDownloadedFile(destPath, validationOpts);
+    if (existing.valid) {
+      console.log(`  [Уже готов] ${path.relative(MODELS_DIR, destPath)}`);
+      return;
+    }
+    fs.unlinkSync(destPath);
   }
 
+  const tempPath = `${destPath}.download`;
   console.log(`  Загрузка ${url} -> ${path.relative(MODELS_DIR, destPath)}`);
   try {
     const response = await axios({
@@ -176,10 +186,10 @@ async function downloadFileWithProgress(url, destPath) {
 
     const totalLength = response.headers['content-length'];
     let downloadedBytes = 0;
-    const writer = fs.createWriteStream(destPath);
+    const writer = fs.createWriteStream(tempPath);
     response.data.pipe(writer);
 
-    return new Promise((resolve, reject) => {
+    await new Promise((resolve, reject) => {
       response.data.on('data', (chunk) => {
         downloadedBytes += chunk.length;
         if (totalLength) {
@@ -191,7 +201,7 @@ async function downloadFileWithProgress(url, destPath) {
       });
 
       writer.on('finish', () => {
-        process.stdout.write('\n    ✓ Загружено успешно.\n');
+        process.stdout.write('\n    ✓ Загружено.\n');
         resolve();
       });
 
@@ -200,13 +210,22 @@ async function downloadFileWithProgress(url, destPath) {
         reject(err);
       });
     });
+
+    const postCheck = validateDownloadedFile(tempPath, validationOpts);
+    if (!postCheck.valid) {
+      throw new Error(`Валидация не пройдена: ${postCheck.reason}`);
+    }
+    fs.renameSync(tempPath, destPath);
   } catch (error) {
+    if (fs.existsSync(tempPath)) {
+      try { fs.unlinkSync(tempPath); } catch {}
+    }
     console.warn(`    ⚠️ Пропуск загрузки ${url}: ${error.message}`);
   }
 }
 
 async function prepareModels() {
-  console.log('\n🧠 Шаг 2: Подготовка офлайн моделей (Diarization ONNX, Translation, Whisper)...');
+  console.log('\n🧠 Шаг 2: Подготовка офлайн моделей (GitHub Mirror -> fallback HF)...');
   fs.mkdirSync(MODELS_DIR, { recursive: true });
 
   const models = [
@@ -235,18 +254,39 @@ async function prepareModels() {
 
   for (const model of models) {
     console.log(`  📦 Модель: ${model.name}`);
+    try {
+      const mirrorRes = await ModelMirrorService.ensureRepoModel({
+        repoId: model.name,
+        targetDir: MODELS_DIR,
+        onLog: (msg) => console.log(`    ${msg}`),
+      });
+      if (mirrorRes?.success) continue;
+    } catch (e) {
+      console.warn(`    ⚠️ GitHub Mirror недоступен для ${model.name}: ${e.message}`);
+    }
+
     for (const file of model.files) {
       const url = `https://huggingface.co/${model.name}/resolve/main/${file}`;
       const destPath = path.join(MODELS_DIR, model.name, file);
-      await downloadFileWithProgress(url, destPath);
+      const ext = path.extname(file).toLowerCase();
+      const fmt = ext === '.json' ? 'json' : ext === '.onnx' ? 'onnx' : 'binary';
+      const minBytes = ext === '.json' ? 2 : ext === '.onnx' ? 10000 : 1024;
+      await downloadFileWithProgress(url, destPath, { format: fmt, minBytes });
     }
   }
 
   // Whisper GGML tiny
   console.log('  📦 Модель: Whisper Native GGML');
   const whisperDest = path.join(MODELS_DIR, 'whisper', 'ggml-tiny.bin');
-  const whisperUrl = 'https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.bin';
-  await downloadFileWithProgress(whisperUrl, whisperDest);
+  try {
+    await ModelMirrorService.downloadSingleFileModel({
+      modelId: 'whisper_ggml_tiny',
+      destPath: whisperDest,
+      onLog: (msg) => console.log(`    ${msg}`),
+    });
+  } catch (err) {
+    console.warn(`  ⚠️ Не удалось подготовить ggml-tiny.bin: ${err.message}`);
+  }
 }
 
 /**
@@ -334,13 +374,21 @@ async function prepareYtDlp() {
 function preparePythonSidecars() {
   console.log('\n🐍 Шаг 4: Проверка и валидация Python Sidecar модулей...');
 
-  // Синхронизация мастер-скрипта audio_ai_processor.py между electron/services и electron/sidecars
+  // Синхронизация мастер-скрипта audio_ai_processor.py и qa_acting_analyzer.py между electron/services и electron/sidecars
   const masterAudioAi = path.join(ROOT_DIR, 'electron', 'services', 'audio_ai_processor.py');
   const sidecarAudioAi = path.join(ROOT_DIR, 'electron', 'sidecars', 'audio_ai_processor.py');
   if (fs.existsSync(masterAudioAi)) {
     fs.mkdirSync(path.dirname(sidecarAudioAi), { recursive: true });
     fs.copyFileSync(masterAudioAi, sidecarAudioAi);
     console.log('  ✓ Синхронизирован audio_ai_processor.py -> electron/sidecars/audio_ai_processor.py');
+  }
+
+  const sidecarQa = path.join(ROOT_DIR, 'electron', 'sidecars', 'qa_acting_analyzer.py');
+  const serviceQa = path.join(ROOT_DIR, 'electron', 'services', 'qa_acting_analyzer.py');
+  if (fs.existsSync(sidecarQa)) {
+    fs.mkdirSync(path.dirname(serviceQa), { recursive: true });
+    fs.copyFileSync(sidecarQa, serviceQa);
+    console.log('  ✓ Синхронизирован qa_acting_analyzer.py -> electron/services/qa_acting_analyzer.py');
   }
 
   const checkFile = (relPath, desc) => {

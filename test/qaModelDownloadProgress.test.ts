@@ -213,5 +213,68 @@ print('CACHED:' + str(qa_acting_analyzer._ruaccent_cached()))
       const ipcSafeCode = fs.readFileSync('src/lib/ipcSafe.ts', 'utf8');
       expect(ipcSafeCode).toContain("'qa-acting-download-models': 7200000");
     });
+
+    it('BridgeTqdm supports format_dict, set_description_str, set_postfix_str, locks, and iteration without AttributeError', async () => {
+      const { spawnSync } = await import('node:child_process');
+      const pyCode = `
+import tempfile, os, sys, types
+from pathlib import Path
+
+tmp = tempfile.mkdtemp()
+os.environ['HF_HOME'] = tmp
+
+fake_hf = types.ModuleType('huggingface_hub')
+def fake_snapshot_download(repo_id=None, local_dir=None, tqdm_class=None, **kwargs):
+    assert tqdm_class is not None, 'tqdm_class must be passed'
+    lock = tqdm_class.get_lock()
+    assert lock is not None
+    with tqdm_class.external_write_mode():
+        pass
+
+    items = list(tqdm_class(['a', 'b'], desc='Fetching 2 files', total=2))
+    assert items == ['a', 'b']
+
+    tp = tqdm_class(desc='Downloading', total=10485760, unit='B', unit_scale=True, name='hf_xet')
+    assert bool(tp) is True
+    tp.update(5242880)
+    rate = tp.format_dict.get('rate')
+    tp.set_postfix_str(tp.format_sizeof(rate or 0, suffix='B/s'), refresh=False)
+    tp.set_description_str('Download complete')
+    tp.set_description('Download complete', refresh=True)
+    tp.set_postfix(speed='10MB/s', refresh=False)
+    tp.refresh()
+    tp.close()
+
+    if local_dir:
+        Path(local_dir).mkdir(parents=True, exist_ok=True)
+        (Path(local_dir) / 'hyperparams.yaml').write_text('ok')
+    else:
+        snap = Path(tmp) / 'hub' / ('models--' + repo_id.replace('/', '--')) / 'snapshots' / 'rev1'
+        snap.mkdir(parents=True, exist_ok=True)
+        (snap / 'config.json').write_text('{}')
+        (snap / 'model.safetensors').write_text('weights')
+        (snap / 'model.onnx').write_text('onnx')
+
+fake_hf.snapshot_download = fake_snapshot_download
+sys.modules['huggingface_hub'] = fake_hf
+
+fake_ruaccent = types.ModuleType('ruaccent')
+class FakeRUAccent:
+    def load(self, **kwargs):
+        pass
+fake_ruaccent.RUAccent = FakeRUAccent
+sys.modules['ruaccent'] = fake_ruaccent
+
+sys.path.insert(0, 'electron/sidecars')
+import qa_acting_analyzer
+qa_acting_analyzer.cmd_download_models('fast_diction')
+print('BRIDGE_OK')
+`;
+      const res = spawnSync('python3', ['-c', pyCode], { encoding: 'utf8' });
+      if (res.status !== 0) {
+        throw new Error(`Python exited ${res.status}: ${res.stderr}\n${res.stdout}`);
+      }
+      expect(res.stdout).toContain('BRIDGE_OK');
+    });
   });
 });

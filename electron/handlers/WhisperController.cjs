@@ -6,6 +6,8 @@ const path = require('path');
 const fs = require('fs/promises');
 const axios = require('axios');
 const log = require('electron-log');
+const ModelMirrorService = require('../services/ModelMirrorService.cjs');
+const { validateDownloadedFile } = require('../lib/modelValidator.cjs');
 
 let whisperService = null;
 
@@ -90,36 +92,26 @@ function registerWhisperHandlers(getData) {
     if (!url) throw new Error(`Unknown model: ${modelName}`);
 
     const dest = path.join(service.modelsDir, `ggml-${modelName}.bin`);
+    const registryModelId = modelName === 'large-v3-turbo' ? 'whisper_ggml_large_v3_turbo' : `whisper_ggml_${modelName}`;
     
-    log.info(`Downloading whisper model ${modelName} from ${url} to ${dest}`);
+    log.info(`Downloading whisper model ${modelName} (GitHub Mirror primary -> upstream fallback) to ${dest}`);
 
-    const response = await axios({
-      method: 'GET',
-      url: url,
-      responseType: 'stream',
+    const res = await ModelMirrorService.downloadSingleFileModel({
+      modelId: registryModelId,
+      query: `ggml-${modelName}.bin`,
+      destPath: dest,
+      fallbackUrls: [url],
+      format: 'ggml',
+      onProgress: (p) => {
+        if (p && typeof p.percent === 'number' && !event.sender.isDestroyed()) {
+          event.sender.send('whisper-download-progress', { modelName, percent: p.percent });
+        }
+      },
+      onLog: (msg) => log.info(`[WhisperController] ${msg}`),
     });
 
-    const totalLength = response.headers['content-length'];
-    let downloadedLength = 0;
-
-    const writer = require('fs').createWriteStream(dest);
-    response.data.pipe(writer);
-
-    response.data.on('data', (chunk) => {
-      downloadedLength += chunk.length;
-      if (totalLength) {
-        const percent = Math.round((downloadedLength / totalLength) * 100);
-        event.sender.send('whisper-download-progress', { modelName, percent });
-      }
-    });
-
-    return new Promise((resolve, reject) => {
-      writer.on('finish', () => {
-        log.info(`Whisper model ${modelName} downloaded successfully`);
-        resolve({ path: dest });
-      });
-      writer.on('error', reject);
-    });
+    log.info(`Whisper model ${modelName} downloaded & validated successfully (${res.source})`);
+    return { path: dest, source: res.source };
   }));
 
   ipcMain.handle('get-whisper-system-status', wrapIpcHandler(async (event, { model = 'small' } = {}) => {
@@ -127,9 +119,15 @@ function registerWhisperHandlers(getData) {
       const service = getWhisperService();
       await service.ensureFolder();
       const files = await fs.readdir(service.modelsDir).catch(() => []);
-      const downloaded = files
-        .filter(f => f.startsWith('ggml-') && f.endsWith('.bin'))
-        .map(f => f.replace('ggml-', '').replace('.bin', ''));
+      const downloaded = [];
+      for (const f of files) {
+        if (!f.startsWith('ggml-') || !f.endsWith('.bin')) continue;
+        const full = path.join(service.modelsDir, f);
+        const check = validateDownloadedFile(full, { format: 'ggml', minBytes: 1000000 });
+        if (check.valid) {
+          downloaded.push(f.replace('ggml-', '').replace('.bin', ''));
+        }
+      }
 
       const isModelDownloaded = downloaded.includes(model);
 
@@ -166,7 +164,10 @@ function registerWhisperHandlers(getData) {
     await service.ensureFolder();
     const files = await fs.readdir(service.modelsDir);
     return files
-      .filter(f => f.startsWith('ggml-') && f.endsWith('.bin'))
+      .filter(f => {
+        if (!f.startsWith('ggml-') || !f.endsWith('.bin')) return false;
+        return validateDownloadedFile(path.join(service.modelsDir, f), { format: 'ggml', minBytes: 1000000 }).valid;
+      })
       .map(f => f.replace('ggml-', '').replace('.bin', ''));
   }));
 
