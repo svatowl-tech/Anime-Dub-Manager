@@ -7,7 +7,11 @@ import {
   Save, 
   FileCheck, 
   Headphones, 
-  Scissors 
+  Scissors,
+  ChevronDown,
+  ChevronRight,
+  AlertTriangle,
+  Info
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { safeCopyToClipboard } from '../../lib/clipboard';
@@ -97,6 +101,8 @@ export const MissingLinesModal: React.FC<MissingLinesModalProps> = ({
   const [activeReassignGapId, setActiveReassignGapId] = useState<string | null>(null);
   const [customCharInput, setCustomCharInput] = useState<Record<string, string>>({});
   const [localDictDrawerOpen, setLocalDictDrawerOpen] = useState(false);
+  const [showHighPriorityGroup, setShowHighPriorityGroup] = useState(true);
+  const [showInfoPriorityGroup, setShowInfoPriorityGroup] = useState(true);
 
   const updateGaps = useCallback((updater: (prev: MissingLineDetection[]) => MissingLineDetection[]) => {
     setGaps(prev => {
@@ -495,8 +501,8 @@ export const MissingLinesModal: React.FC<MissingLinesModalProps> = ({
         {/* Content Body */}
         <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-12 gap-0 divide-y lg:divide-y-0 lg:divide-x divide-neutral-800/80 overflow-hidden">
           
-          {/* Left Column: Defect Cards List */}
-          <div className="lg:col-span-7 flex flex-col h-full overflow-y-auto p-4 space-y-3.5 custom-scrollbar bg-neutral-950/40">
+          {/* Left Column: Defect Cards List (Grouped by Importance, 100% of detections shown) */}
+          <div className="lg:col-span-7 flex flex-col h-full overflow-y-auto p-4 space-y-4 custom-scrollbar bg-neutral-950/40">
             {batchActions.filteredGaps.length === 0 ? (
               <div className="flex flex-col items-center justify-center h-64 text-center p-6 bg-neutral-900/40 border border-neutral-800/60 rounded-2xl">
                 <Scissors className="w-10 h-10 text-neutral-600 mb-2" />
@@ -506,31 +512,117 @@ export const MissingLinesModal: React.FC<MissingLinesModalProps> = ({
                 </p>
               </div>
             ) : (
-              batchActions.filteredGaps.map(gap => (
-                <MissingLinesDefectCard
-                  key={gap.id}
-                  gap={gap}
-                  selectedGapId={selectedGapId}
-                  playingSnippetId={playingSnippetId}
-                  isLoopingSnippet={isLoopingSnippet}
-                  activeReassignGapId={activeReassignGapId}
-                  setActiveReassignGapId={setActiveReassignGapId}
-                  customCharInput={customCharInput}
-                  setCustomCharInput={setCustomCharInput}
-                  availableCharacters={availableCharacters}
-                  handleInspectDefectInPlayer={handleInspectDefectInPlayer}
-                  handleToggleSingle={batchActions.handleToggleSingle}
-                  handlePlaySnippet={handlePlaySnippet}
-                  onSeekMainPlayer={onSeekMainPlayer}
-                  handleRemoveGap={handleRemoveGap}
-                  handleCancelReassign={handleCancelReassign}
-                  handleReassignGapCharacter={handleReassignGapCharacter}
-                  handleResolutionChange={batchActions.handleResolutionChange}
-                  handleCommentChange={batchActions.handleCommentChange}
-                  updateGaps={updateGaps}
-                  onAcceptStressToDictionary={handleAcceptStressToDictionary}
-                />
-              ))
+              <>
+                {batchActions.highPriorityGaps.length > 0 && (
+                  <div className="space-y-2.5">
+                    <button
+                      type="button"
+                      onClick={() => setShowHighPriorityGroup(v => !v)}
+                      className="w-full flex items-center justify-between px-3.5 py-2.5 rounded-xl bg-amber-500/10 border border-amber-500/30 hover:bg-amber-500/15 transition-colors text-left"
+                    >
+                      <div className="flex items-center gap-2 min-w-0">
+                        {showHighPriorityGroup ? (
+                          <ChevronDown className="w-4 h-4 text-amber-300 shrink-0" />
+                        ) : (
+                          <ChevronRight className="w-4 h-4 text-amber-300 shrink-0" />
+                        )}
+                        <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
+                        <span className="text-xs font-bold text-amber-200 tracking-wide">
+                          Важные замечания и правки
+                        </span>
+                      </div>
+                      <span className="font-mono text-xs font-bold tabular-nums text-amber-200 bg-amber-500/20 border border-amber-500/30 px-2 py-0.5 rounded-md shrink-0">
+                        {batchActions.highPriorityGaps.length}
+                      </span>
+                    </button>
+
+                    {showHighPriorityGroup && (
+                      <div className="space-y-3">
+                        {batchActions.highPriorityGaps.map(gap => (
+                          <MissingLinesDefectCard
+                            key={gap.id}
+                            gap={gap}
+                            selectedGapId={selectedGapId}
+                            playingSnippetId={playingSnippetId}
+                            isLoopingSnippet={isLoopingSnippet}
+                            activeReassignGapId={activeReassignGapId}
+                            setActiveReassignGapId={setActiveReassignGapId}
+                            customCharInput={customCharInput}
+                            setCustomCharInput={setCustomCharInput}
+                            availableCharacters={availableCharacters}
+                            handleInspectDefectInPlayer={handleInspectDefectInPlayer}
+                            handleToggleSingle={batchActions.handleToggleSingle}
+                            handlePlaySnippet={handlePlaySnippet}
+                            onSeekMainPlayer={onSeekMainPlayer}
+                            handleRemoveGap={handleRemoveGap}
+                            handleCancelReassign={handleCancelReassign}
+                            handleReassignGapCharacter={handleReassignGapCharacter}
+                            handleResolutionChange={batchActions.handleResolutionChange}
+                            handleCommentChange={batchActions.handleCommentChange}
+                            updateGaps={updateGaps}
+                            onAcceptStressToDictionary={handleAcceptStressToDictionary}
+                          />
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {batchActions.infoPriorityGaps.length > 0 && (
+                  <div className="space-y-2.5">
+                    <button
+                      type="button"
+                      onClick={() => setShowInfoPriorityGroup(v => !v)}
+                      className="w-full flex items-center justify-between px-3.5 py-2.5 rounded-xl bg-neutral-900/80 border border-neutral-700/80 hover:bg-neutral-800/80 transition-colors text-left"
+                    >
+                      <div className="flex items-center gap-2 min-w-0">
+                        {showInfoPriorityGroup ? (
+                          <ChevronDown className="w-4 h-4 text-neutral-400 shrink-0" />
+                        ) : (
+                          <ChevronRight className="w-4 h-4 text-neutral-400 shrink-0" />
+                        )}
+                        <Info className="w-4 h-4 text-sky-400 shrink-0" />
+                        <span className="text-xs font-bold text-neutral-200 tracking-wide">
+                          Информационные заметки и мелкие детали
+                        </span>
+                      </div>
+                      <span className="font-mono text-xs font-bold tabular-nums text-neutral-300 bg-neutral-800 border border-neutral-700 px-2 py-0.5 rounded-md shrink-0">
+                        {batchActions.infoPriorityGaps.length}
+                      </span>
+                    </button>
+
+                    {showInfoPriorityGroup && (
+                      <div className="space-y-3">
+                        {batchActions.infoPriorityGaps.map(gap => (
+                          <MissingLinesDefectCard
+                            key={gap.id}
+                            gap={gap}
+                            selectedGapId={selectedGapId}
+                            playingSnippetId={playingSnippetId}
+                            isLoopingSnippet={isLoopingSnippet}
+                            activeReassignGapId={activeReassignGapId}
+                            setActiveReassignGapId={setActiveReassignGapId}
+                            customCharInput={customCharInput}
+                            setCustomCharInput={setCustomCharInput}
+                            availableCharacters={availableCharacters}
+                            handleInspectDefectInPlayer={handleInspectDefectInPlayer}
+                            handleToggleSingle={batchActions.handleToggleSingle}
+                            handlePlaySnippet={handlePlaySnippet}
+                            onSeekMainPlayer={onSeekMainPlayer}
+                            handleRemoveGap={handleRemoveGap}
+                            handleCancelReassign={handleCancelReassign}
+                            handleReassignGapCharacter={handleReassignGapCharacter}
+                            handleResolutionChange={batchActions.handleResolutionChange}
+                            handleCommentChange={batchActions.handleCommentChange}
+                            updateGaps={updateGaps}
+                            onAcceptStressToDictionary={handleAcceptStressToDictionary}
+                          />
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </>
             )}
           </div>
 

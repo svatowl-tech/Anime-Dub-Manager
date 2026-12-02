@@ -27,6 +27,7 @@ class WhisperService {
     const isDev = !app.isPackaged;
     this.modelsDir = path.join(baseDir, 'models', 'whisper');
     this.bundledModelsDir = process.resourcesPath ? path.join(process.resourcesPath, 'models') : path.join(app.getAppPath(), 'assets', 'models');
+    this._localPipelineCache = new Map();
     
     log.info('[WhisperService] Constructor initialization');
     log.info(`[WhisperService] baseDir: ${baseDir}`);
@@ -346,72 +347,78 @@ class WhisperService {
       hfModelName = 'onnx-community/whisper-large-v3-turbo';
     }
 
-    let useBundled = false;
-    try {
-      const bundledRepoPath = path.join(this.bundledModelsDir, ...hfModelName.split('/'));
-      if (validateExtractedModelDir(bundledRepoPath, { requiredFiles: ['config.json'], requiredWeightExts: ['.onnx'] }).valid) {
-        useBundled = true;
-      }
-    } catch (e) {
-      log.error(`[WhisperService] Error checking bundled models in transcribeLocally: ${e.message}`);
-    }
-
-    if (useBundled) {
-      env.localModelPath = this.bundledModelsDir;
-      env.cacheDir = this.bundledModelsDir;
-    } else {
-      env.localModelPath = this.modelsDir;
-      env.cacheDir = this.modelsDir;
-    }
-
-    let hasLocalMirrorFiles = useBundled;
-    if (!useBundled) {
-      const mirrorRes = await ModelMirrorService.ensureRepoModel({
-        repoId: hfModelName,
-        targetDir: this.modelsDir,
-        onProgress: (p) => {
-          if (p && typeof p.percent === 'number' && onProgress) {
-            onProgress(Math.round(10 + (p.percent / 100) * 65));
-          }
-        },
-        onLog: (msg) => log.info(`[WhisperService] ${msg}`),
-      });
-      hasLocalMirrorFiles = Boolean(mirrorRes.success);
-    }
-
-    log.info(`[WhisperService] Loading pipeline for ${hfModelName} (localReady=${hasLocalMirrorFiles})...`);
-    if (onProgress) onProgress(20);
-
-    let transcriber = null;
-    const prevAllowRemote = env.allowRemoteModels;
-    if (hasLocalMirrorFiles) {
-      try {
-        env.allowLocalModels = true;
-        env.allowRemoteModels = false;
-        transcriber = await pipeline('automatic-speech-recognition', hfModelName, {
-          local_files_only: true
-        });
-      } catch (localErr) {
-        log.warn(`[WhisperService] Local Whisper ONNX load fallback (${localErr.message}), connecting upstream...`);
-        transcriber = null;
-      } finally {
-        env.allowRemoteModels = prevAllowRemote;
-      }
-    }
-
+    let transcriber = this._localPipelineCache.get(hfModelName) || null;
     if (!transcriber) {
-      env.allowRemoteModels = true;
-      transcriber = await pipeline('automatic-speech-recognition', hfModelName, {
-        progress_callback: (progress) => {
-          if (progress.status === 'progress' && onProgress && progress.total) {
-            const downloadPercent = Math.round(20 + (progress.loaded / progress.total) * 60);
-            onProgress(downloadPercent);
-          }
+      let useBundled = false;
+      try {
+        const bundledRepoPath = path.join(this.bundledModelsDir, ...hfModelName.split('/'));
+        if (validateExtractedModelDir(bundledRepoPath, { requiredFiles: ['config.json'], requiredWeightExts: ['.onnx'] }).valid) {
+          useBundled = true;
         }
-      });
+      } catch (e) {
+        log.error(`[WhisperService] Error checking bundled models in transcribeLocally: ${e.message}`);
+      }
+
+      if (useBundled) {
+        env.localModelPath = this.bundledModelsDir;
+        env.cacheDir = this.bundledModelsDir;
+      } else {
+        env.localModelPath = this.modelsDir;
+        env.cacheDir = this.modelsDir;
+      }
+
+      let hasLocalMirrorFiles = useBundled;
+      if (!useBundled) {
+        const mirrorRes = await ModelMirrorService.ensureRepoModel({
+          repoId: hfModelName,
+          targetDir: this.modelsDir,
+          onProgress: (p) => {
+            if (p && typeof p.percent === 'number' && onProgress) {
+              onProgress(Math.round(10 + (p.percent / 100) * 65));
+            }
+          },
+          onLog: (msg) => log.info(`[WhisperService] ${msg}`),
+        });
+        hasLocalMirrorFiles = Boolean(mirrorRes.success);
+      }
+
+      log.info(`[WhisperService] Loading pipeline for ${hfModelName} (localReady=${hasLocalMirrorFiles})...`);
+      if (onProgress) onProgress(20);
+
+      const prevAllowRemote = env.allowRemoteModels;
+      if (hasLocalMirrorFiles) {
+        try {
+          env.allowLocalModels = true;
+          env.allowRemoteModels = false;
+          transcriber = await pipeline('automatic-speech-recognition', hfModelName, {
+            local_files_only: true
+          });
+        } catch (localErr) {
+          log.warn(`[WhisperService] Local Whisper ONNX load fallback (${localErr.message}), connecting upstream...`);
+          transcriber = null;
+        } finally {
+          env.allowRemoteModels = prevAllowRemote;
+        }
+      }
+
+      if (!transcriber) {
+        env.allowRemoteModels = true;
+        transcriber = await pipeline('automatic-speech-recognition', hfModelName, {
+          progress_callback: (progress) => {
+            if (progress.status === 'progress' && onProgress && progress.total) {
+              const downloadPercent = Math.round(20 + (progress.loaded / progress.total) * 60);
+              onProgress(downloadPercent);
+            }
+          }
+        });
+      }
+
+      if (transcriber) {
+        this._localPipelineCache.set(hfModelName, transcriber);
+      }
     }
 
-    log.info('[WhisperService] Pipeline loaded. Reading and decoding WAV file...');
+    log.info('[WhisperService] Pipeline ready. Reading and decoding WAV file...');
     if (onProgress) onProgress(80);
 
     const buffer = await fs.readFile(wavPath);
@@ -489,37 +496,32 @@ class WhisperService {
       return '';
     }
 
-    const outputDir = path.dirname(videoPath);
-    const timestamp = Date.now();
-    const tempMp3Path = path.join(outputDir, `whisper_slice_${timestamp}.mp3`);
+    const os = require('os');
+    const tempDir = os.tmpdir();
+    const sliceToken = `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    const tempMp3Path = path.join(tempDir, `whisper_slice_${sliceToken}.mp3`);
+    const tempWavPath = path.join(tempDir, `whisper_slice_${sliceToken}.wav`);
 
     try {
-      // Extract the audio slice with ffmpeg
-      await new Promise((resolve, reject) => {
-        ffmpeg(videoPath)
-          .setStartTime(startSec)
-          .setDuration(duration)
-          .noVideo()
-          .audioCodec('libmp3lame')
-          .audioChannels(1)
-          .audioFrequency(16000)
-          .audioBitrate('64k')
-          .output(tempMp3Path)
-          .on('end', () => {
-            log.info(`[WhisperService] Sliced audio successfully: ${tempMp3Path}`);
-            resolve();
-          })
-          .on('error', (err) => {
-            log.error('[WhisperService] Slicing audio failed:', err);
-            reject(err);
-          })
-          .run();
-      });
-
-      // 1. Primary: Use Gemini API for speech-to-text if key is available
+      // 1. Primary: Use Gemini API only if explicitly configured
       const apiKey = process.env.GEMINI_API_KEY;
       if (apiKey) {
         try {
+          await new Promise((resolve, reject) => {
+            ffmpeg(videoPath)
+              .setStartTime(startSec)
+              .setDuration(duration)
+              .noVideo()
+              .audioCodec('libmp3lame')
+              .audioChannels(1)
+              .audioFrequency(16000)
+              .audioBitrate('64k')
+              .output(tempMp3Path)
+              .on('end', () => resolve())
+              .on('error', (err) => reject(err))
+              .run();
+          });
+
           const audioBuffer = await fs.readFile(tempMp3Path);
           const base64Audio = audioBuffer.toString('base64');
           const langNames = {
@@ -565,19 +567,27 @@ ${initialPrompt ? `Контекст фразы: "${initialPrompt}"` : ''}
         }
       }
 
-      // 2. Fallback: local transcription using transformers if available
+      // 2. Local single-pass FFmpeg -> 16kHz WAV -> cached transformers ONNX pipeline
       try {
-        const tempWavPath = path.join(outputDir, `whisper_slice_${timestamp}.wav`);
-        await this.extractAudioToWav(tempMp3Path, tempWavPath);
+        await new Promise((resolve, reject) => {
+          ffmpeg(videoPath)
+            .setStartTime(startSec)
+            .setDuration(duration)
+            .noVideo()
+            .audioCodec('pcm_s16le')
+            .audioChannels(1)
+            .audioFrequency(16000)
+            .output(tempWavPath)
+            .on('end', () => resolve())
+            .on('error', (err) => reject(err))
+            .run();
+        });
         const srtContent = await this.transcribeLocally(tempWavPath, language, model);
-        await fs.unlink(tempWavPath).catch(() => {});
-        
-        // Parse text from srt
+
         const lines = srtContent.split('\n');
         const textLines = lines.filter(l => l.trim() && !l.match(/^\d+$/) && !l.includes('-->'));
         const recognized = textLines.join(' ').trim();
         if (recognized) {
-          log.info(`[WhisperService] Slice transcribed locally: "${recognized}"`);
           return recognized;
         }
       } catch (localErr) {
@@ -586,9 +596,8 @@ ${initialPrompt ? `Контекст фразы: "${initialPrompt}"` : ''}
 
       return '';
     } finally {
-      try {
-        await fs.unlink(tempMp3Path);
-      } catch (e) {}
+      await fs.unlink(tempMp3Path).catch(() => {});
+      await fs.unlink(tempWavPath).catch(() => {});
     }
   }
 }

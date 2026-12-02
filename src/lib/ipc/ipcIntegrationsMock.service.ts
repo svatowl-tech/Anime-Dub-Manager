@@ -174,12 +174,39 @@ export function handleIntegrationsIpcMock(channel: string, args: any[]): { handl
         recognizedText = line.text.split(' ')[0] + '... ' + line.text;
       }
       return {
+        id: line.id,
         lineIndex: line.lineIndex,
         expectedText: line.text,
-        recognizedText
+        recognizedText,
+        words: [],
       };
     });
-    return { handled: true, result: { results } };
+    return { handled: true, result: { results, deviceUsed: 'web', modelUsed: inputData.model || 'small' } };
+  }
+
+  if (channel === 'qa-whisper-check-episode') {
+    const inputData = args[0] || {};
+    const lines = inputData.lines || [];
+    const results = lines.map((line: any, idx: number) => {
+      let recognizedText = line.text;
+      if (idx % 6 === 2 && line.text.length > 20) {
+        const words = line.text.split(' ');
+        if (words.length > 4) {
+          recognizedText = words.slice(0, words.length - 2).join(' ') + ' ладно';
+        }
+      } else if (idx % 8 === 4 && line.text.length > 15) {
+        recognizedText = line.text.split(' ')[0] + '... ' + line.text;
+      }
+      return {
+        id: line.id,
+        trackId: line.trackId,
+        lineIndex: line.lineIndex,
+        expectedText: line.text,
+        recognizedText,
+        words: [],
+      };
+    });
+    return { handled: true, result: { results, deviceUsed: 'web', modelUsed: inputData.model || 'small' } };
   }
 
   if (channel === 'timing-whisper-transcribe-clips') {

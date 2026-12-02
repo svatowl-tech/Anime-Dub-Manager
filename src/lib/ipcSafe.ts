@@ -67,7 +67,8 @@ const HEAVY_CHANNELS: Record<string, number> = {
   // Whisper Speech-to-Text & Diarization
   'transcribe-whisper-snippet': 30000,
   'timing-whisper-transcribe-clips': 60000,
-  'qa-whisper-check-lines': 60000,
+  'qa-whisper-check-lines': 180000,
+  'qa-whisper-check-episode': 300000,
 
   'run-diarization': 120000,
   'load-local-translate-model': 45000,
@@ -117,7 +118,7 @@ const HEAVY_CHANNELS: Record<string, number> = {
 
   // QA Acting Models & Analysis
   'qa-acting-download-models': 7200000, // 120 minutes for multi-gigabyte models stack
-  'qa-acting-analyze-episode': 300000,
+  'qa-acting-analyze-episode': 600000,
   'qa-acting-get-models-status': 30000,
   'qa-acting-cancel-download': 15000,
   'qa-acting-get-download-state': 15000,

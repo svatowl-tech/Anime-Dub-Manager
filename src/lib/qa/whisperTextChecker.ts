@@ -17,15 +17,25 @@ export interface WordDiff {
   status: 'equal' | 'missing' | 'added';
 }
 
+export interface WhisperWordTimestamp {
+  word: string;
+  start: number;
+  end: number;
+  prob?: number;
+}
+
 export type TextDiscrepancyType = 'missing_words' | 'changed_words' | 'extra_words_or_retake';
 
 export interface WhisperTextComparisonResult {
+  id?: string;
+  trackId?: string;
   lineIndex: number;
   expectedText: string;
   recognizedText: string;
   similarityPercent: number;
   discrepancyType?: TextDiscrepancyType;
   wordDiffs: WordDiff[];
+  words?: WhisperWordTimestamp[];
   isDiscrepancy: boolean;
   summaryDescription: string;
 }
@@ -184,6 +194,12 @@ export interface LineToCheck {
   text: string;
 }
 
+export interface EpisodeLineToCheck extends LineToCheck {
+  id: string;
+  trackId: string;
+  trackFilePath?: string;
+}
+
 export interface WhisperReadinessResult {
   isReady: boolean;
   canLoadModel: boolean;
@@ -201,6 +217,8 @@ export interface TrackWhisperExecutionResult {
   errorMessage?: string;
   results: WhisperTextComparisonResult[];
   logs: string[];
+  deviceUsed?: string;
+  modelUsed?: string;
 }
 
 /**
@@ -353,3 +371,129 @@ export async function checkTrackTextWithWhisper(
     };
   }
 }
+
+/**
+ * Executes a single consolidated Whisper ASR batch across all tracks/lines in the episode.
+ * Returns per-line comparisons along with recognizedText and word timestamps for downstream Acting QA reuse.
+ */
+export async function checkEpisodeTracksWithWhisper(
+  trackPaths: Record<string, string>,
+  lines: EpisodeLineToCheck[],
+  modelName: string = 'small',
+  onProgress?: (current: number, total: number, msg: string) => void,
+  onLog?: (msg: string, level: 'info' | 'warn' | 'error' | 'success') => void,
+  similarityThresholdPercent: number = 88
+): Promise<TrackWhisperExecutionResult> {
+  const logs: string[] = [];
+  const logHelper = (msg: string, level: 'info' | 'warn' | 'error' | 'success' = 'info') => {
+    logs.push(msg);
+    onLog?.(msg, level);
+  };
+
+  if (lines.length === 0) {
+    logHelper('[Whisper ASR] Список реплик серии для сверки пуст.', 'info');
+    return { success: true, results: [], logs, deviceUsed: 'none', modelUsed: modelName };
+  }
+
+  logHelper(
+    `[Whisper ASR] Консолидированная пакетная проверка серии (${lines.length} реплик со всех дорожек, модель «${modelName}», язык: ru)...`,
+    'info'
+  );
+
+  const readiness = await checkWhisperSystemReadiness(modelName);
+  if (!readiness.isReady || !readiness.canLoadModel) {
+    const errorMsg = `Проверка по Whisper не произошла: система Whisper не готова к загрузке модели «${modelName}» (${readiness.errorMessage || readiness.statusText})`;
+    logHelper(`[Whisper ASR] ❌ ${errorMsg}`, 'error');
+    return {
+      success: false,
+      errorMessage: errorMsg,
+      results: [],
+      logs,
+    };
+  }
+
+  try {
+    onProgress?.(0, lines.length, `Whisper (${modelName}): консолидация аудио и запуск пакетной проверки (${lines.length} реплик)...`);
+
+    const ipcResponse = await ipcSafe.invoke('qa-whisper-check-episode', {
+      trackPaths,
+      lines: lines.map((l) => ({
+        id: l.id,
+        trackId: l.trackId,
+        lineIndex: l.lineIndex,
+        startSec: l.startSec,
+        endSec: l.endSec,
+        characterName: l.characterName,
+        text: l.text,
+        trackFilePath: l.trackFilePath || trackPaths[l.trackId],
+      })),
+      model: modelName,
+      language: 'ru',
+    });
+
+    if (ipcResponse && Array.isArray(ipcResponse.results)) {
+      const deviceUsed = String(ipcResponse.deviceUsed || ipcResponse.device || 'auto');
+      const modelUsed = String(ipcResponse.modelUsed || ipcResponse.model || modelName);
+      logHelper(
+        `[Whisper ASR] Пакетная проверка завершена (${deviceUsed.toUpperCase()}, модель «${modelUsed}»): обработано ${ipcResponse.results.length} реплик.`,
+        'success'
+      );
+
+      let discrepanciesCount = 0;
+      const results: WhisperTextComparisonResult[] = ipcResponse.results.map((r: any, idx: number) => {
+        const fallbackLine = lines[idx];
+        const comp = classifyDiscrepancy(
+          r.expectedText ?? fallbackLine?.text ?? '',
+          r.recognizedText ?? r.expectedText ?? fallbackLine?.text ?? '',
+          r.lineIndex ?? fallbackLine?.lineIndex ?? idx,
+          similarityThresholdPercent
+        );
+        comp.id = r.id ?? fallbackLine?.id;
+        comp.trackId = r.trackId ?? fallbackLine?.trackId;
+        comp.words = Array.isArray(r.words) ? r.words : [];
+
+        if (comp.isDiscrepancy) {
+          discrepanciesCount++;
+          logHelper(
+            `[Whisper ASR] ⚠️ Расхождение в реплике #${comp.lineIndex}: "${comp.expectedText.slice(0, 30)}..." → сказано: "${comp.recognizedText.slice(0, 30)}..." (${comp.summaryDescription})`,
+            'warn'
+          );
+        }
+        return comp;
+      });
+
+      onProgress?.(lines.length, lines.length, `Whisper (${modelUsed}, ${deviceUsed.toUpperCase()}): проверено ${results.length} реплик`);
+      logHelper(
+        `[Whisper ASR] Сверка серии завершена: проверено ${results.length} реплик, выявлено расхождений: ${discrepanciesCount}`,
+        discrepanciesCount > 0 ? 'warn' : 'success'
+      );
+
+      return {
+        success: true,
+        results,
+        logs,
+        deviceUsed,
+        modelUsed,
+      };
+    }
+
+    const errorMsg = 'Проверка по Whisper неудачна: бэкенд Whisper вернул пустой или некорректный ответ';
+    logHelper(`[Whisper ASR] ❌ ${errorMsg}`, 'error');
+    return {
+      success: false,
+      errorMessage: errorMsg,
+      results: [],
+      logs,
+    };
+  } catch (err: any) {
+    const errorMsg = `Проверка по Whisper неудачна / не произошла: ${err?.message || 'Сбой выполнения'}`;
+    logHelper(`[Whisper ASR] ❌ ${errorMsg}`, 'error');
+    return {
+      success: false,
+      errorMessage: errorMsg,
+      results: [],
+      logs,
+    };
+  }
+}
+

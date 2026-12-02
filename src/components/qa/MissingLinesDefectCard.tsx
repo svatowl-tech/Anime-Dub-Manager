@@ -21,7 +21,8 @@ import {
 } from "lucide-react";
 import {
   MissingLineDetection,
-  DefectResolution
+  DefectResolution,
+  getDefectImportanceTier,
 } from "../../lib/qa/missingLinesDetector";
 import { MissingLinesArtifactAndWhisperSection } from "./MissingLinesArtifactAndWhisperSection";
 import { MissingLinesCollisionSection } from "./missingLines/MissingLinesCollisionSection";
@@ -73,6 +74,7 @@ export const MissingLinesDefectCard: React.FC<MissingLinesDefectCardProps> = ({
   onAcceptStressToDictionary
 }) => {
   const category = gap.defectCategory || 'missing_line';
+  const importanceTier = getDefectImportanceTier(gap);
   const isPlayingPrimary = playingSnippetId === `${gap.id}_primary`;
   const isPlayingSecondary = playingSnippetId === `${gap.id}_secondary`;
   const isPlayingOriginal = playingSnippetId === `${gap.id}_original`;
@@ -131,6 +133,18 @@ export const MissingLinesDefectCard: React.FC<MissingLinesDefectCardProps> = ({
                 'bg-purple-500/15 text-purple-300 border-purple-500/30'
               }`}>
                 {gap.typeLabel || 'Замечание'}
+              </span>
+
+              <span
+                className={`text-[10px] font-bold uppercase tracking-wider px-1.5 py-0.5 rounded border shrink-0 ${
+                  gap.severity === 'critical'
+                    ? 'bg-red-500/15 text-red-300 border-red-500/30'
+                    : importanceTier === 'high'
+                      ? 'bg-amber-500/15 text-amber-300 border-amber-500/30'
+                      : 'bg-neutral-800 text-neutral-400 border-neutral-700'
+                }`}
+              >
+                {gap.severity === 'critical' ? 'Критично' : importanceTier === 'high' ? 'Важно' : 'Инфо'}
               </span>
 
               {/* Character & Dubber Badge */}

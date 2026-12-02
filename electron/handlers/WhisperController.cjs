@@ -176,6 +176,33 @@ function registerWhisperHandlers(getData) {
       return { results: [] };
     }
 
+    try {
+      const QAActingAnalysisService = require('../services/QAActingAnalysisService.cjs');
+      const pyLines = lines.map((item, idx) => ({
+        id: item.id || `whisper_line_${item.lineIndex}_${idx}`,
+        lineIndex: item.lineIndex,
+        character: item.characterName || '',
+        dubberId: item.trackId || 'single',
+        trackId: item.trackId || 'single',
+        text: item.text || '',
+        startSec: Number(item.startSec || 0),
+        endSec: Number(item.endSec || 0),
+        trackFilePath: item.trackFilePath || audioFilePath,
+      }));
+      const pyBatchRes = await QAActingAnalysisService.runPythonWhisperBatch({
+        lines: pyLines,
+        trackPaths: { single: audioFilePath },
+        model,
+        language,
+        onLog: (msg) => log.info(`[WhisperController/Py] ${msg}`),
+      });
+      if (pyBatchRes && Array.isArray(pyBatchRes.results) && pyBatchRes.results.length > 0) {
+        return pyBatchRes;
+      }
+    } catch (pyErr) {
+      log.warn(`[WhisperController] Python Whisper fallback triggered for qa-whisper-check-lines: ${pyErr?.message || pyErr}`);
+    }
+
     const service = getWhisperService();
     const results = [];
 
@@ -193,6 +220,7 @@ function registerWhisperHandlers(getData) {
         }
 
         results.push({
+          id: item.id,
           lineIndex: item.lineIndex,
           expectedText: item.text,
           recognizedText: recognizedText || item.text
@@ -200,6 +228,7 @@ function registerWhisperHandlers(getData) {
       } catch (err) {
         log.warn(`[WhisperController] QA line check error on line ${item.lineIndex}:`, err);
         results.push({
+          id: item.id,
           lineIndex: item.lineIndex,
           expectedText: item.text,
           recognizedText: item.text
@@ -207,7 +236,91 @@ function registerWhisperHandlers(getData) {
       }
     }
 
-    return { results };
+    return { results, deviceUsed: 'js-fallback' };
+  }));
+
+  ipcMain.handle('qa-whisper-check-episode', wrapIpcHandler(async (event, { trackPaths = {}, lines = [], model = 'small', language = 'ru' }) => {
+    if (!Array.isArray(lines) || lines.length === 0) {
+      return { results: [], deviceUsed: 'none', modelUsed: model };
+    }
+
+    const emitWhisperProgress = (prog) => {
+      try {
+        if (event?.sender && !event.sender.isDestroyed?.()) {
+          event.sender.send('qa-acting-progress', {
+            stage: 'acting',
+            percent: prog?.percent ?? 0,
+            message: prog?.message || 'Whisper ASR обработка реплик...',
+          });
+        }
+      } catch {}
+    };
+
+    try {
+      const QAActingAnalysisService = require('../services/QAActingAnalysisService.cjs');
+      const pyRes = await QAActingAnalysisService.runPythonWhisperBatch({
+        lines: lines.map((item) => ({
+          id: item.id,
+          lineIndex: item.lineIndex,
+          character: item.characterName || '',
+          dubberId: item.trackId,
+          trackId: item.trackId,
+          text: item.text || '',
+          startSec: Number(item.startSec || 0),
+          endSec: Number(item.endSec || 0),
+          trackFilePath: item.trackFilePath || trackPaths[item.trackId],
+        })),
+        trackPaths,
+        model,
+        language,
+        onProgress: emitWhisperProgress,
+        onLog: (msg) => log.info(`[WhisperController/EpisodePy] ${msg}`),
+      });
+
+      if (pyRes && Array.isArray(pyRes.results)) {
+        return pyRes;
+      }
+    } catch (pyErr) {
+      log.warn(`[WhisperController] Python episode Whisper batch failed, falling back to cached JS service: ${pyErr?.message || pyErr}`);
+    }
+
+    // Fallback: process via cached WhisperService grouped per track
+    const service = getWhisperService();
+    const results = [];
+    for (const item of lines) {
+      const audioFilePath = item.trackFilePath || trackPaths[item.trackId];
+      if (!audioFilePath) continue;
+      try {
+        const promptHint = `Контекст: "${item.text}". Персонаж: ${item.characterName || ''}`;
+        let recognizedText = item.text;
+        if (service && typeof service.transcribeSlice === 'function') {
+          recognizedText = await service.transcribeSlice(audioFilePath, item.startSec, item.endSec, {
+            model,
+            language,
+            initialPrompt: promptHint,
+          });
+        }
+        results.push({
+          id: item.id,
+          trackId: item.trackId,
+          lineIndex: item.lineIndex,
+          expectedText: item.text,
+          recognizedText: recognizedText || item.text,
+          words: [],
+        });
+      } catch (err) {
+        results.push({
+          id: item.id,
+          trackId: item.trackId,
+          lineIndex: item.lineIndex,
+          expectedText: item.text,
+          recognizedText: item.text,
+          words: [],
+        });
+      }
+    }
+
+    return { results, deviceUsed: 'js-fallback', modelUsed: model };
   }));
 
   ipcMain.handle('timing-whisper-transcribe-clips', wrapIpcHandler(async (event, { audioFilePath, clips, model = 'tiny', language = 'ru' }) => {

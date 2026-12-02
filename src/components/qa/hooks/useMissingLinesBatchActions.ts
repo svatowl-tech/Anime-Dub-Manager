@@ -1,5 +1,11 @@
 import { useState, useMemo } from 'react';
-import { MissingLineDetection, DefectCategory, DefectResolution, QAScanReport } from '../../../lib/qa/missingLinesDetector';
+import {
+  MissingLineDetection,
+  DefectCategory,
+  DefectResolution,
+  QAScanReport,
+  getDefectImportanceTier,
+} from '../../../lib/qa/missingLinesDetector';
 import { AudioArtifactType } from '../../../lib/qa/artifactDetector';
 import { Episode, Participant, Track } from '../../../types';
 import { generateSoundEngineerQAReport } from '../../../lib/templates';
@@ -103,6 +109,21 @@ export function useMissingLinesBatchActions({
       return true;
     });
   }, [gaps, selectedCategoryTab, selectedArtifactTypeFilter, selectedDubberFilter, searchQuery]);
+
+  const { highPriorityGaps, infoPriorityGaps } = useMemo(() => {
+    const high: MissingLineDetection[] = [];
+    const info: MissingLineDetection[] = [];
+    for (const gap of filteredGaps) {
+      if (getDefectImportanceTier(gap) === 'high') {
+        high.push(gap);
+      } else {
+        info.push(gap);
+      }
+    }
+    high.sort((a, b) => a.startSec - b.startSec);
+    info.sort((a, b) => a.startSec - b.startSec);
+    return { highPriorityGaps: high, infoPriorityGaps: info };
+  }, [filteredGaps]);
 
   const selectedGaps = useMemo(() => gaps.filter(g => g.selected), [gaps]);
   const selectedCount = selectedGaps.length;
@@ -273,6 +294,8 @@ export function useMissingLinesBatchActions({
     personaCount,
     dubbers,
     filteredGaps,
+    highPriorityGaps,
+    infoPriorityGaps,
     selectedGaps,
     selectedCount,
     silenceActionsCount,

@@ -11,6 +11,7 @@ const AudioAnalysisService = require('./AudioAnalysisService.cjs');
 const AudioNeuralService = require('./AudioNeuralService.cjs');
 const { getFfmpegPath } = require('./ffmpegService.cjs');
 const { trackProcess } = require('../lib/ProcessTracker.cjs');
+const { consolidateAudioTracksToMergedWav } = require('../lib/qaAudioConsolidator.cjs');
 
 const SETTINGS_FILE = 'qa_detection_settings.json';
 const STRESS_DICT_FILE = 'qa_stress_dictionary.json';
@@ -643,6 +644,105 @@ class QAActingAnalysisService {
     };
   }
 
+  /**
+   * Consolidated multi-track Whisper check in Python (CPU/GPU batched, single-pass FFmpeg audio decode).
+   * Returns null if Python AI_env is not ready so callers can cleanly fall back to JS WhisperService.
+   */
+  async runPythonWhisperBatch({
+    lines = [],
+    trackPaths = {},
+    model = 'small',
+    language = 'ru',
+    onProgress,
+    onLog,
+  }) {
+    if (!Array.isArray(lines) || lines.length === 0) {
+      return { results: [], deviceUsed: 'none', modelUsed: model, analyzedLines: 0 };
+    }
+
+    const pyReady = await EnvironmentManager.isEnvironmentReady().catch(() => false);
+    if (!pyReady) {
+      return null;
+    }
+
+    const pythonPath = EnvironmentManager.getPythonPath();
+    const scriptPath = this.getSidecarScriptPath();
+    if (!pythonPath || !fs.existsSync(pythonPath) || !scriptPath || !fs.existsSync(scriptPath)) {
+      return null;
+    }
+
+    const workDir = await fsPromises.mkdtemp(path.join(os.tmpdir(), 'adm_qa_whisper_'));
+    try {
+      const consolidated = await consolidateAudioTracksToMergedWav({
+        lines,
+        trackPaths,
+        originalVocalsPath: null,
+        tempDialogueMap: null,
+        workDir,
+        runFfmpeg: (args) => this._runFfmpeg(args),
+        padSec: 0.25,
+        concurrency: 3,
+        onProgress,
+      });
+
+      if (!consolidated.consolidatedLines || consolidated.consolidatedLines.length === 0) {
+        return { results: [], deviceUsed: 'none', modelUsed: model, analyzedLines: 0 };
+      }
+
+      const manifestPath = path.join(workDir, 'whisper_manifest.json');
+      const resultJsonPath = path.join(workDir, 'whisper_result.json');
+      await fsPromises.writeFile(
+        manifestPath,
+        JSON.stringify({
+          model,
+          language,
+          lines: consolidated.consolidatedLines,
+        }),
+        'utf8'
+      );
+
+      const pyRes = await EnvironmentManager.spawnPythonProcess(
+        pythonPath,
+        [
+          scriptPath,
+          '--mode', 'whisper_check',
+          '--manifest', manifestPath,
+          '--result-out', resultJsonPath,
+        ],
+        {
+          operationName: `Whisper ASR (${model})`,
+          onProgress: (p) => {
+            if (onProgress) onProgress({ stage: 'whisper', percent: p.percent, message: p.message });
+          },
+          onLog: (msg, lvl) => {
+            if (onLog) onLog(msg, lvl);
+          },
+        }
+      );
+
+      let finalRes = pyRes;
+      if (fs.existsSync(resultJsonPath)) {
+        try {
+          const rawJson = await fsPromises.readFile(resultJsonPath, 'utf8');
+          if (rawJson && rawJson.trim()) {
+            finalRes = JSON.parse(rawJson);
+          }
+        } catch (readErr) {
+          log.warn('[QAActingAnalysisService] Could not parse whisper_result.json, falling back to stdout:', readErr.message);
+        }
+      }
+
+      return {
+        results: Array.isArray(finalRes?.results) ? finalRes.results : [],
+        deviceUsed: finalRes?.device || 'python',
+        modelUsed: finalRes?.model || model,
+        analyzedLines: consolidated.consolidatedLines.length,
+      };
+    } finally {
+      await fsPromises.rm(workDir, { recursive: true, force: true }).catch(() => {});
+    }
+  }
+
   async analyzeEpisode(payload, getData, onProgress) {
     const {
       projectId,
@@ -653,6 +753,7 @@ class QAActingAnalysisService {
       lines = [],
       trackPaths = {},
       settings = {},
+      precomputedWhisperByLineId = null,
     } = payload || {};
 
     if (!Array.isArray(lines) || lines.length === 0) {
@@ -679,56 +780,48 @@ class QAActingAnalysisService {
 
     const workDir = await fsPromises.mkdtemp(path.join(os.tmpdir(), 'adm_qa_acting_'));
     try {
-      if (onProgress) onProgress({ stage: 'acting', percent: 5, message: 'Подготовка 16kHz аудиофрагментов реплик для локального анализа...' });
-
-      const manifestLines = [];
-      for (let i = 0; i < lines.length; i++) {
-        const line = lines[i];
-        const trackFile = line.trackFilePath || trackPaths[line.dubberId] || trackPaths[line.trackId] || null;
-        if (!trackFile || !fs.existsSync(trackFile)) continue;
-
-        const startSec = Math.max(0, Number(line.startSec || 0));
-        const endSec = Math.max(startSec + 0.1, Number(line.endSec || 0));
-        const dur = endSec - startSec;
-        const dubWavPath = path.join(workDir, `dub_${i}.wav`);
-
-        try {
-          await this._runFfmpeg([
-            '-y', '-ss', startSec.toFixed(3), '-t', dur.toFixed(3), '-i', trackFile,
-            '-vn', '-acodec', 'pcm_s16le', '-ar', '16000', '-ac', '1', dubWavPath
-          ]);
-        } catch {
-          continue;
-        }
-
-        let origWavPath = null;
-        if (stemInfo.vocalsPath && fs.existsSync(stemInfo.vocalsPath)) {
-          const origWindow = stemInfo.tempDialogueMap?.[line.id] || { startSec, endSec };
-          const oStart = Math.max(0, Number(origWindow.startSec || 0));
-          const oDur = Math.max(0.1, Number(origWindow.endSec || 0) - oStart);
-          const candidateOrig = path.join(workDir, `orig_${i}.wav`);
-          try {
-            await this._runFfmpeg([
-              '-y', '-ss', oStart.toFixed(3), '-t', oDur.toFixed(3), '-i', stemInfo.vocalsPath,
-              '-vn', '-acodec', 'pcm_s16le', '-ar', '16000', '-ac', '1', candidateOrig
-            ]);
-            origWavPath = candidateOrig;
-          } catch {}
-        }
-
-        manifestLines.push({
-          id: line.id,
-          character: line.character || '',
-          dubberId: line.dubberId || '',
-          text: line.text || '',
-          startSec,
-          endSec,
-          dubberWavPath: dubWavPath,
-          origWavPath,
+      if (onProgress) {
+        onProgress({
+          stage: 'acting',
+          percent: 5,
+          message: 'Консолидация 16kHz аудиодорожек через FFmpeg для пакетного анализа...',
         });
       }
 
+      const enrichedLines = lines.map((line) => {
+        const cachedWhisper =
+          (precomputedWhisperByLineId && precomputedWhisperByLineId[line.id]) || null;
+        return {
+          ...line,
+          precomputedWords: line.precomputedWords || cachedWhisper?.words,
+          precomputedRecognizedText:
+            line.precomputedRecognizedText || cachedWhisper?.recognizedText,
+        };
+      });
+
+      const consolidated = await consolidateAudioTracksToMergedWav({
+        lines: enrichedLines,
+        trackPaths,
+        originalVocalsPath: stemInfo.vocalsPath || null,
+        tempDialogueMap: stemInfo.tempDialogueMap || null,
+        workDir,
+        runFfmpeg: (args) => this._runFfmpeg(args),
+        padSec: 0.25,
+        concurrency: 3,
+        onProgress,
+      });
+
+      const manifestLines = consolidated.consolidatedLines || [];
+      if (manifestLines.length === 0) {
+        return {
+          issues: [],
+          analyzedLines: 0,
+          originalVocalsPath: stemInfo.tempDir ? null : (stemInfo.vocalsPath || null),
+        };
+      }
+
       const manifestPath = path.join(workDir, 'manifest.json');
+      const resultJsonPath = path.join(workDir, 'acting_result.json');
       await fsPromises.writeFile(
         manifestPath,
         JSON.stringify({
@@ -747,7 +840,13 @@ class QAActingAnalysisService {
 
       const pyRes = await EnvironmentManager.spawnPythonProcess(
         pythonPath,
-        [scriptPath, '--mode', 'analyze', '--profile', profile, '--manifest', manifestPath],
+        [
+          scriptPath,
+          '--mode', 'analyze',
+          '--profile', profile,
+          '--manifest', manifestPath,
+          '--result-out', resultJsonPath,
+        ],
         {
           operationName: 'Актёрский и дикционный QA',
           onProgress: (p) => {
@@ -756,11 +855,23 @@ class QAActingAnalysisService {
         }
       );
 
+      let finalRes = pyRes;
+      if (fs.existsSync(resultJsonPath)) {
+        try {
+          const rawJson = await fsPromises.readFile(resultJsonPath, 'utf8');
+          if (rawJson && rawJson.trim()) {
+            finalRes = JSON.parse(rawJson);
+          }
+        } catch (readErr) {
+          log.warn('[QAActingAnalysisService] Failed to parse acting_result.json, falling back to stdout:', readErr.message);
+        }
+      }
+
       const persistentOrigStem =
         stemInfo.tempDir ? null : (stemInfo.vocalsPath || null);
 
       return {
-        issues: Array.isArray(pyRes?.issues) ? pyRes.issues : [],
+        issues: Array.isArray(finalRes?.issues) ? finalRes.issues : [],
         analyzedLines: manifestLines.length,
         originalVocalsPath: persistentOrigStem,
       };

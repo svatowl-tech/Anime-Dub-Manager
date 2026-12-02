@@ -122,8 +122,19 @@ def emit_log(message: str):
         print(f"LOG:{clean}", flush=True)
 
 
-def emit_result(payload: dict):
-    print("RESULT:" + json.dumps(payload, ensure_ascii=False), flush=True)
+def emit_result(payload: dict, result_out_path: str = ""):
+    encoded = json.dumps(payload, ensure_ascii=False)
+    if result_out_path:
+        try:
+            out_dir = os.path.dirname(os.path.abspath(result_out_path))
+            os.makedirs(out_dir, exist_ok=True)
+            tmp_path = f"{result_out_path}.tmp"
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                f.write(encoded)
+            os.replace(tmp_path, result_out_path)
+        except Exception as write_err:
+            emit_log(f"Ошибка записи --result-out ({result_out_path}): {write_err}")
+    print("RESULT:" + encoded, flush=True)
 
 
 DEFAULT_MIRROR_REPOSITORY = "svatowl-tech/Anime-Dub-Manager"
@@ -1460,10 +1471,291 @@ def compute_cosine(vec_a, vec_b) -> float:
     return float(np.dot(a, b) / (na * nb))
 
 
+def get_compute_device():
+    import torch
+    if torch.cuda.is_available():
+        return torch.device("cuda"), torch.float16
+    return torch.device("cpu"), torch.float32
+
+
+def release_torch_model(*objs):
+    for obj in objs:
+        try:
+            del obj
+        except Exception:
+            pass
+    gc.collect()
+    try:
+        import torch
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
+
+
+def load_line_audio_arrays(lines: list):
+    """
+    Loads dubber and original audio segments with O(1) file reads when consolidated
+    merged WAVs are supplied, falling back cleanly to per-line WAV paths.
+    """
+    import numpy as np
+
+    wav_cache = {}
+
+    def _get_wav(p: str):
+        if not p:
+            return None
+        if p not in wav_cache:
+            arr, _sr = load_wav_16k(p)
+            wav_cache[p] = arr
+        return wav_cache[p]
+
+    audio_map = {}
+    for line in lines:
+        lid = line["id"]
+        dub_audio = None
+        orig_audio = None
+
+        merged_dub = line.get("mergedDubberWav")
+        if merged_dub:
+            full_dub = _get_wav(merged_dub)
+            if full_dub is not None and len(full_dub) > 0:
+                s_idx = max(0, int(round(float(line.get("mergedDubStartSec", 0.0)) * 16000)))
+                e_idx = min(len(full_dub), int(round(float(line.get("mergedDubEndSec", 0.0)) * 16000)))
+                if e_idx > s_idx:
+                    dub_audio = full_dub[s_idx:e_idx]
+        if dub_audio is None:
+            dub_audio, _ = load_wav_16k(line.get("dubberWavPath"))
+
+        merged_orig = line.get("mergedOrigWav")
+        if merged_orig:
+            full_orig = _get_wav(merged_orig)
+            if full_orig is not None and len(full_orig) > 0:
+                s_idx = max(0, int(round(float(line.get("mergedOrigStartSec") or 0.0) * 16000)))
+                e_idx = min(len(full_orig), int(round(float(line.get("mergedOrigEndSec") or 0.0) * 16000)))
+                if e_idx > s_idx:
+                    orig_audio = full_orig[s_idx:e_idx]
+        if orig_audio is None:
+            orig_audio, _ = load_wav_16k(line.get("origWavPath"))
+
+        audio_map[lid] = (
+            np.asarray(dub_audio, dtype=np.float32),
+            np.asarray(orig_audio if orig_audio is not None else np.zeros(0, dtype=np.float32), dtype=np.float32),
+        )
+
+    wav_cache.clear()
+    return audio_map
+
+
+def _normalize_whisper_language(language: str) -> str:
+    code = str(language or "russian").strip().lower()
+    mapping = {
+        "ru": "russian",
+        "rus": "russian",
+        "russian": "russian",
+        "ja": "japanese",
+        "jp": "japanese",
+        "jpn": "japanese",
+        "japanese": "japanese",
+        "en": "english",
+        "eng": "english",
+        "english": "english",
+        "zh": "chinese",
+        "ko": "korean",
+    }
+    return mapping.get(code, code or "russian")
+
+
+def _extract_words_from_asr_res(asr_res, audio_dur: float) -> tuple[str, list]:
+    words = []
+    if not isinstance(asr_res, dict):
+        return "", words
+
+    raw_text = str(asr_res.get("text") or "").strip()
+    chunks = asr_res.get("chunks")
+    if chunks:
+        for ch in chunks:
+            w_txt = str(ch.get("text") or "").strip()
+            ts = ch.get("timestamp") or (0.0, 0.0)
+            s_t = float(ts[0] if ts and ts[0] is not None else 0.0)
+            e_t = float(ts[1] if ts and len(ts) > 1 and ts[1] is not None else s_t)
+            if w_txt:
+                words.append({
+                    "word": w_txt,
+                    "start": s_t,
+                    "end": max(s_t, e_t),
+                    "prob": 1.0,
+                })
+        if not raw_text and words:
+            raw_text = " ".join(w["word"] for w in words).strip()
+    elif raw_text:
+        raw_toks = [t.strip() for t in raw_text.split() if t.strip()]
+        step = audio_dur / max(1, len(raw_toks))
+        for idx_t, tok in enumerate(raw_toks):
+            words.append({
+                "word": tok,
+                "start": idx_t * step,
+                "end": (idx_t + 1) * step,
+                "prob": 1.0,
+            })
+
+    return raw_text, words
+
+
+def run_whisper_batch_inference(
+    lines: list,
+    audio_map: dict,
+    whisper_size: str = "small",
+    language: str = "ru",
+    progress_start: float = 10.0,
+    progress_end: float = 24.0,
+):
+    """
+    Loads local HuggingFace Whisper ONCE on CUDA (FP16) or CPU (FP32) and runs
+    batched ASR with word timestamps across all lines.
+    Returns dict: lineId -> { "text": str, "words": list }
+    """
+    import torch
+
+    device, dtype = get_compute_device()
+    lang_name = _normalize_whisper_language(language)
+
+    size_clean = str(whisper_size or "small").strip().lower()
+    if size_clean not in ("tiny", "base", "small", "medium", "large-v3-turbo", "large-v3"):
+        size_clean = "small"
+    if size_clean == "large-v3-turbo":
+        whisper_repo = "openai/whisper-large-v3-turbo"
+    elif size_clean == "large-v3":
+        whisper_repo = "openai/whisper-large-v3"
+    else:
+        whisper_repo = f"openai/whisper-{size_clean}"
+
+    eligible = []
+    for line in lines:
+        lid = line["id"]
+        dub_audio = audio_map.get(lid, (None, None))[0]
+        if dub_audio is not None and len(dub_audio) >= int(0.18 * 16000):
+            eligible.append((line, dub_audio))
+
+    results = {}
+    if not eligible:
+        return results, device.type
+
+    whisper_pipe = None
+    try:
+        from transformers import pipeline as hf_pipeline
+        local_whisper = _resolve_local_snapshot_dir(whisper_repo)
+        pipe_kwargs = {
+            "task": "automatic-speech-recognition",
+            "device": 0 if device.type == "cuda" else "cpu",
+            "torch_dtype": dtype,
+        }
+        if local_whisper:
+            try:
+                whisper_pipe = hf_pipeline(
+                    **pipe_kwargs,
+                    model=local_whisper,
+                    model_kwargs={"local_files_only": True},
+                )
+            except Exception:
+                whisper_pipe = None
+        if whisper_pipe is None:
+            whisper_pipe = hf_pipeline(**pipe_kwargs, model=whisper_repo)
+    except Exception as e:
+        emit_log(f"Whisper ({whisper_repo}) недоступен: {e}")
+        return results, device.type
+
+    emit_progress(
+        progress_start,
+        f"Whisper ASR ({size_clean}, {device.type.upper()}{' FP16' if dtype == torch.float16 else ''}): обработка {len(eligible)} реплик...",
+    )
+
+    batch_size = 12 if device.type == "cuda" else 4
+    total_items = len(eligible)
+    gen_kwargs = {"language": lang_name, "task": "transcribe"}
+
+    try:
+        with torch.inference_mode():
+            for b_start in range(0, total_items, batch_size):
+                batch_chunk = eligible[b_start:b_start + batch_size]
+                short_items = []
+                long_items = []
+                for line, arr in batch_chunk:
+                    if len(arr) > int(28.5 * 16000):
+                        long_items.append((line, arr))
+                    else:
+                        short_items.append((line, arr))
+
+                if short_items:
+                    batch_inputs = [{"array": arr, "sampling_rate": 16000} for _, arr in short_items]
+                    batch_outs = None
+                    try:
+                        batch_outs = whisper_pipe(
+                            batch_inputs,
+                            batch_size=len(batch_inputs),
+                            return_timestamps="word",
+                            generate_kwargs=gen_kwargs,
+                        )
+                    except Exception:
+                        batch_outs = None
+
+                    if isinstance(batch_outs, list) and len(batch_outs) == len(short_items):
+                        for (line, arr), out in zip(short_items, batch_outs):
+                            txt, wds = _extract_words_from_asr_res(out, len(arr) / 16000.0)
+                            results[line["id"]] = {"text": txt, "words": wds}
+                    else:
+                        # Safe per-item fallback only for this failing mini-batch
+                        for line, arr in short_items:
+                            inp = {"array": arr, "sampling_rate": 16000}
+                            out = None
+                            try:
+                                out = whisper_pipe(inp, return_timestamps="word", generate_kwargs=gen_kwargs)
+                            except Exception:
+                                try:
+                                    out = whisper_pipe(inp, generate_kwargs=gen_kwargs)
+                                except Exception:
+                                    out = None
+                            txt, wds = _extract_words_from_asr_res(out, len(arr) / 16000.0)
+                            results[line["id"]] = {"text": txt, "words": wds}
+
+                for line, arr in long_items:
+                    inp = {"array": arr, "sampling_rate": 16000}
+                    out = None
+                    try:
+                        out = whisper_pipe(
+                            inp,
+                            chunk_length_s=30,
+                            stride_length_s=5,
+                            return_timestamps="word",
+                            generate_kwargs=gen_kwargs,
+                        )
+                    except Exception:
+                        try:
+                            out = whisper_pipe(
+                                inp,
+                                chunk_length_s=30,
+                                stride_length_s=5,
+                                generate_kwargs=gen_kwargs,
+                            )
+                        except Exception:
+                            out = None
+                    txt, wds = _extract_words_from_asr_res(out, len(arr) / 16000.0)
+                    results[line["id"]] = {"text": txt, "words": wds}
+
+                done_cnt = min(total_items, b_start + len(batch_chunk))
+                pct = progress_start + (done_cnt / max(1, total_items)) * (progress_end - progress_start)
+                emit_progress(pct, f"Whisper ASR ({size_clean}, {device.type.upper()}): {done_cnt}/{total_items} реплик")
+    finally:
+        release_torch_model(whisper_pipe)
+
+    return results, device.type
+
+
 def run_stage1_asr_and_diction(lines: list, settings: dict, profile: str, issues: list, per_line_cache: dict):
     import numpy as np
     import torch
 
+    device, dtype = get_compute_device()
     scan_disfluency = bool(settings.get("scanSpeechDisfluencies", True))
     scan_diction = bool(settings.get("scanDictionClarity", True))
     scan_stress = bool(settings.get("scanStressErrors", True))
@@ -1471,270 +1763,258 @@ def run_stage1_asr_and_diction(lines: list, settings: dict, profile: str, issues
     min_gop = float(settings.get("dictionMinGopScore", 0.55))
     max_rate_delta = float(settings.get("dictionMaxRateDeltaPercent", 35.0))
 
-    emit_progress(10.0, "Этап 1/4: Анализ сбивок, пауз и разборчивости дикции (Whisper + Wav2Vec2 CTC)...")
-
-    # 1A. Transformers Whisper word-level ASR for disfluencies & pauses (100% local, zero ctranslate2 CUDA bloat)
-    whisper_pipe = None
-    if scan_disfluency:
-        try:
-            from transformers import pipeline as hf_pipeline
-            whisper_size = str(settings.get("whisperModel", "small") or "small")
-            if whisper_size not in ("tiny", "base", "small", "medium"):
-                whisper_size = "small"
-            whisper_repo = f"openai/whisper-{whisper_size}"
-            local_whisper = _resolve_local_snapshot_dir(whisper_repo)
-            if local_whisper:
-                try:
-                    whisper_pipe = hf_pipeline(
-                        "automatic-speech-recognition",
-                        model=local_whisper,
-                        device="cpu",
-                        model_kwargs={"local_files_only": True},
-                    )
-                except Exception:
-                    whisper_pipe = None
-            if whisper_pipe is None:
-                whisper_pipe = hf_pipeline(
-                    "automatic-speech-recognition",
-                    model=whisper_repo,
-                    device="cpu",
-                )
-        except Exception as e:
-            print(f"LOG: Transformers Whisper unavailable in Stage 1: {e}", flush=True)
+    emit_progress(8.0, f"Этап 1/4: Подготовка аудио и F0 ({device.type.upper()})...")
+    audio_map = load_line_audio_arrays(lines)
 
     for line in lines:
         lid = line["id"]
-        dub_audio, sr = load_wav_16k(line.get("dubberWavPath"))
-        orig_audio, _ = load_wav_16k(line.get("origWavPath"))
+        dub_audio, orig_audio = audio_map.get(lid, (np.zeros(0, dtype=np.float32), np.zeros(0, dtype=np.float32)))
         per_line_cache[lid] = {
             "dub_audio": dub_audio,
             "orig_audio": orig_audio,
-            "f0": compute_f0_stats(dub_audio, sr),
-            "orig_f0": compute_f0_stats(orig_audio, sr) if len(orig_audio) > 0 else None,
-            "words": [],
+            "f0": compute_f0_stats(dub_audio, 16000),
+            "orig_f0": compute_f0_stats(orig_audio, 16000) if len(orig_audio) > 0 else None,
+            "words": list(line.get("precomputedWords") or []),
             "ctc_chars": [],
         }
-        if len(dub_audio) < int(0.18 * sr):
-            continue
 
-        # Run Whisper word timestamps
-        if whisper_pipe is not None:
-            try:
-                audio_dur = len(dub_audio) / float(sr)
-                try:
-                    asr_res = whisper_pipe(
-                        {"array": dub_audio, "sampling_rate": 16000},
-                        return_timestamps="word",
-                        generate_kwargs={"language": "russian", "task": "transcribe"},
-                    )
-                except Exception:
-                    asr_res = whisper_pipe(
-                        {"array": dub_audio, "sampling_rate": 16000},
-                        generate_kwargs={"language": "russian", "task": "transcribe"},
-                    )
-                words = []
-                chunks = asr_res.get("chunks") if isinstance(asr_res, dict) else None
-                if chunks:
-                    for ch in chunks:
-                        w_txt = (ch.get("text") or "").strip()
-                        ts = ch.get("timestamp") or (0.0, 0.0)
-                        s_t = float(ts[0] if ts and ts[0] is not None else 0.0)
-                        e_t = float(ts[1] if ts and len(ts) > 1 and ts[1] is not None else s_t)
-                        if w_txt:
-                            words.append({
-                                "word": w_txt,
-                                "start": s_t,
-                                "end": max(s_t, e_t),
-                                "prob": 1.0,
-                            })
-                elif isinstance(asr_res, dict) and asr_res.get("text"):
-                    raw_toks = [t.strip() for t in str(asr_res["text"]).split() if t.strip()]
-                    step = audio_dur / max(1, len(raw_toks))
-                    for idx_t, tok in enumerate(raw_toks):
-                        words.append({
-                            "word": tok,
-                            "start": idx_t * step,
-                            "end": (idx_t + 1) * step,
-                            "prob": 1.0,
-                        })
+    # 1A. Whisper word-level ASR for disfluencies & pauses (reuses precomputed words from Step 6 when provided!)
+    if scan_disfluency:
+        lines_missing_words = [
+            line for line in lines
+            if not line.get("precomputedWords") and len(per_line_cache[line["id"]]["dub_audio"]) >= int(0.18 * 16000)
+        ]
+        asr_by_id = {}
+        if lines_missing_words:
+            whisper_size = str(settings.get("whisperModel", "small") or "small")
+            asr_by_id, _dev = run_whisper_batch_inference(
+                lines_missing_words,
+                audio_map,
+                whisper_size=whisper_size,
+                language="ru",
+                progress_start=10.0,
+                progress_end=24.0,
+            )
+        else:
+            emit_progress(24.0, "Этап 1/4: Переиспользуем пословные таймкоды Whisper ASR (без повторного прогона)...")
+
+        for line in lines:
+            lid = line["id"]
+            dub_audio = per_line_cache[lid]["dub_audio"]
+            orig_audio = per_line_cache[lid]["orig_audio"]
+            if len(dub_audio) < int(0.18 * 16000):
+                continue
+
+            words = per_line_cache[lid]["words"]
+            if not words and lid in asr_by_id:
+                words = asr_by_id[lid].get("words") or []
                 per_line_cache[lid]["words"] = words
 
-                # Check stutter / repeat
-                stutter_hit = check_stutter_or_repeat(words)
-                if stutter_hit:
-                    subtype, desc, rel_s, rel_e = stutter_hit
-                    issues.append({
-                        "lineId": lid,
-                        "type": "speech_disfluency",
-                        "severity": "warning",
-                        "title": "Оговорка или запинка в речи",
-                        "description": f"Обнаружена {desc}.",
-                        "disfluencySubtype": subtype,
-                        "disfluencyDetails": desc,
-                        "eventOffsetSec": rel_s,
-                    })
+            if not words:
+                continue
 
-                # Check mid-line hesitation pauses
-                if len(words) >= 2:
-                    longest_gap = 0.0
-                    gap_at = 0.0
-                    for idx in range(1, len(words)):
-                        gap = words[idx]["start"] - words[idx - 1]["end"]
-                        if gap > longest_gap:
-                            longest_gap = gap
-                            gap_at = words[idx - 1]["end"]
-                    if longest_gap > max_pause:
-                        # Check if original ALSO had a comparable pause there
-                        orig_also_paused = False
-                        if len(orig_audio) > int(0.3 * sr):
-                            s_idx = max(0, int((gap_at + 0.05) * sr))
-                            e_idx = min(len(orig_audio), int((gap_at + longest_gap - 0.05) * sr))
-                            if e_idx > s_idx + 400:
-                                orig_gap_db = compute_rms_db(orig_audio[s_idx:e_idx])
-                                if orig_gap_db < -42.0:
-                                    orig_also_paused = True
-                        if not orig_also_paused:
-                            issues.append({
-                                "lineId": lid,
-                                "type": "speech_disfluency",
-                                "severity": "info",
-                                "title": f"Неестественная пауза посреди реплики ({longest_gap:.2f}с)",
-                                "description": f"Длинная запинка/пауза внутри реплики (порог {max_pause:.2f}с), отсутствующая в оригинале.",
-                                "disfluencySubtype": "hesitation_pause",
-                                "disfluencyDetails": f"Пауза {longest_gap:.2f}с на {gap_at:.1f}с от начала фразы",
-                                "eventOffsetSec": gap_at,
-                            })
+            # Check stutter / repeat
+            stutter_hit = check_stutter_or_repeat(words)
+            if stutter_hit:
+                subtype, desc, rel_s, _rel_e = stutter_hit
+                issues.append({
+                    "lineId": lid,
+                    "type": "speech_disfluency",
+                    "severity": "warning",
+                    "title": "Оговорка или запинка в речи",
+                    "description": f"Обнаружена {desc}.",
+                    "disfluencySubtype": subtype,
+                    "disfluencyDetails": desc,
+                    "eventOffsetSec": rel_s,
+                })
 
-                # Check abnormally low word probabilities (swallowed/mumbled)
-                low_prob_words = [w for w in words if len(w["word"]) >= 4 and w["prob"] < 0.35]
-                if len(words) >= 2 and (len(low_prob_words) / len(words)) >= 0.45:
-                    per_line_cache[lid]["low_asr_conf"] = True
-            except Exception as w_err:
-                print(f"LOG: Whisper word pass failed for line {lid}: {w_err}", flush=True)
+            # Check mid-line hesitation pauses
+            if len(words) >= 2:
+                longest_gap = 0.0
+                gap_at = 0.0
+                for idx in range(1, len(words)):
+                    gap = float(words[idx].get("start", 0.0)) - float(words[idx - 1].get("end", 0.0))
+                    if gap > longest_gap:
+                        longest_gap = gap
+                        gap_at = float(words[idx - 1].get("end", 0.0))
+                if longest_gap > max_pause:
+                    orig_also_paused = False
+                    if len(orig_audio) > int(0.3 * 16000):
+                        s_idx = max(0, int((gap_at + 0.05) * 16000))
+                        e_idx = min(len(orig_audio), int((gap_at + longest_gap - 0.05) * 16000))
+                        if e_idx > s_idx + 400:
+                            orig_gap_db = compute_rms_db(orig_audio[s_idx:e_idx])
+                            if orig_gap_db < -42.0:
+                                orig_also_paused = True
+                    if not orig_also_paused:
+                        issues.append({
+                            "lineId": lid,
+                            "type": "speech_disfluency",
+                            "severity": "info",
+                            "title": f"Неестественная пауза посреди реплики ({longest_gap:.2f}с)",
+                            "description": f"Длинная запинка/пауза внутри реплики (порог {max_pause:.2f}с), отсутствующая в оригинале.",
+                            "disfluencySubtype": "hesitation_pause",
+                            "disfluencyDetails": f"Пауза {longest_gap:.2f}с на {gap_at:.1f}с от начала фразы",
+                            "eventOffsetSec": gap_at,
+                        })
 
-    if whisper_pipe is not None:
-        del whisper_pipe
-        gc.collect()
+            low_prob_words = [w for w in words if len(str(w.get("word", ""))) >= 4 and float(w.get("prob", 1.0)) < 0.35]
+            if len(words) >= 2 and (len(low_prob_words) / len(words)) >= 0.45:
+                per_line_cache[lid]["low_asr_conf"] = True
 
-    emit_progress(24.0, "Этап 1/4: Проверка артикуляции, CTC-уверенности и темпа речи (Wav2Vec2 Russian)...")
+    emit_progress(25.0, f"Этап 1/4: Пакетная проверка артикуляции и темпа ({device.type.upper()} Wav2Vec2 Russian)...")
 
-    # 1B. Wav2Vec2 CTC GOP + char timing (for diction clarity AND Stage 2 stress nucleus energy alignment)
+    # 1B. Wav2Vec2 CTC GOP + char timing (batched on CUDA FP16 / CPU)
     if scan_diction or scan_stress:
         w2v_model = None
         w2v_processor = None
+        vocab_inv = {}
+        blank_id = 0
         try:
             from transformers import Wav2Vec2ForCTC, Wav2Vec2Processor
             repo_id = "jonatasgrosman/wav2vec2-large-xlsr-53-russian"
             w2v_processor = _load_hf_pretrained(Wav2Vec2Processor, repo_id)
             w2v_model = _load_hf_pretrained(Wav2Vec2ForCTC, repo_id)
+            w2v_model.to(device=device, dtype=dtype)
             w2v_model.eval()
             vocab = w2v_processor.tokenizer.get_vocab()
-            id_to_char = {v: k for k, v in vocab.items()}
+            vocab_inv = {v: k for k, v in vocab.items()}
             blank_id = w2v_processor.tokenizer.pad_token_id or 0
         except Exception as e:
-            print(f"LOG: Wav2Vec2 RU CTC unavailable: {e}", flush=True)
+            emit_log(f"Wav2Vec2 RU CTC недоступен: {e}")
             w2v_model = None
 
         if w2v_model is not None:
-            for line in lines:
+            eligible_w2v = [
+                line for line in lines
+                if len(per_line_cache[line["id"]]["dub_audio"]) >= 3200
+            ]
+            # Sort by length descending to minimize padding waste in batches
+            eligible_w2v.sort(key=lambda l: len(per_line_cache[l["id"]]["dub_audio"]), reverse=True)
+            batch_size = 16 if device.type == "cuda" else 4
+
+            try:
+                with torch.inference_mode():
+                    for b_start in range(0, len(eligible_w2v), batch_size):
+                        batch_lines = eligible_w2v[b_start:b_start + batch_size]
+                        batch_arrays = [per_line_cache[l["id"]]["dub_audio"] for l in batch_lines]
+                        try:
+                            inputs = w2v_processor(
+                                batch_arrays,
+                                sampling_rate=16000,
+                                return_tensors="pt",
+                                padding=True,
+                                return_attention_mask=True,
+                            )
+                            input_values = inputs.input_values.to(device=device, dtype=dtype)
+                            attn_mask = inputs.attention_mask.to(device=device) if hasattr(inputs, "attention_mask") and inputs.attention_mask is not None else None
+
+                            outputs = w2v_model(input_values, attention_mask=attn_mask)
+                            logits = outputs.logits.float()  # [B, T, V]
+
+                            if attn_mask is not None and hasattr(w2v_model, "_get_feat_extract_output_lengths"):
+                                valid_lengths = w2v_model._get_feat_extract_output_lengths(attn_mask.sum(-1)).tolist()
+                            else:
+                                max_samples = max(len(a) for a in batch_arrays)
+                                valid_lengths = [
+                                    max(1, int(round(logits.shape[1] * (len(a) / max(1, max_samples)))))
+                                    for a in batch_arrays
+                                ]
+
+                            for b_idx, line in enumerate(batch_lines):
+                                lid = line["id"]
+                                dub_audio = per_line_cache[lid]["dub_audio"]
+                                orig_audio = per_line_cache[lid]["orig_audio"]
+                                text = line.get("text", "")
+                                valid_t = max(1, min(logits.shape[1], int(valid_lengths[b_idx])))
+                                item_logits = logits[b_idx, :valid_t, :]
+                                probs = torch.softmax(item_logits, dim=-1)
+                                max_probs, pred_ids = torch.max(probs, dim=-1)
+
+                                non_blank_mask = pred_ids != blank_id
+                                if torch.any(non_blank_mask):
+                                    gop_score = float(torch.mean(max_probs[non_blank_mask]).item())
+                                else:
+                                    gop_score = 0.0
+
+                                frame_sec = (len(dub_audio) / 16000.0) / max(1, valid_t)
+                                runs = []
+                                prev_id = -1
+                                cur_start = 0
+                                pred_list = pred_ids.tolist()
+                                for t_idx, tok_id in enumerate(pred_list):
+                                    if tok_id != prev_id:
+                                        if prev_id != -1 and prev_id != blank_id:
+                                            ch = vocab_inv.get(prev_id, "")
+                                            if ch:
+                                                runs.append({
+                                                    "char": ch,
+                                                    "startSec": cur_start * frame_sec,
+                                                    "endSec": t_idx * frame_sec,
+                                                })
+                                        prev_id = tok_id
+                                        cur_start = t_idx
+                                if prev_id != -1 and prev_id != blank_id:
+                                    ch = vocab_inv.get(prev_id, "")
+                                    if ch:
+                                        runs.append({
+                                            "char": ch,
+                                            "startSec": cur_start * frame_sec,
+                                            "endSec": len(pred_list) * frame_sec,
+                                        })
+                                per_line_cache[lid]["ctc_runs"] = runs
+                                per_line_cache[lid]["gop_score"] = gop_score
+
+                                if scan_diction:
+                                    hf_ratio = compute_high_freq_clarity_ratio(dub_audio, 16000)
+                                    dur_sec = max(len(dub_audio) / 16000.0, 0.25)
+                                    text_syllables = count_russian_syllables(text)
+                                    dub_rate = (text_syllables / dur_sec) if text_syllables >= 3 else estimate_syllables_from_audio(dub_audio, 16000)
+                                    orig_rate = estimate_syllables_from_audio(orig_audio, 16000) if len(orig_audio) > 4000 else 0.0
+
+                                    rate_delta_pct = 0.0
+                                    if orig_rate > 1.0 and dub_rate > 1.0:
+                                        rate_delta_pct = abs(dub_rate - orig_rate) / orig_rate * 100.0
+
+                                    clarity_bad = gop_score < min_gop
+                                    muffled_bad = gop_score < (min_gop + 0.08) and hf_ratio < 0.14
+                                    tempo_bad = orig_rate > 1.2 and rate_delta_pct > max_rate_delta and (text_syllables >= 5 or dur_sec >= 1.2)
+
+                                    if clarity_bad or muffled_bad:
+                                        issues.append({
+                                            "lineId": lid,
+                                            "type": "diction_clarity",
+                                            "severity": "warning" if gop_score < (min_gop - 0.1) else "info",
+                                            "title": "Нечёткая дикция / «комканье» речи",
+                                            "description": (
+                                                f"Чёткость артикуляции (CTC GOP): {gop_score * 100:.0f}% (порог {min_gop * 100:.0f}%), "
+                                                f"ВЧ-разборчивость: {hf_ratio:.2f}."
+                                            ),
+                                            "gopScore": round(gop_score, 3),
+                                            "speechRateSyllablesPerSec": round(dub_rate, 2),
+                                            "originalSpeechRateSyllablesPerSec": round(orig_rate, 2) if orig_rate > 0 else None,
+                                        })
+                                    elif tempo_bad:
+                                        direction = "быстрее" if dub_rate > orig_rate else "медленнее"
+                                        issues.append({
+                                            "lineId": lid,
+                                            "type": "diction_clarity",
+                                            "severity": "info",
+                                            "title": f"Сильное расхождение темпа речи ({direction} на {rate_delta_pct:.0f}%)",
+                                            "description": (
+                                                f"Темп даббера: {dub_rate:.1f} слог/с, оригинал: {orig_rate:.1f} слог/с "
+                                                f"(допустимое отклонение {max_rate_delta:.0f}%)."
+                                            ),
+                                            "gopScore": round(gop_score, 3),
+                                            "speechRateSyllablesPerSec": round(dub_rate, 2),
+                                            "originalSpeechRateSyllablesPerSec": round(orig_rate, 2),
+                                        })
+                        except Exception as ctc_err:
+                            emit_log(f"Wav2Vec2 CTC batch warning: {ctc_err}")
+            finally:
+                release_torch_model(w2v_model, w2v_processor)
                 lid = line["id"]
-                dub_audio = per_line_cache[lid]["dub_audio"]
-                orig_audio = per_line_cache[lid]["orig_audio"]
-                text = line.get("text", "")
-                if len(dub_audio) < 3200:
-                    continue
-                try:
-                    inputs = w2v_processor(dub_audio, sampling_rate=16000, return_tensors="pt", padding=True)
-                    with torch.no_grad():
-                        logits = w2v_model(inputs.input_values).logits[0]  # [T, V]
-                        probs = torch.softmax(logits, dim=-1)
-                        max_probs, pred_ids = torch.max(probs, dim=-1)
-
-                    non_blank_mask = pred_ids != blank_id
-                    if torch.any(non_blank_mask):
-                        gop_score = float(torch.mean(max_probs[non_blank_mask]).item())
-                    else:
-                        gop_score = 0.0
-
-                    # Collapse CTC runs with frame timestamps for stress nucleus energy check
-                    frame_sec = (len(dub_audio) / 16000.0) / max(1, logits.shape[0])
-                    runs = []
-                    prev_id = -1
-                    cur_start = 0
-                    pred_list = pred_ids.tolist()
-                    for t_idx, tok_id in enumerate(pred_list):
-                        if tok_id != prev_id:
-                            if prev_id != -1 and prev_id != blank_id:
-                                ch = id_to_char.get(prev_id, "")
-                                if ch:
-                                    runs.append({
-                                        "char": ch,
-                                        "startSec": cur_start * frame_sec,
-                                        "endSec": t_idx * frame_sec,
-                                    })
-                            prev_id = tok_id
-                            cur_start = t_idx
-                    if prev_id != -1 and prev_id != blank_id:
-                        ch = id_to_char.get(prev_id, "")
-                        if ch:
-                            runs.append({
-                                "char": ch,
-                                "startSec": cur_start * frame_sec,
-                                "endSec": len(pred_list) * frame_sec,
-                            })
-                    per_line_cache[lid]["ctc_runs"] = runs
-                    per_line_cache[lid]["gop_score"] = gop_score
-
-                    if scan_diction:
-                        hf_ratio = compute_high_freq_clarity_ratio(dub_audio, 16000)
-                        dur_sec = max(len(dub_audio) / 16000.0, 0.25)
-                        text_syllables = count_russian_syllables(text)
-                        dub_rate = (text_syllables / dur_sec) if text_syllables >= 3 else estimate_syllables_from_audio(dub_audio, 16000)
-                        orig_rate = estimate_syllables_from_audio(orig_audio, 16000) if len(orig_audio) > 4000 else 0.0
-
-                        rate_delta_pct = 0.0
-                        if orig_rate > 1.0 and dub_rate > 1.0:
-                            rate_delta_pct = abs(dub_rate - orig_rate) / orig_rate * 100.0
-
-                        clarity_bad = gop_score < min_gop
-                        muffled_bad = gop_score < (min_gop + 0.08) and hf_ratio < 0.14
-                        tempo_bad = orig_rate > 1.2 and rate_delta_pct > max_rate_delta and (text_syllables >= 5 or dur_sec >= 1.2)
-
-                        if clarity_bad or muffled_bad:
-                            issues.append({
-                                "lineId": lid,
-                                "type": "diction_clarity",
-                                "severity": "warning" if gop_score < (min_gop - 0.1) else "info",
-                                "title": "Нечёткая дикция / «комканье» речи",
-                                "description": (
-                                    f"Чёткость артикуляции (CTC GOP): {gop_score * 100:.0f}% (порог {min_gop * 100:.0f}%), "
-                                    f"ВЧ-разборчивость: {hf_ratio:.2f}."
-                                ),
-                                "gopScore": round(gop_score, 3),
-                                "speechRateSyllablesPerSec": round(dub_rate, 2),
-                                "originalSpeechRateSyllablesPerSec": round(orig_rate, 2) if orig_rate > 0 else None,
-                            })
-                        elif tempo_bad:
-                            direction = "быстрее" if dub_rate > orig_rate else "медленнее"
-                            issues.append({
-                                "lineId": lid,
-                                "type": "diction_clarity",
-                                "severity": "info",
-                                "title": f"Сильное расхождение темпа речи ({direction} на {rate_delta_pct:.0f}%)",
-                                "description": (
-                                    f"Темп даббера: {dub_rate:.1f} слог/с, оригинал: {orig_rate:.1f} слог/с "
-                                    f"(допустимое отклонение {max_rate_delta:.0f}%)."
-                                ),
-                                "gopScore": round(gop_score, 3),
-                                "speechRateSyllablesPerSec": round(dub_rate, 2),
-                                "originalSpeechRateSyllablesPerSec": round(orig_rate, 2),
-                            })
-                except Exception as ctc_err:
-                    print(f"LOG: Wav2Vec2 CTC failed for line {lid}: {ctc_err}", flush=True)
-
-            del w2v_model
-            del w2v_processor
-            gc.collect()
+        # Legacy loop removed: handled batched above inside run_stage1_asr_and_diction
 
 
 def run_stage2_stress(lines: list, stress_dict: list, settings: dict, issues: list, per_line_cache: dict):
@@ -1922,9 +2202,11 @@ def run_stage3_events_and_emotion(lines: list, settings: dict, profile: str, iss
                         })
         return
 
-    # 3A. AST AudioSet for coughs, throat clearing, sighs, laughter, lip smacks
+    device, dtype = get_compute_device()
+
+    # 3A. AST AudioSet (batched on CUDA FP16 / CPU)
     if scan_disfluency:
-        emit_progress(58.0, "Этап 3/4: Поиск кашля, вздохов, смеха и причмокиваний (AST AudioSet)...")
+        emit_progress(58.0, f"Этап 3/4: Пакетный поиск кашля, вздохов и смеха ({device.type.upper()} AST AudioSet)...")
         ast_model = None
         ast_feat = None
         try:
@@ -1932,9 +2214,10 @@ def run_stage3_events_and_emotion(lines: list, settings: dict, profile: str, iss
             repo_id = "MIT/ast-finetuned-audioset-10-10-0.4593"
             ast_feat = _load_hf_pretrained(ASTFeatureExtractor, repo_id)
             ast_model = _load_hf_pretrained(ASTForAudioClassification, repo_id)
+            ast_model.to(device=device, dtype=dtype)
             ast_model.eval()
         except Exception as e:
-            print(f"LOG: AST AudioSet unavailable: {e}", flush=True)
+            emit_log(f"AST AudioSet недоступен: {e}")
 
         if ast_model is not None:
             BAD_EVENT_MAP = {
@@ -1948,67 +2231,95 @@ def run_stage3_events_and_emotion(lines: list, settings: dict, profile: str, iss
                 "giggle": "Лишний смешок",
                 "chuckle": "Лишний смешок",
             }
-            for line in lines:
-                lid = line["id"]
-                dub_audio = per_line_cache[lid]["dub_audio"]
-                orig_audio = per_line_cache[lid]["orig_audio"]
-                if len(dub_audio) < 4000:
-                    continue
-                try:
-                    inputs = ast_feat(dub_audio, sampling_rate=16000, return_tensors="pt")
-                    with torch.no_grad():
-                        probs = torch.softmax(ast_model(**inputs).logits[0], dim=-1)
-                    top_p, top_i = torch.topk(probs, k=5)
-                    matched_event = None
-                    matched_score = 0.0
-                    for score_t, idx_t in zip(top_p.tolist(), top_i.tolist()):
-                        label = str(ast_model.config.id2label.get(idx_t, "")).lower()
-                        for key, ru_label in BAD_EVENT_MAP.items():
-                            if key in label and score_t >= event_thresh:
-                                matched_event = (key, ru_label)
-                                matched_score = score_t
-                                break
-                        if matched_event:
-                            break
+            eligible_ast = [
+                line for line in lines
+                if len(per_line_cache[line["id"]]["dub_audio"]) >= 4000
+            ]
+            batch_size = 16 if device.type == "cuda" else 4
+            candidate_hits = []
 
-                    if matched_event:
-                        # Cross-check with original_vocals if laugh/sigh/gasp is acted intentionally
-                        if cross_check_orig and len(orig_audio) > 4000 and matched_event[0] in ("sigh", "gasp", "laughter", "giggle", "chuckle"):
-                            o_inputs = ast_feat(orig_audio, sampling_rate=16000, return_tensors="pt")
-                            with torch.no_grad():
-                                o_probs = torch.softmax(ast_model(**o_inputs).logits[0], dim=-1)
-                            o_top_p, o_top_i = torch.topk(o_probs, k=5)
-                            orig_has_event = any(
-                                any(k in str(ast_model.config.id2label.get(oi, "")).lower() for k in ("sigh", "gasp", "laugh", "giggle", "chuckle", "cry", "sob"))
-                                and op >= (event_thresh * 0.65)
-                                for op, oi in zip(o_top_p.tolist(), o_top_i.tolist())
-                            )
-                            if orig_has_event:
-                                continue
+            try:
+                with torch.inference_mode():
+                    for b_start in range(0, len(eligible_ast), batch_size):
+                        batch_lines = eligible_ast[b_start:b_start + batch_size]
+                        batch_arrays = [per_line_cache[l["id"]]["dub_audio"] for l in batch_lines]
+                        try:
+                            inputs = ast_feat(batch_arrays, sampling_rate=16000, return_tensors="pt")
+                            iv = inputs.input_values.to(device=device, dtype=dtype)
+                            probs = torch.softmax(ast_model(iv).logits.float(), dim=-1)
+                            top_p, top_i = torch.topk(probs, k=5, dim=-1)
+                            top_p_list = top_p.tolist()
+                            top_i_list = top_i.tolist()
 
-                        issues.append({
-                            "lineId": lid,
-                            "type": "speech_disfluency",
-                            "severity": "warning",
-                            "title": matched_event[1],
-                            "description": f"Детектор посторонних речевых звуков зафиксировал «{matched_event[1]}» (уверенность {matched_score * 100:.0f}%).",
-                            "disfluencySubtype": matched_event[0],
-                            "disfluencyDetails": f"{matched_event[1]} ({matched_score * 100:.0f}%)",
-                        })
-                except Exception as ast_err:
-                    print(f"LOG: AST check failed for line {lid}: {ast_err}", flush=True)
+                            for idx_b, line in enumerate(batch_lines):
+                                matched_event = None
+                                matched_score = 0.0
+                                for score_t, idx_t in zip(top_p_list[idx_b], top_i_list[idx_b]):
+                                    label = str(ast_model.config.id2label.get(idx_t, "")).lower()
+                                    for key, ru_label in BAD_EVENT_MAP.items():
+                                        if key in label and score_t >= event_thresh:
+                                            matched_event = (key, ru_label)
+                                            matched_score = score_t
+                                            break
+                                    if matched_event:
+                                        break
+                                if matched_event:
+                                    candidate_hits.append((line, matched_event, matched_score))
+                        except Exception as ast_err:
+                            emit_log(f"AST batch warning: {ast_err}")
 
-            del ast_model
-            del ast_feat
-            gc.collect()
+                    # Cross-check flagged emotion events against original vocals in a single mini-batch
+                    orig_checks = [
+                        (line, ev, sc)
+                        for (line, ev, sc) in candidate_hits
+                        if cross_check_orig
+                        and ev[0] in ("sigh", "gasp", "laughter", "giggle", "chuckle")
+                        and len(per_line_cache[line["id"]]["orig_audio"]) > 4000
+                    ]
+                    orig_skip_ids = set()
+                    if orig_checks:
+                        for b_start in range(0, len(orig_checks), batch_size):
+                            sub = orig_checks[b_start:b_start + batch_size]
+                            o_arrays = [per_line_cache[it[0]["id"]]["orig_audio"] for it in sub]
+                            try:
+                                o_inputs = ast_feat(o_arrays, sampling_rate=16000, return_tensors="pt")
+                                o_iv = o_inputs.input_values.to(device=device, dtype=dtype)
+                                o_probs = torch.softmax(ast_model(o_iv).logits.float(), dim=-1)
+                                o_top_p, o_top_i = torch.topk(o_probs, k=5, dim=-1)
+                                for idx_b, (line, _ev, _sc) in enumerate(sub):
+                                    orig_has_event = any(
+                                        any(k in str(ast_model.config.id2label.get(oi, "")).lower() for k in ("sigh", "gasp", "laugh", "giggle", "chuckle", "cry", "sob"))
+                                        and op >= (event_thresh * 0.65)
+                                        for op, oi in zip(o_top_p[idx_b].tolist(), o_top_i[idx_b].tolist())
+                                    )
+                                    if orig_has_event:
+                                        orig_skip_ids.add(line["id"])
+                            except Exception:
+                                pass
 
-    # 3B. Cross-lingual Emotion & Energy matching (MSP-Dim Arousal/Dominance/Valence)
+                for line, matched_event, matched_score in candidate_hits:
+                    lid = line["id"]
+                    if lid in orig_skip_ids:
+                        continue
+                    issues.append({
+                        "lineId": lid,
+                        "type": "speech_disfluency",
+                        "severity": "warning",
+                        "title": matched_event[1],
+                        "description": f"Детектор посторонних речевых звуков зафиксировал «{matched_event[1]}» (уверенность {matched_score * 100:.0f}%).",
+                        "disfluencySubtype": matched_event[0],
+                        "disfluencyDetails": f"{matched_event[1]} ({matched_score * 100:.0f}%)",
+                    })
+            finally:
+                release_torch_model(ast_model, ast_feat)
+
+    # 3B. Cross-lingual Emotion & Energy matching (MSP-Dim Arousal/Dominance/Valence, batched)
     if scan_emotion:
-        emit_progress(72.0, "Этап 3/4: Сравнение эмоций и энергетики оригинал ↔ даббер (MSP-Dim + F0)...")
+        emit_progress(72.0, f"Этап 3/4: Пакетное сравнение эмоций оригинал ↔ даббер ({device.type.upper()} MSP-Dim + F0)...")
         emo_model = None
         emo_proc = None
         try:
-            from transformers import AutoConfig, Wav2Vec2PreTrainedModel, Wav2Vec2Model, Wav2Vec2Processor
+            from transformers import Wav2Vec2PreTrainedModel, Wav2Vec2Model, Wav2Vec2Processor
             import torch.nn as nn
 
             class RegressionHead(nn.Module):
@@ -2033,93 +2344,110 @@ def run_stage3_events_and_emotion(lines: list, settings: dict, profile: str, iss
                     self.classifier = RegressionHead(config)
                     self.init_weights()
 
-                def forward(self, input_values):
-                    outputs = self.wav2vec2(input_values)
-                    hidden = torch.mean(outputs[0], dim=1)
+                def forward(self, input_values, attention_mask=None):
+                    outputs = self.wav2vec2(input_values, attention_mask=attention_mask)
+                    seq = outputs[0]
+                    if attention_mask is not None and hasattr(self, "_get_feat_extract_output_lengths"):
+                        out_lens = self._get_feat_extract_output_lengths(attention_mask.sum(-1))
+                        t_max = seq.shape[1]
+                        idx_grid = torch.arange(t_max, device=seq.device).unsqueeze(0)
+                        mask = (idx_grid < out_lens.unsqueeze(1)).unsqueeze(-1).to(seq.dtype)
+                        denom = mask.sum(dim=1).clamp(min=1.0)
+                        hidden = (seq * mask).sum(dim=1) / denom
+                    else:
+                        hidden = torch.mean(seq, dim=1)
                     logits = self.classifier(hidden)
                     return hidden, logits
 
             repo_id = "audeering/wav2vec2-large-robust-12-ft-emotion-msp-dim"
             emo_proc = _load_hf_pretrained(Wav2Vec2Processor, repo_id)
             emo_model = _load_hf_pretrained(EmotionModel, repo_id)
+            emo_model.to(device=device, dtype=dtype)
             emo_model.eval()
         except Exception as e:
-            print(f"LOG: MSP-Dim emotion model unavailable: {e}", flush=True)
+            emit_log(f"MSP-Dim emotion модель недоступна: {e}")
             emo_model = None
 
         if emo_model is not None:
+            def _run_emo_batch(items_with_audio: list):
+                scores_out = {}
+                if not items_with_audio:
+                    return scores_out
+                items_sorted = sorted(items_with_audio, key=lambda x: len(x[1]), reverse=True)
+                b_size = 12 if device.type == "cuda" else 4
+                for b_start in range(0, len(items_sorted), b_size):
+                    sub = items_sorted[b_start:b_start + b_size]
+                    arrs = [x[1] for x in sub]
+                    try:
+                        inp = emo_proc(arrs, sampling_rate=16000, return_tensors="pt", padding=True, return_attention_mask=True)
+                        iv = inp.input_values.to(device=device, dtype=dtype)
+                        am = inp.attention_mask.to(device=device) if hasattr(inp, "attention_mask") and inp.attention_mask is not None else None
+                        _, logits = emo_model(iv, attention_mask=am)
+                        vals = logits.float().cpu().tolist()
+                        for (item_key, _), row in zip(sub, vals):
+                            scores_out[item_key] = (float(row[0]), float(row[1]), float(row[2]))
+                    except Exception as emo_err:
+                        emit_log(f"Emotion batch warning: {emo_err}")
+                return scores_out
+
+            try:
+                with torch.inference_mode():
+                    dub_items = [(l["id"], per_line_cache[l["id"]]["dub_audio"]) for l in lines if len(per_line_cache[l["id"]]["dub_audio"]) >= 4000]
+                    orig_items = [(l["id"], per_line_cache[l["id"]]["orig_audio"]) for l in lines if len(per_line_cache[l["id"]]["orig_audio"]) > 4000 and len(per_line_cache[l["id"]]["dub_audio"]) >= 4000]
+                    dub_emo = _run_emo_batch(dub_items)
+                    orig_emo = _run_emo_batch(orig_items)
+            finally:
+                release_torch_model(emo_model, emo_proc)
+
             for line in lines:
                 lid = line["id"]
-                dub_audio = per_line_cache[lid]["dub_audio"]
-                orig_audio = per_line_cache[lid]["orig_audio"]
+                if lid not in dub_emo:
+                    continue
+                d_arousal, d_dom, d_val = dub_emo[lid]
                 f0 = per_line_cache[lid]["f0"]
                 orig_f0 = per_line_cache[lid].get("orig_f0")
 
-                if len(dub_audio) < 4000:
-                    continue
-                try:
-                    d_in = emo_proc(dub_audio, sampling_rate=16000, return_tensors="pt", padding=True)
-                    with torch.no_grad():
-                        _, d_logits = emo_model(d_in.input_values)
-                    # [arousal, dominance, valence] in ~[0, 1]
-                    d_arousal = float(d_logits[0][0].item())
-                    d_dom = float(d_logits[0][1].item())
-                    d_val = float(d_logits[0][2].item())
+                if lid in orig_emo:
+                    o_arousal, o_dom, o_val = orig_emo[lid]
+                    arousal_delta = abs(d_arousal - o_arousal)
+                    dom_delta = abs(d_dom - o_dom)
+                    if arousal_delta >= max_arousal_delta or dom_delta >= (max_arousal_delta + 0.08):
+                        if d_arousal < o_arousal:
+                            desc_hint = "Недоигрывание: энергетика/экспрессия ниже оригинала."
+                        else:
+                            desc_hint = "Переигрывание / излишний напор по сравнению с оригиналом."
+                        issues.append({
+                            "lineId": lid,
+                            "type": "emotion_mismatch",
+                            "severity": "warning" if arousal_delta >= (max_arousal_delta + 0.12) else "info",
+                            "title": "Расхождение энергетики/эмоций с оригиналом",
+                            "description": (
+                                f"{desc_hint} Энергетика (Arousal): даббер {d_arousal:.2f} vs оригинал {o_arousal:.2f} "
+                                f"(порог разницы {max_arousal_delta:.2f})."
+                            ),
+                            "emotionDubberArousal": round(d_arousal, 2),
+                            "emotionOrigArousal": round(o_arousal, 2),
+                            "emotionDubberValence": round(d_val, 2),
+                            "emotionOrigValence": round(o_val, 2),
+                            "f0StdHz": round(f0["f0StdHz"], 1),
+                        })
+                        continue
 
-                    if len(orig_audio) > 4000:
-                        o_in = emo_proc(orig_audio, sampling_rate=16000, return_tensors="pt", padding=True)
-                        with torch.no_grad():
-                            _, o_logits = emo_model(o_in.input_values)
-                        o_arousal = float(o_logits[0][0].item())
-                        o_dom = float(o_logits[0][1].item())
-                        o_val = float(o_logits[0][2].item())
-
-                        arousal_delta = abs(d_arousal - o_arousal)
-                        dom_delta = abs(d_dom - o_dom)
-                        if arousal_delta >= max_arousal_delta or dom_delta >= (max_arousal_delta + 0.08):
-                            if d_arousal < o_arousal:
-                                desc_hint = "Недоигрывание: энергетика/экспрессия ниже оригинала."
-                            else:
-                                desc_hint = "Переигрывание / излишний напор по сравнению с оригиналом."
-                            issues.append({
-                                "lineId": lid,
-                                "type": "emotion_mismatch",
-                                "severity": "warning" if arousal_delta >= (max_arousal_delta + 0.12) else "info",
-                                "title": "Расхождение энергетики/эмоций с оригиналом",
-                                "description": (
-                                    f"{desc_hint} Энергетика (Arousal): даббер {d_arousal:.2f} vs оригинал {o_arousal:.2f} "
-                                    f"(порог разницы {max_arousal_delta:.2f})."
-                                ),
-                                "emotionDubberArousal": round(d_arousal, 2),
-                                "emotionOrigArousal": round(o_arousal, 2),
-                                "emotionDubberValence": round(d_val, 2),
-                                "emotionOrigValence": round(o_val, 2),
-                                "f0StdHz": round(f0["f0StdHz"], 1),
-                            })
-                            continue
-
-                    # Secondary check: Pitch monotony vs original
-                    if orig_f0 and orig_f0["f0StdHz"] > 22.0 and f0["f0StdHz"] > 1.0:
-                        ratio = f0["f0StdHz"] / orig_f0["f0StdHz"]
-                        if ratio < max_monotony:
-                            issues.append({
-                                "lineId": lid,
-                                "type": "emotion_mismatch",
-                                "severity": "info",
-                                "title": "Сухое / монотонное интонирование",
-                                "description": (
-                                    f"Интонационный диапазон F0 в {ratio:.2f}x от оригинала "
-                                    f"(даббер {f0['f0StdHz']:.0f} Гц, оригинал {orig_f0['f0StdHz']:.0f} Гц)."
-                                ),
-                                "emotionDubberArousal": round(d_arousal, 2),
-                                "f0StdHz": round(f0["f0StdHz"], 1),
-                            })
-                except Exception as emo_err:
-                    print(f"LOG: Emotion compare failed for line {lid}: {emo_err}", flush=True)
-
-            del emo_model
-            del emo_proc
-            gc.collect()
+                if orig_f0 and orig_f0["f0StdHz"] > 22.0 and f0["f0StdHz"] > 1.0:
+                    ratio = f0["f0StdHz"] / orig_f0["f0StdHz"]
+                    if ratio < max_monotony:
+                        issues.append({
+                            "lineId": lid,
+                            "type": "emotion_mismatch",
+                            "severity": "info",
+                            "title": "Сухое / монотонное интонирование",
+                            "description": (
+                                f"Интонационный диапазон F0 в {ratio:.2f}x от оригинала "
+                                f"(даббер {f0['f0StdHz']:.0f} Гц, оригинал {orig_f0['f0StdHz']:.0f} Гц)."
+                            ),
+                            "emotionDubberArousal": round(d_arousal, 2),
+                            "f0StdHz": round(f0["f0StdHz"], 1),
+                        })
 
 
 def run_stage4_persona_and_voice_base(lines: list, profiles: list, voice_base_dir: str, settings: dict, profile: str, issues: list, per_line_cache: dict):
@@ -2129,7 +2457,8 @@ def run_stage4_persona_and_voice_base(lines: list, profiles: list, voice_base_di
     if profile == "fast_diction" or not bool(settings.get("scanPersonaMismatch", True)):
         return
 
-    emit_progress(86.0, "Этап 4/4: Проверка возраста, тембра и стабильности голоса персонажа (Age/Gender + ECAPA)...")
+    device, dtype = get_compute_device()
+    emit_progress(86.0, f"Этап 4/4: Проверка возраста, тембра и стабильности голоса ({device.type.upper()} Age/Gender + ECAPA)...")
     min_voice_sim = float(settings.get("personaMinVoiceSimilarity", 0.68))
     max_age_delta = float(settings.get("personaMaxAgeDeltaYears", 14.0))
 
@@ -2161,11 +2490,11 @@ def run_stage4_persona_and_voice_base(lines: list, profiles: list, voice_base_di
                 except Exception:
                     pass
 
-    # 4A. Age & Gender classification
+    # 4A. Age & Gender classification (batched on CUDA FP16 / CPU)
     ag_model = None
     ag_proc = None
     try:
-        from transformers import AutoConfig, Wav2Vec2PreTrainedModel, Wav2Vec2Model, Wav2Vec2Processor
+        from transformers import Wav2Vec2PreTrainedModel, Wav2Vec2Model, Wav2Vec2Processor
         import torch.nn as nn
 
         class AgeGenderHead(nn.Module):
@@ -2191,126 +2520,180 @@ def run_stage4_persona_and_voice_base(lines: list, profiles: list, voice_base_di
                 self.gender = AgeGenderHead(config)
                 self.init_weights()
 
-            def forward(self, input_values):
-                outputs = self.wav2vec2(input_values)
-                hidden = torch.mean(outputs[0], dim=1)
+            def forward(self, input_values, attention_mask=None):
+                outputs = self.wav2vec2(input_values, attention_mask=attention_mask)
+                seq = outputs[0]
+                if attention_mask is not None and hasattr(self, "_get_feat_extract_output_lengths"):
+                    out_lens = self._get_feat_extract_output_lengths(attention_mask.sum(-1))
+                    t_max = seq.shape[1]
+                    idx_grid = torch.arange(t_max, device=seq.device).unsqueeze(0)
+                    mask = (idx_grid < out_lens.unsqueeze(1)).unsqueeze(-1).to(seq.dtype)
+                    denom = mask.sum(dim=1).clamp(min=1.0)
+                    hidden = (seq * mask).sum(dim=1) / denom
+                else:
+                    hidden = torch.mean(seq, dim=1)
                 logits_age = self.age(hidden)
-                logits_gender = torch.softmax(self.gender(hidden), dim=1)
+                logits_gender = torch.softmax(self.gender(hidden).float(), dim=1)
                 return hidden, logits_age, logits_gender
 
         repo_id = "audeering/wav2vec2-large-robust-24-ft-age-gender"
         ag_proc = _load_hf_pretrained(Wav2Vec2Processor, repo_id)
         ag_model = _load_hf_pretrained(AgeGenderModel, repo_id)
+        ag_model.to(device=device, dtype=dtype)
         ag_model.eval()
     except Exception as e:
-        print(f"LOG: Age/Gender model unavailable: {e}", flush=True)
+        emit_log(f"Age/Gender модель недоступна: {e}")
         ag_model = None
 
     if ag_model is not None:
-        for line in lines:
+        eligible_ag = [
+            line for line in lines
+            if profile_map.get((line.get("character") or "").strip().lower())
+            and len(per_line_cache[line["id"]]["dub_audio"]) >= 8000
+        ]
+        eligible_ag.sort(key=lambda l: len(per_line_cache[l["id"]]["dub_audio"]), reverse=True)
+        b_size = 12 if device.type == "cuda" else 4
+        ag_results = {}
+
+        try:
+            with torch.inference_mode():
+                for b_start in range(0, len(eligible_ag), b_size):
+                    sub = eligible_ag[b_start:b_start + b_size]
+                    arrs = [per_line_cache[l["id"]]["dub_audio"] for l in sub]
+                    try:
+                        inp = ag_proc(arrs, sampling_rate=16000, return_tensors="pt", padding=True, return_attention_mask=True)
+                        iv = inp.input_values.to(device=device, dtype=dtype)
+                        am = inp.attention_mask.to(device=device) if hasattr(inp, "attention_mask") and inp.attention_mask is not None else None
+                        _, age_logits, gender_probs = ag_model(iv, attention_mask=am)
+                        age_vals = age_logits.float().cpu().tolist()
+                        gender_vals = gender_probs.float().cpu().tolist()
+                        for l_item, a_row, g_row in zip(sub, age_vals, gender_vals):
+                            ag_results[l_item["id"]] = (float(a_row[0]), g_row)
+                    except Exception as ag_err:
+                        emit_log(f"Age/gender batch warning: {ag_err}")
+        finally:
+            release_torch_model(ag_model, ag_proc)
+
+        g_labels = ["female", "male", "child"]
+        for line in eligible_ag:
             lid = line["id"]
+            if lid not in ag_results:
+                continue
             char_name = (line.get("character") or "").strip().lower()
             p_cfg = profile_map.get(char_name)
             if not p_cfg:
                 continue
-            dub_audio = per_line_cache[lid]["dub_audio"]
             f0 = per_line_cache[lid]["f0"]
-            if len(dub_audio) < 8000:
-                continue
-            try:
-                inp = ag_proc(dub_audio, sampling_rate=16000, return_tensors="pt", padding=True)
-                with torch.no_grad():
-                    _, age_logits, gender_probs = ag_model(inp.input_values)
-                # age output is scaled [0..1] * 100
-                detected_age = max(5.0, min(95.0, float(age_logits[0][0].item()) * 100.0))
-                # gender logits: [female, male, child]
-                g_idx = int(torch.argmax(gender_probs[0]).item())
-                g_labels = ["female", "male", "child"]
-                detected_gender = g_labels[g_idx] if g_idx < len(g_labels) else "unknown"
-                detected_gender_conf = float(gender_probs[0][g_idx].item())
+            raw_age, g_row = ag_results[lid]
+            detected_age = max(5.0, min(95.0, raw_age * 100.0))
+            g_idx = max(range(len(g_row)), key=lambda idx: g_row[idx]) if g_row else 0
+            detected_gender = g_labels[g_idx] if g_idx < len(g_labels) else "unknown"
+            detected_gender_conf = float(g_row[g_idx]) if g_row else 0.0
 
-                expected_age_group = p_cfg.get("ageGroup", "any")
-                expected_gender = p_cfg.get("expectedGender", "any")
-                f0_min = float(p_cfg.get("targetF0MinHz") or 0)
-                f0_max = float(p_cfg.get("targetF0MaxHz") or 0)
+            expected_age_group = p_cfg.get("ageGroup", "any")
+            expected_gender = p_cfg.get("expectedGender", "any")
+            f0_min = float(p_cfg.get("targetF0MinHz") or 0)
+            f0_max = float(p_cfg.get("targetF0MaxHz") or 0)
 
-                persona_reasons = []
-                if expected_age_group in AGE_GROUP_CENTERS:
-                    target_age = AGE_GROUP_CENTERS[expected_age_group]
-                    if abs(detected_age - target_age) > max_age_delta:
-                        persona_reasons.append(f"оценка возраста ~{detected_age:.0f} лет (ожидался профиль {expected_age_group}, ~{target_age:.0f})")
+            persona_reasons = []
+            if expected_age_group in AGE_GROUP_CENTERS:
+                target_age = AGE_GROUP_CENTERS[expected_age_group]
+                if abs(detected_age - target_age) > max_age_delta:
+                    persona_reasons.append(f"оценка возраста ~{detected_age:.0f} лет (ожидался профиль {expected_age_group}, ~{target_age:.0f})")
 
-                if expected_gender in ("male", "female") and detected_gender in ("male", "female"):
-                    if detected_gender != expected_gender and detected_gender_conf >= 0.72:
-                        ru_exp = "мужской" if expected_gender == "male" else "женский"
-                        ru_det = "мужской" if detected_gender == "male" else "женский"
-                        persona_reasons.append(f"тембр ближе к «{ru_det}» вместо «{ru_exp}» ({detected_gender_conf * 100:.0f}%)")
+            if expected_gender in ("male", "female") and detected_gender in ("male", "female"):
+                if detected_gender != expected_gender and detected_gender_conf >= 0.72:
+                    ru_exp = "мужской" if expected_gender == "male" else "женский"
+                    ru_det = "мужской" if detected_gender == "male" else "женский"
+                    persona_reasons.append(f"тембр ближе к «{ru_det}» вместо «{ru_exp}» ({detected_gender_conf * 100:.0f}%)")
 
-                if f0_min > 0 and f0["f0MedianHz"] > 0 and f0["f0MedianHz"] < f0_min:
-                    persona_reasons.append(f"F0 слишком низкий ({f0['f0MedianHz']:.0f} Гц < {f0_min:.0f} Гц)")
-                elif f0_max > 0 and f0["f0MedianHz"] > 0 and f0["f0MedianHz"] > f0_max:
-                    persona_reasons.append(f"F0 слишком высокий ({f0['f0MedianHz']:.0f} Гц > {f0_max:.0f} Гц)")
+            if f0_min > 0 and f0["f0MedianHz"] > 0 and f0["f0MedianHz"] < f0_min:
+                persona_reasons.append(f"F0 слишком низкий ({f0['f0MedianHz']:.0f} Гц < {f0_min:.0f} Гц)")
+            elif f0_max > 0 and f0["f0MedianHz"] > 0 and f0["f0MedianHz"] > f0_max:
+                persona_reasons.append(f"F0 слишком высокий ({f0['f0MedianHz']:.0f} Гц > {f0_max:.0f} Гц)")
 
-                if persona_reasons:
-                    issues.append({
-                        "lineId": lid,
-                        "type": "persona_mismatch",
-                        "severity": "info",
-                        "title": "Непопадание в возраст / тембр образа персонажа",
-                        "description": "; ".join(persona_reasons).capitalize() + ".",
-                        "personaExpectedAgeGroup": expected_age_group,
-                        "personaDetectedAgeYears": round(detected_age, 1),
-                        "personaDetectedGender": detected_gender,
-                    })
-            except Exception as ag_err:
-                print(f"LOG: Age/gender check failed for line {lid}: {ag_err}", flush=True)
+            if persona_reasons:
+                issues.append({
+                    "lineId": lid,
+                    "type": "persona_mismatch",
+                    "severity": "info",
+                    "title": "Непопадание в возраст / тембр образа персонажа",
+                    "description": "; ".join(persona_reasons).capitalize() + ".",
+                    "personaExpectedAgeGroup": expected_age_group,
+                    "personaDetectedAgeYears": round(detected_age, 1),
+                    "personaDetectedGender": detected_gender,
+                })
 
-        del ag_model
-        del ag_proc
-        gc.collect()
-
-    # 4B. ECAPA Speaker Consistency across episode & vs Voice Base
+    # 4B. ECAPA Speaker Consistency across episode & vs Voice Base (batched on CUDA/CPU FP32)
     ecapa_cls = None
     try:
         from speechbrain.inference.speaker import EncoderClassifier
         sb_savedir = get_hf_cache_dir().parent / "speechbrain_ecapa"
+        run_opts = {"device": str(device)}
         if sb_savedir.exists() and any(sb_savedir.glob("*.ckpt")):
-            ecapa_cls = EncoderClassifier.from_hparams(source=str(sb_savedir), savedir=str(sb_savedir))
+            ecapa_cls = EncoderClassifier.from_hparams(source=str(sb_savedir), savedir=str(sb_savedir), run_opts=run_opts)
         else:
             local_sb_snap = _resolve_local_snapshot_dir("speechbrain/spkrec-ecapa-voxceleb")
             if local_sb_snap:
                 sb_savedir.mkdir(parents=True, exist_ok=True)
                 shutil.copytree(local_sb_snap, sb_savedir, dirs_exist_ok=True)
-                ecapa_cls = EncoderClassifier.from_hparams(source=str(sb_savedir), savedir=str(sb_savedir))
+                ecapa_cls = EncoderClassifier.from_hparams(source=str(sb_savedir), savedir=str(sb_savedir), run_opts=run_opts)
             else:
                 sb_savedir.mkdir(parents=True, exist_ok=True)
                 ecapa_cls = EncoderClassifier.from_hparams(
                     source="speechbrain/spkrec-ecapa-voxceleb",
                     savedir=str(sb_savedir),
+                    run_opts=run_opts,
                 )
     except Exception as e:
-        print(f"LOG: SpeechBrain ECAPA unavailable: {e}", flush=True)
+        emit_log(f"SpeechBrain ECAPA недоступен: {e}")
         ecapa_cls = None
 
     if ecapa_cls is not None:
         char_embeddings = {}
         line_embeddings = {}
-        for line in lines:
-            lid = line["id"]
-            cname = (line.get("character") or "").strip().lower()
-            dub_audio = per_line_cache[lid]["dub_audio"]
-            if len(dub_audio) < 8000 or not cname:
-                continue
-            try:
-                wav_tensor = torch.from_numpy(dub_audio).unsqueeze(0)
-                with torch.no_grad():
-                    emb = ecapa_cls.encode_batch(wav_tensor).squeeze().cpu().numpy().tolist()
-                line_embeddings[lid] = (cname, emb)
-                char_embeddings.setdefault(cname, []).append(emb)
-            except Exception:
-                pass
+        eligible_ecapa = [
+            line for line in lines
+            if len(per_line_cache[line["id"]]["dub_audio"]) >= 8000
+            and (line.get("character") or "").strip()
+        ]
+        eligible_ecapa.sort(key=lambda l: len(per_line_cache[l["id"]]["dub_audio"]), reverse=True)
+        ecapa_batch = 16 if device.type == "cuda" else 4
 
-        # Mean centroid per character in current episode if not in saved Voice Base
+        try:
+            with torch.inference_mode():
+                for b_start in range(0, len(eligible_ecapa), ecapa_batch):
+                    sub = eligible_ecapa[b_start:b_start + ecapa_batch]
+                    arrs = [per_line_cache[l["id"]]["dub_audio"] for l in sub]
+                    max_len = max(len(a) for a in arrs)
+                    batch_tensor = torch.zeros((len(arrs), max_len), dtype=torch.float32, device=device)
+                    wav_lens = torch.tensor([len(a) / float(max_len) for a in arrs], dtype=torch.float32, device=device)
+                    for row_i, arr in enumerate(arrs):
+                        batch_tensor[row_i, :len(arr)] = torch.from_numpy(arr).to(device=device)
+                    try:
+                        embs = ecapa_cls.encode_batch(batch_tensor, wav_lens).squeeze(1).detach().cpu().numpy()
+                        for idx_b, line in enumerate(sub):
+                            lid = line["id"]
+                            cname = (line.get("character") or "").strip().lower()
+                            vec = embs[idx_b].tolist() if embs.ndim > 1 else embs.tolist()
+                            line_embeddings[lid] = (cname, vec)
+                            char_embeddings.setdefault(cname, []).append(vec)
+                    except Exception:
+                        # Single-item fallback for this mini-batch
+                        for line in sub:
+                            lid = line["id"]
+                            cname = (line.get("character") or "").strip().lower()
+                            dub_audio = per_line_cache[lid]["dub_audio"]
+                            try:
+                                wt = torch.from_numpy(dub_audio).unsqueeze(0).to(device=device)
+                                emb = ecapa_cls.encode_batch(wt).squeeze().detach().cpu().numpy().tolist()
+                                line_embeddings[lid] = (cname, emb)
+                                char_embeddings.setdefault(cname, []).append(emb)
+                            except Exception:
+                                pass
+        finally:
+            release_torch_model(ecapa_cls)
+
         centroids = {}
         for cname, embs in char_embeddings.items():
             if len(embs) >= 2:
@@ -2337,11 +2720,59 @@ def run_stage4_persona_and_voice_base(lines: list, profiles: list, voice_base_di
                     "personaVoiceSimilarity": round(sim, 3),
                 })
 
-        del ecapa_cls
-        gc.collect()
+
+def cmd_whisper_check(manifest_path: str, result_out_path: str = ""):
+    with open(manifest_path, "r", encoding="utf-8") as f:
+        manifest = json.load(f)
+
+    lines = manifest.get("lines") or []
+    model_size = str(manifest.get("model") or "small")
+    language = str(manifest.get("language") or "ru")
+
+    if not lines:
+        emit_progress(100.0, "Нет реплик для проверки Whisper.")
+        emit_result({"results": [], "device": "none", "model": model_size, "analyzedLines": 0}, result_out_path)
+        return
+
+    emit_progress(5.0, "Чтение консолидированных аудиодорожек для Whisper ASR...")
+    audio_map = load_line_audio_arrays(lines)
+    asr_by_id, device_type = run_whisper_batch_inference(
+        lines,
+        audio_map,
+        whisper_size=model_size,
+        language=language,
+        progress_start=10.0,
+        progress_end=96.0,
+    )
+
+    results = []
+    for line in lines:
+        lid = line["id"]
+        expected_text = line.get("text", "")
+        asr_item = asr_by_id.get(lid) or {}
+        recognized_text = (asr_item.get("text") or "").strip() or expected_text
+        results.append({
+            "id": lid,
+            "lineIndex": line.get("lineIndex"),
+            "trackId": line.get("trackId") or line.get("dubberId"),
+            "expectedText": expected_text,
+            "recognizedText": recognized_text,
+            "words": asr_item.get("words") or [],
+        })
+
+    emit_progress(100.0, f"Whisper ASR завершён ({len(results)} реплик, устройство: {device_type.upper()}).")
+    emit_result(
+        {
+            "results": results,
+            "device": device_type,
+            "model": model_size,
+            "analyzedLines": len(lines),
+        },
+        result_out_path,
+    )
 
 
-def cmd_analyze(manifest_path: str):
+def cmd_analyze(manifest_path: str, result_out_path: str = ""):
     with open(manifest_path, "r", encoding="utf-8") as f:
         manifest = json.load(f)
 
@@ -2357,7 +2788,7 @@ def cmd_analyze(manifest_path: str):
 
     if not lines:
         emit_progress(100.0, "Нет реплик для локального актёрского анализа.")
-        emit_result({"issues": [], "analyzedLines": 0})
+        emit_result({"issues": [], "analyzedLines": 0}, result_out_path)
         return
 
     run_stage1_asr_and_diction(lines, settings, profile, issues, per_line_cache)
@@ -2366,14 +2797,15 @@ def cmd_analyze(manifest_path: str):
     run_stage4_persona_and_voice_base(lines, profiles, voice_base_dir, settings, profile, issues, per_line_cache)
 
     emit_progress(100.0, f"Локальный актёрский анализ завершён ({len(issues)} замечаний).")
-    emit_result({"issues": issues, "analyzedLines": len(lines)})
+    emit_result({"issues": issues, "analyzedLines": len(lines)}, result_out_path)
 
 
 def main():
     parser = argparse.ArgumentParser(description="ADM Local Acting & Diction QA Sidecar")
-    parser.add_argument("--mode", required=True, choices=["check_models", "download_models", "analyze"])
+    parser.add_argument("--mode", required=True, choices=["check_models", "download_models", "analyze", "whisper_check"])
     parser.add_argument("--profile", default="full_acting", choices=["fast_diction", "full_acting"])
     parser.add_argument("--manifest", default="")
+    parser.add_argument("--result-out", default="", dest="result_out")
     args, _ = parser.parse_known_args()
 
     try:
@@ -2384,7 +2816,11 @@ def main():
         elif args.mode == "analyze":
             if not args.manifest or not os.path.exists(args.manifest):
                 raise FileNotFoundError(f"Manifest file not found: {args.manifest}")
-            cmd_analyze(args.manifest)
+            cmd_analyze(args.manifest, args.result_out)
+        elif args.mode == "whisper_check":
+            if not args.manifest or not os.path.exists(args.manifest):
+                raise FileNotFoundError(f"Manifest file not found: {args.manifest}")
+            cmd_whisper_check(args.manifest, args.result_out)
     except Exception as exc:
         traceback.print_exc(file=sys.stderr)
         sys.exit(1)

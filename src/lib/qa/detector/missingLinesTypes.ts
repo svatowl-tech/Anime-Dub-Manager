@@ -105,6 +105,7 @@ export interface MissingLineDetection {
   dynamicRangeDb: number;
   type: DefectType;
   typeLabel: string;
+  severity?: 'critical' | 'warning' | 'info';
   selected: boolean;
   comment: string;
   audioUrl?: string;
@@ -197,6 +198,37 @@ export interface MissingLineDetection {
   reassignedDubberName?: string;
   reassignedDubberId?: string;
   reassignedAssignmentId?: string;
+}
+
+export type DefectImportanceTier = 'high' | 'info';
+
+/**
+ * Classifies a QA detection into importance tiers for UI grouping while preserving 100% of items.
+ */
+export function getDefectImportanceTier(gap: MissingLineDetection): DefectImportanceTier {
+  if (gap.severity === 'critical' || gap.severity === 'warning') {
+    return 'high';
+  }
+  if (gap.severity === 'info') {
+    return 'info';
+  }
+  const cat = gap.defectCategory || 'missing_line';
+  if (cat === 'audio_artifact') {
+    return gap.artifactSeverity === 'low' ? 'info' : 'high';
+  }
+  if (
+    cat === 'missing_line' ||
+    cat === 'actor_collision' ||
+    cat === 'actor_overlap' ||
+    cat === 'text_mismatch' ||
+    cat === 'timing_too_short' ||
+    cat === 'timing_too_long' ||
+    cat === 'unwanted_speech' ||
+    cat === 'stress_error'
+  ) {
+    return 'high';
+  }
+  return 'info';
 }
 
 export type QAPresetId = 'soft' | 'standard' | 'strict' | 'custom';

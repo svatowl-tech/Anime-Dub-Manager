@@ -14,8 +14,10 @@ import { Episode, Track, SubtitleLine } from '../../types';
 import { SIGN_KEYWORDS } from '../../constants';
 import { scanTrackForArtifacts } from './artifactDetector';
 import {
+  checkEpisodeTracksWithWhisper,
   checkTrackTextWithWhisper,
   checkWhisperSystemReadiness,
+  EpisodeLineToCheck,
 } from './whisperTextChecker';
 
 import { qaActingService } from '../../services/qaActingService';
@@ -27,6 +29,8 @@ import {
   DefectCategory,
   DefectType,
   DefectResolution,
+  DefectImportanceTier,
+  getDefectImportanceTier,
   MissingLineDetection,
   GapDetectionOptions,
   QADetectionSettings,
@@ -62,6 +66,7 @@ export type {
   DefectCategory,
   DefectType,
   DefectResolution,
+  DefectImportanceTier,
   MissingLineDetection,
   GapDetectionOptions,
   DecodedTrackContext,
@@ -72,6 +77,7 @@ export {
   formatTimecode,
   resolveAudioUrl,
   decodeAudioFile,
+  getDefectImportanceTier,
   findFullPhraseSilenceBoundaries,
   silenceAudioBufferInterval,
   transferAudioBufferPhrase,
@@ -376,6 +382,7 @@ export async function detectEpisodeGaps(
           defectCategory: 'audio_artifact',
           type: art.type,
           typeLabel,
+          severity: art.severity === 'low' ? 'info' : 'warning',
           trackId: art.trackId,
           dubberName: art.dubberName,
           characterName: art.characterName,
@@ -409,13 +416,53 @@ export async function detectEpisodeGaps(
     }
   }
 
-  // 6. SCAN FOR TEXT DISCREPANCIES VIA WHISPER
+  // Shared Whisper ASR results by canonical lineId so Acting QA reuses them without a second Whisper pass
+  const precomputedWhisperByLineId: Record<
+    string,
+    {
+      recognizedText?: string;
+      words?: Array<{ word: string; start: number; end: number; prob?: number }>;
+    }
+  > = {};
+
+  // 6. SCAN FOR TEXT DISCREPANCIES VIA CONSOLIDATED WHISPER BATCH
   if (scanWhisperText) {
     addLog('whisper', 'whisper', `--- НАЧАЛО ПРОВЕРКИ ПО WHISPER ---`);
-    addLog('whisper', 'whisper', `Инициализация сверки текста. Выбранная модель: «${whisperModel}».`);
+    addLog('whisper', 'whisper', `Инициализация консолидированной сверки текста. Модель: «${whisperModel}», реплик к проверке: ${voicedLines.length}.`);
     onProgress?.(totalTracks, totalTracks, `Проверка готовности Whisper системы к загрузке модели «${whisperModel}»...`);
 
-    addLog('whisper', 'whisper', `Запрос статуса системы Whisper: готова ли система к загрузке модели «${whisperModel}»...`);
+    const trackPathsForWhisper: Record<string, string> = {};
+    const trackCtxByTrackId = new Map<string, DecodedTrackContext>();
+    for (const trackCtx of decodedTracks) {
+      trackCtxByTrackId.set(trackCtx.track.id, trackCtx);
+      const sortedFiles = [...trackCtx.track.files].sort((a, b) => (b.size || 0) - (a.size || 0));
+      const mainFile = sortedFiles[0] || trackCtx.track.files.find(f => f.id === trackCtx.track.selectedFileId) || trackCtx.track.files[0];
+      const filePath = mainFile?.path || trackCtx.audioUrl;
+      if (filePath) {
+        trackPathsForWhisper[trackCtx.track.id] = filePath;
+      }
+    }
+
+    const voicedById = new Map<string, VoicedLineRecord>();
+    const episodeLinesToCheck: EpisodeLineToCheck[] = [];
+    for (const v of voicedLines) {
+      const canonicalId = `${v.track.id}_${v.lineIndex}_${v.subStartSec.toFixed(2)}`;
+      voicedById.set(canonicalId, v);
+      episodeLinesToCheck.push({
+        id: canonicalId,
+        trackId: v.track.id,
+        trackFilePath: trackPathsForWhisper[v.track.id],
+        lineIndex: v.lineIndex,
+        subId: v.subId,
+        startSec: v.speechStartSec,
+        endSec: v.speechEndSec,
+        startFormatted: formatTimecode(v.speechStartSec),
+        endFormatted: formatTimecode(v.speechEndSec),
+        characterName: v.resolvedCharName || v.track.character,
+        text: v.cleanedText,
+      });
+    }
+
     const readiness = await checkWhisperSystemReadiness(whisperModel);
 
     whisperStatus = {
@@ -433,85 +480,97 @@ export async function detectEpisodeGaps(
       whisperStatus.success = false;
       whisperStatus.errorMessage = `Проверка по Whisper не произошла: ${failReason}`;
       addLog('whisper', 'error', `❌ Система Whisper не готова к загрузке модели «${whisperModel}»: ${failReason}`);
-      addLog('whisper', 'error', `❌ Проверка текста по Whisper завершилась неудачей (проверка не произошла).`);
       addLog('whisper', 'whisper', `--- ЗАВЕРШЕНИЕ ПРОВЕРКИ ПО WHISPER (ОШИБКА ГОТОВНОСТИ) ---`);
+    } else if (episodeLinesToCheck.length === 0) {
+      whisperStatus.success = true;
+      whisperStatus.completedAt = new Date().toISOString();
+      addLog('whisper', 'info', `Нет озвученных реплик для сверки через Whisper.`);
     } else {
       addLog('whisper', 'success', `🟢 ${readiness.statusText}`);
-      addLog('whisper', 'whisper', `Система Whisper готова. Начинается загрузка модели «${whisperModel}» в память и сверка аудиодорожек...`);
 
-      let totalCheckedLines = 0;
-      let totalDiscrepancies = 0;
-      let hasWhisperFailure = false;
-      let lastErrorMessage = '';
+      const unsubWhisperProgress = qaActingService.subscribeProgress((prog) => {
+        onProgress?.(prog.percent, 100, prog.message);
+      });
 
-      for (let tIdx = 0; tIdx < decodedTracks.length; tIdx++) {
-        const trackCtx = decodedTracks[tIdx];
-        const { track, audioBuffer, audioUrl } = trackCtx;
-        const trackVoiced = voicedLines.filter(v => v.track.id === track.id);
-        if (trackVoiced.length === 0) {
-          addLog('whisper', 'info', `Дорожка «${track.participant}»: нет озвученных реплик для сверки, пропуск.`);
-          continue;
-        }
-
-        const linesToCheck = trackVoiced.map(v => ({
-          lineIndex: v.lineIndex,
-          subId: v.subId,
-          startSec: v.speechStartSec,
-          endSec: v.speechEndSec,
-          startFormatted: formatTimecode(v.speechStartSec),
-          endFormatted: formatTimecode(v.speechEndSec),
-          characterName: v.resolvedCharName || track.character,
-          text: v.cleanedText
-        }));
-
-        const selectedFile = track.files.find(f => f.id === track.selectedFileId) || track.files[0];
-        const filePath = selectedFile?.path || audioUrl;
-
-        addLog('whisper', 'whisper', `[Дорожка ${tIdx + 1}/${decodedTracks.length}] Сверка даббера «${track.participant}» (${linesToCheck.length} реплик)...`);
-
-        const trackResult = await checkTrackTextWithWhisper(
-          filePath,
-          linesToCheck,
+      let batchResult;
+      try {
+        batchResult = await checkEpisodeTracksWithWhisper(
+          trackPathsForWhisper,
+          episodeLinesToCheck,
           whisperModel,
-          (curr, tot, _msg) => {
-            onProgress?.(curr, tot, `Whisper (${whisperModel}): ${track.participant} [${curr}/${tot}]`);
+          (curr, tot, msg) => {
+            onProgress?.(curr, tot, msg);
           },
           (msg, level) => {
             addLog('whisper', level, msg);
           },
           cfg.whisperSimilarityThresholdPercent
         );
+      } finally {
+        unsubWhisperProgress();
+      }
 
-        if (!trackResult.success) {
-          hasWhisperFailure = true;
-          lastErrorMessage = trackResult.errorMessage || 'Ошибка сверки реплик через Whisper';
-          addLog('whisper', 'error', `❌ Дорожка «${track.participant}»: ${lastErrorMessage}`);
-        } else {
-          totalCheckedLines += linesToCheck.length;
-          const comparisons = trackResult.results;
+      if (!batchResult.success) {
+        // Safe per-track fallback if consolidated endpoint was unavailable in an older runner
+        let totalCheckedLines = 0;
+        let totalDiscrepancies = 0;
+        let hasFailure = false;
+        let lastErrorMessage = batchResult.errorMessage || 'Ошибка сверки реплик через Whisper';
 
-          for (const comp of comparisons) {
-            if (!comp.isDiscrepancy) continue;
+        for (const trackCtx of decodedTracks) {
+          const trackVoiced = voicedLines.filter(v => v.track.id === trackCtx.track.id);
+          if (trackVoiced.length === 0) continue;
+          const filePath = trackPathsForWhisper[trackCtx.track.id] || trackCtx.audioUrl;
+          const singleRes = await checkTrackTextWithWhisper(
+            filePath,
+            trackVoiced.map(v => ({
+              lineIndex: v.lineIndex,
+              subId: v.subId,
+              startSec: v.speechStartSec,
+              endSec: v.speechEndSec,
+              startFormatted: formatTimecode(v.speechStartSec),
+              endFormatted: formatTimecode(v.speechEndSec),
+              characterName: v.resolvedCharName || trackCtx.track.character,
+              text: v.cleanedText,
+            })),
+            whisperModel,
+            (curr, tot) => onProgress?.(curr, tot, `Whisper (${whisperModel}): ${trackCtx.track.participant} [${curr}/${tot}]`),
+            (msg, level) => addLog('whisper', level, msg),
+            cfg.whisperSimilarityThresholdPercent
+          );
 
+          if (!singleRes.success) {
+            hasFailure = true;
+            lastErrorMessage = singleRes.errorMessage || lastErrorMessage;
+            continue;
+          }
+
+          totalCheckedLines += trackVoiced.length;
+          for (const comp of singleRes.results) {
             const voicedItem = trackVoiced.find(v => v.lineIndex === comp.lineIndex);
             if (!voicedItem) continue;
+            const canonicalId = `${trackCtx.track.id}_${voicedItem.lineIndex}_${voicedItem.subStartSec.toFixed(2)}`;
+            precomputedWhisperByLineId[canonicalId] = {
+              recognizedText: comp.recognizedText,
+              words: comp.words || [],
+            };
+            if (!comp.isDiscrepancy) continue;
 
             totalDiscrepancies++;
             const discType = comp.discrepancyType || 'changed_words';
-            const typeLabel = 
+            const typeLabel =
               discType === 'missing_words' ? 'Пропуск слов' :
               discType === 'extra_words_or_retake' ? 'Лишние слова / дубль' : 'Отсебятина / замена слов';
 
-            const detectionId = `whisper_text_${track.id}_${comp.lineIndex}_${voicedItem.speechStartSec.toFixed(2)}`;
-
             results.push({
-              id: detectionId,
+              id: `whisper_text_${trackCtx.track.id}_${comp.lineIndex}_${voicedItem.speechStartSec.toFixed(2)}`,
               defectCategory: 'text_mismatch',
               type: 'text_mismatch',
               typeLabel: `ASR: ${typeLabel}`,
-              trackId: track.id,
-              dubberName: track.participant,
-              characterName: voicedItem.resolvedCharName || track.character,
+              severity: 'warning',
+              trackId: trackCtx.track.id,
+              dubberName: trackCtx.track.participant,
+              characterName: voicedItem.resolvedCharName || trackCtx.track.character,
               assignmentId: voicedItem.matchingAssignmentId,
               lineIndex: comp.lineIndex,
               subId: voicedItem.subId,
@@ -533,25 +592,84 @@ export async function detectEpisodeGaps(
               selected: true,
               resolutionAction: 'legitimate_fix',
               comment: `[Несовпадение текста] В сценарии: "${comp.expectedText}". Сказано: "${comp.recognizedText}".`,
-              audioUrl,
-              audioBuffer,
+              audioUrl: trackCtx.audioUrl,
+              audioBuffer: trackCtx.audioBuffer,
               originalAudioBuffer
             });
           }
         }
-      }
 
-      whisperStatus.totalLinesChecked = totalCheckedLines;
-      whisperStatus.discrepanciesCount = totalDiscrepancies;
-      whisperStatus.completedAt = new Date().toISOString();
-
-      if (hasWhisperFailure) {
-        whisperStatus.success = false;
-        whisperStatus.errorMessage = `Проверка по Whisper завершилась с ошибкой: ${lastErrorMessage}`;
-        addLog('whisper', 'error', `❌ Проверка по Whisper неудачна / завершилась с ошибкой: ${lastErrorMessage}`);
+        whisperStatus.totalLinesChecked = totalCheckedLines;
+        whisperStatus.discrepanciesCount = totalDiscrepancies;
+        whisperStatus.completedAt = new Date().toISOString();
+        whisperStatus.success = !hasFailure;
+        if (hasFailure) {
+          whisperStatus.errorMessage = `Проверка по Whisper завершилась с ошибкой: ${lastErrorMessage}`;
+        }
       } else {
+        let totalDiscrepancies = 0;
+        for (const comp of batchResult.results) {
+          const voicedItem =
+            (comp.id ? voicedById.get(comp.id) : undefined) ||
+            voicedLines.find(v => (!comp.trackId || v.track.id === comp.trackId) && v.lineIndex === comp.lineIndex);
+          if (!voicedItem) continue;
+
+          const canonicalId = `${voicedItem.track.id}_${voicedItem.lineIndex}_${voicedItem.subStartSec.toFixed(2)}`;
+          precomputedWhisperByLineId[canonicalId] = {
+            recognizedText: comp.recognizedText,
+            words: comp.words || [],
+          };
+
+          if (!comp.isDiscrepancy) continue;
+
+          const trackCtx = trackCtxByTrackId.get(voicedItem.track.id);
+          totalDiscrepancies++;
+          const discType = comp.discrepancyType || 'changed_words';
+          const typeLabel =
+            discType === 'missing_words' ? 'Пропуск слов' :
+            discType === 'extra_words_or_retake' ? 'Лишние слова / дубль' : 'Отсебятина / замена слов';
+
+          results.push({
+            id: `whisper_text_${voicedItem.track.id}_${comp.lineIndex}_${voicedItem.speechStartSec.toFixed(2)}`,
+            defectCategory: 'text_mismatch',
+            type: 'text_mismatch',
+            typeLabel: `ASR: ${typeLabel}`,
+            severity: 'warning',
+            trackId: voicedItem.track.id,
+            dubberName: voicedItem.track.participant,
+            characterName: voicedItem.resolvedCharName || voicedItem.track.character,
+            assignmentId: voicedItem.matchingAssignmentId,
+            lineIndex: comp.lineIndex,
+            subId: voicedItem.subId,
+            startSec: voicedItem.speechStartSec,
+            endSec: voicedItem.speechEndSec,
+            startFormatted: formatTimecode(voicedItem.speechStartSec),
+            endFormatted: formatTimecode(voicedItem.speechEndSec),
+            durationSec: Math.round((voicedItem.speechEndSec - voicedItem.speechStartSec) * 10) / 10,
+            text: comp.expectedText,
+            expectedText: comp.expectedText,
+            recognizedText: comp.recognizedText,
+            textSimilarityPercent: comp.similarityPercent,
+            textDiscrepancyType: discType,
+            wordDiffs: comp.wordDiffs,
+            whisperModelUsed: batchResult.modelUsed || whisperModel,
+            peakDb: voicedItem.metrics.peakDb,
+            rmsDb: voicedItem.metrics.rmsDb,
+            dynamicRangeDb: voicedItem.metrics.dynamicRangeDb,
+            selected: true,
+            resolutionAction: 'legitimate_fix',
+            comment: `[Несовпадение текста] В сценарии: "${comp.expectedText}". Сказано: "${comp.recognizedText}".`,
+            audioUrl: trackCtx?.audioUrl || voicedItem.audioUrl,
+            audioBuffer: trackCtx?.audioBuffer || voicedItem.audioBuffer,
+            originalAudioBuffer
+          });
+        }
+
+        whisperStatus.totalLinesChecked = batchResult.results.length;
+        whisperStatus.discrepanciesCount = totalDiscrepancies;
+        whisperStatus.modelUsed = batchResult.modelUsed || whisperModel;
+        whisperStatus.completedAt = new Date().toISOString();
         whisperStatus.success = true;
-        addLog('whisper', 'success', `✅ Сверка через Whisper ASR успешно завершена: проверено ${totalCheckedLines} реплик, выявлено ${totalDiscrepancies} расхождений.`);
       }
 
       addLog('whisper', 'whisper', `--- ЗАВЕРШЕНИЕ ПРОВЕРКИ ПО WHISPER ---`);
@@ -585,16 +703,22 @@ export async function detectEpisodeGaps(
         if (mainFile?.path) trackPaths[t.id] = mainFile.path;
       }
 
-      const payloadLines = voicedLines.map((v) => ({
-        id: `${v.track.id}_${v.lineIndex}_${v.subStartSec.toFixed(2)}`,
-        character: v.resolvedCharName || v.track.character || '',
-        dubberId: v.track.id,
-        trackId: v.track.id,
-        text: v.cleanedText,
-        startSec: v.speechStartSec,
-        endSec: v.speechEndSec,
-        trackFilePath: trackPaths[v.track.id],
-      }));
+      const payloadLines = voicedLines.map((v) => {
+        const canonicalId = `${v.track.id}_${v.lineIndex}_${v.subStartSec.toFixed(2)}`;
+        const cachedWhisper = precomputedWhisperByLineId[canonicalId];
+        return {
+          id: canonicalId,
+          character: v.resolvedCharName || v.track.character || '',
+          dubberId: v.track.id,
+          trackId: v.track.id,
+          text: v.cleanedText,
+          startSec: v.speechStartSec,
+          endSec: v.speechEndSec,
+          trackFilePath: trackPaths[v.track.id],
+          ...(cachedWhisper?.recognizedText ? { precomputedRecognizedText: cachedWhisper.recognizedText } : {}),
+          ...(cachedWhisper?.words?.length ? { precomputedWords: cachedWhisper.words } : {}),
+        };
+      });
 
       const actingRes = await qaActingService.analyzeEpisode({
         projectId: episode.projectId,
@@ -605,6 +729,7 @@ export async function detectEpisodeGaps(
         lines: payloadLines,
         trackPaths,
         settings: cfg,
+        ...(Object.keys(precomputedWhisperByLineId).length > 0 ? { precomputedWhisperByLineId } : {}),
       });
 
       let origVocalsBuffer = originalAudioBuffer;
@@ -649,6 +774,7 @@ export async function detectEpisodeGaps(
           defectCategory: issue.type,
           type: issue.type,
           typeLabel: actingTypeLabels[issue.type] || issue.title,
+          severity: issue.severity || 'info',
           trackId: v.track.id,
           dubberName: v.track.participant,
           characterName: v.resolvedCharName || v.track.character,

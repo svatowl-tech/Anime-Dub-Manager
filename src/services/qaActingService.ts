@@ -18,6 +18,8 @@ export interface QAAnalyzeEpisodeLinePayload {
   endSec: number;
   trackId: string;
   trackFilePath?: string;
+  precomputedRecognizedText?: string;
+  precomputedWords?: Array<{ word: string; start: number; end: number; prob?: number }>;
 }
 
 export interface QAAnalyzeEpisodePayload {
@@ -29,6 +31,13 @@ export interface QAAnalyzeEpisodePayload {
   lines: QAAnalyzeEpisodeLinePayload[];
   trackPaths: Record<string, string>;
   settings: Partial<QADetectionSettings>;
+  precomputedWhisperByLineId?: Record<
+    string,
+    {
+      recognizedText?: string;
+      words?: Array<{ word: string; start: number; end: number; prob?: number }>;
+    }
+  >;
 }
 
 export interface QABackendActingIssue {

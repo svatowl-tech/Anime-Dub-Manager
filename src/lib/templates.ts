@@ -195,8 +195,15 @@ export const generateSoundEngineerQAReport = (
   const title = vars.title || 'Серия';
   const epNum = vars.episodeNumber || episode.number;
 
-  const items =
+  const selectedOrAll =
     detections.length > 0 ? (detections.some(d => d.selected) ? detections.filter(d => d.selected) : detections) : [];
+
+  const items = selectedOrAll.filter(
+    d =>
+      d.resolutionAction !== 'ignore' &&
+      d.resolutionAction !== 'accept_as_acting' &&
+      d.resolutionAction !== 'add_to_stress_dictionary'
+  );
 
   const overlaps = items.filter(d => d.defectCategory === 'actor_overlap');
   const collisions = items.filter(d => d.defectCategory === 'actor_collision');
@@ -212,6 +219,25 @@ export const generateSoundEngineerQAReport = (
       !d.isSubtitleError &&
       d.resolutionAction !== 'reassign_character'
   );
+  const textMismatches = items
+    .filter(d => d.defectCategory === 'text_mismatch' || d.type === 'text_mismatch')
+    .sort((a, b) => a.startSec - b.startSec);
+
+  const ACTING_CATEGORIES = new Set([
+    'speech_disfluency',
+    'diction_clarity',
+    'emotion_mismatch',
+    'stress_error',
+    'persona_mismatch',
+  ]);
+  const actingIssues = items
+    .filter(d => ACTING_CATEGORIES.has(d.defectCategory || '') || ACTING_CATEGORIES.has(d.type))
+    .sort((a, b) => {
+      const rank = (x: MissingLineDetection) =>
+        x.severity === 'critical' ? 0 : x.severity === 'warning' ? 1 : 2;
+      const rDiff = rank(a) - rank(b);
+      return rDiff !== 0 ? rDiff : a.startSec - b.startSec;
+    });
 
   let report = `🎧 ${seMention}, отчет по таймингу, стыкам и косякам озвучки:\n`;
   report += `🎬 ${title} — ${epNum} серия\n`;
@@ -328,6 +354,54 @@ export const generateSoundEngineerQAReport = (
       report += `${idx + 1}. [${art.startFormatted}] ${art.dubberName} (${art.characterName}): ${typeDesc}\n`;
       if (art.artifactMetric) report += `   • Параметры: ${art.artifactMetric}\n`;
       report += `   👉 Задача звукорежиссеру: ${art.comment.replace(/^\[.*?\]\s*/, '') || 'Обработать декликером / эквалайзером при сведении'}\n\n`;
+    });
+  }
+
+  if (textMismatches.length > 0) {
+    report += `📝 РАСХОЖДЕНИЯ ТЕКСТА (WHISPER ASR):\n`;
+    textMismatches.forEach((tm, idx) => {
+      const similarityPart =
+        typeof tm.textSimilarityPercent === 'number' ? ` (сходство ${tm.textSimilarityPercent}%)` : '';
+      const actionText =
+        tm.resolutionAction === 'actor_better_than_sub'
+          ? 'вариант дабера лучше — поправить субтитры'
+          : 'требуется перечитать реплику по сценарию';
+      report += `${idx + 1}. [${tm.startFormatted}] ${tm.dubberName} (${tm.characterName})${similarityPart}\n`;
+      report += `   • В сценарии: "${tm.expectedText || tm.text}"\n`;
+      report += `   • Сказано: "${tm.recognizedText || ''}"\n`;
+      report += `   👉 Решение: ${actionText}\n\n`;
+    });
+  }
+
+  if (actingIssues.length > 0) {
+    const actingCategoryLabels: Record<string, string> = {
+      speech_disfluency: 'Сбивка / пауза / призвук',
+      diction_clarity: 'Дикция и темп речи',
+      emotion_mismatch: 'Эмоции и подача',
+      stress_error: 'Ошибка ударения',
+      persona_mismatch: 'Образ / возраст / тембр',
+    };
+
+    report += `🎭 АКТЁРСКИЕ, ДИКЦИОННЫЕ И ОРФОЭПИЧЕСКИЕ ЗАМЕЧАНИЯ:\n`;
+    actingIssues.forEach((act, idx) => {
+      const catKey = act.defectCategory || act.type;
+      const catLabel = actingCategoryLabels[catKey] || act.typeLabel || 'Актёрское замечание';
+      const priorityBadge =
+        act.severity === 'critical' ? '[Критично]' : act.severity === 'warning' ? '[Важно]' : '[Инфо]';
+      report += `${idx + 1}. [${act.startFormatted}] ${priorityBadge} ${act.dubberName} (${act.characterName}) — ${catLabel}\n`;
+      report += `   • Реплика: "${act.text}"\n`;
+      if (act.stressExpectedMarked || act.stressActualMarked) {
+        report += `   • Ударение: ожидалось «${act.stressExpectedMarked || act.stressWord || ''}», услышано «${act.stressActualMarked || '?'}»\n`;
+      }
+      if (act.artifactTitle || act.artifactDescription) {
+        const detailStr = [act.artifactTitle, act.artifactDescription].filter(Boolean).join(' — ');
+        report += `   • Детали: ${detailStr}\n`;
+      }
+      const cleanComment = (act.comment || '').replace(/^(?:\[[^\]]+\]\s*)+/, '').trim();
+      if (cleanComment) {
+        report += `   👉 Комментарий: ${cleanComment}\n`;
+      }
+      report += `\n`;
     });
   }
 

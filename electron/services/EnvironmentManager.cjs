@@ -1136,10 +1136,15 @@ amp = _Amp()
     });
 
     return new Promise((resolve, reject) => {
+      const { createPythonStdoutParser } = require('../lib/pythonStdoutParser.cjs');
       let isSettled = false;
-      let stdoutBuffer = '';
       let stderrBuffer = '';
-      let resultData = null;
+
+      const stdoutParser = createPythonStdoutParser({
+        operationName,
+        onProgress,
+        onLog,
+      });
 
       if (abortSignal) {
         abortSignal.addEventListener('abort', () => {
@@ -1152,35 +1157,7 @@ amp = _Amp()
       }
 
       child.stdout.on('data', (chunk) => {
-        const text = chunk.toString('utf8');
-        stdoutBuffer += text;
-        const lines = text.split('\n');
-        for (const rawLine of lines) {
-          const line = rawLine.trim();
-          if (!line) continue;
-          if (line.startsWith('PROGRESS:')) {
-            const payloadStr = line.slice('PROGRESS:'.length).trim();
-            const colonIdx = payloadStr.indexOf(':');
-            const numPart = colonIdx !== -1 ? payloadStr.slice(0, colonIdx).trim() : payloadStr;
-            const msgPart = colonIdx !== -1 ? payloadStr.slice(colonIdx + 1).trim() : '';
-            const pct = parseFloat(numPart);
-            if (!isNaN(pct) && onProgress) {
-              onProgress({
-                percent: Math.round(pct),
-                message: msgPart || `${operationName}: ${Math.round(pct)}%`
-              });
-            }
-          } else if (line.startsWith('LOG:') && onLog) {
-            onLog(line.replace('LOG:', '').trim(), 'info');
-          } else if (line.startsWith('RESULT:') || line.startsWith('ENV_STATUS:')) {
-            try {
-              const jsonStr = line.replace(/^(RESULT|ENV_STATUS):/, '').trim();
-              resultData = JSON.parse(jsonStr);
-            } catch (e) {}
-          } else if (onLog) {
-            onLog(line, 'info');
-          }
-        }
+        stdoutParser.pushChunk(chunk);
       });
 
       child.stderr.on('data', (chunk) => {
@@ -1200,10 +1177,11 @@ amp = _Amp()
       child.on('close', (code) => {
         if (isSettled) return;
         isSettled = true;
+        const parsedOut = stdoutParser.flush();
         if (code === 0) {
-          resolve(resultData || { success: true, stdout: stdoutBuffer });
+          resolve(parsedOut.result || { success: true, stdout: parsedOut.stdout });
         } else {
-          const tailStderr = (stderrBuffer || stdoutBuffer).slice(-1200);
+          const tailStderr = (stderrBuffer || parsedOut.stdout).slice(-1200);
           const errMessage = `Процесс Python (${operationName}) завершился с кодом ошибки ${code}.\nДетали:\n${tailStderr}`;
           log.error(`[EnvironmentManager] ${errMessage}`);
           reject(new Error(errMessage));
