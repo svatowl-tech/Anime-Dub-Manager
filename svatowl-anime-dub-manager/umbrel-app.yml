@@ -2,7 +2,7 @@ manifestVersion: 1
 id: svatowl-anime-dub-manager
 category: media
 name: Anime Dub Manager
-version: "1.2.10"
+version: "1.2.11"
 tagline: Серверная студия фандаба с AI-агентом и мобильным управлением
 description: >-
   Полнофункциональный сервер для студии озвучки и фандаба на базе Umbrel OS.
