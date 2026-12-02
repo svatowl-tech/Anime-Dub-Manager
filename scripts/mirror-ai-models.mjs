@@ -639,8 +639,6 @@ async function main() {
           lastCheckAt: nowIso,
         };
         preservedLkg.push({ id: model.id, error: err.message });
-      } else if (model.allowSkipIfUpstreamGated) {
-        console.warn(`  🛡️ [${model.id}] Upstream gated model skipped (no prior release asset, and CI lacks required HuggingFace access token).`);
       } else {
         failedNew.push({ id: model.id, error: err.message });
       }

@@ -796,11 +796,31 @@ print('AUDIO_MIRROR_OK')
         requiredWeightExts: ['.ckpt', '.nemo'],
       });
       expect(nemoCheck.valid).toBe(true);
+
+      // Verify uncompressed POSIX ustar .nemo archive (like nvidia/diar_streaming_sortformer_4spk-v2.nemo)
+      const ustarNemoDir = path.join(dir, 'nemo_ustar');
+      fs.mkdirSync(ustarNemoDir, { recursive: true });
+      const ustarTarGz = makeUstarTarGz([
+        { name: 'model_config.yaml', content: Buffer.from('sample_rate: 16000\n') },
+        { name: 'model_weights.ckpt', content: ckptBuf },
+      ]);
+      const ustarTar = zlib.gunzipSync(ustarTarGz);
+      fs.writeFileSync(path.join(ustarNemoDir, 'diar_streaming_sortformer_4spk-v2.nemo'), ustarTar);
+      const ustarCheck = validator.validateExtractedModelDir(ustarNemoDir, {
+        requiredFiles: [],
+        requiredWeightExts: ['.nemo'],
+      });
+      expect(ustarCheck.valid).toBe(true);
     });
 
-    it('ensures all subtitle, OCR, alignment, diarization and review models exist in models-registry.json', () => {
+    it('ensures all subtitle, OCR, alignment, diarization and review models exist in models-registry.json without skips', () => {
       const reg = validator.loadModelsRegistry();
       const ids = reg.models.map((m: any) => m.id);
+
+      // No model should bypass mirroring with allowSkipIfUpstreamGated
+      for (const m of reg.models) {
+        expect(m.allowSkipIfUpstreamGated).toBeFalsy();
+      }
 
       // OCR
       expect(ids).toContain('tessdata_rus');
@@ -828,6 +848,8 @@ print('AUDIO_MIRROR_OK')
       expect(ids).toContain('sortformer_4spk_v2');
       expect(ids).toContain('whisperx_vad_segmentation');
       expect(ids).toContain('pyannote_speaker_diarization_3_1');
+      expect(ids).toContain('pyannote_segmentation_3_0_pt');
+      expect(ids).toContain('pyannote_wespeaker_resnet34');
 
       // Demucs stem checkpoints
       expect(ids).toContain('demucs_htdemucs_weights');

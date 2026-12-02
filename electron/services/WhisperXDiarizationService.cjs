@@ -47,13 +47,24 @@ class WhisperXDiarizationService {
         modelId: 'whisperx_vad_segmentation',
         destPath: vadDest,
         fallbackUrls: [
-          'https://whisperx.blob.core.windows.net/models/vad/whisperx-vad-segmentation.bin',
+          'https://huggingface.co/Synthetai/whisperx-vad-segmentation/resolve/main/pytorch_model.bin',
         ],
         format: 'torch_zip_or_pickle',
         minBytes: 5000000,
       }).catch((err) => {
         log.warn(`[WhisperXDiarizationService] Mirror pre-stage for VAD skipped: ${err.message}`);
       });
+
+      for (const pyRepo of [
+        { repoId: 'pyannote/speaker-diarization-3.1', modelId: 'pyannote_speaker_diarization_3_1' },
+        { repoId: 'pyannote/segmentation-3.0', modelId: 'pyannote_segmentation_3_0_pt' },
+        { repoId: 'ivrit-ai/pyannote-segmentation-3.0', modelId: 'pyannote_segmentation_3_0_pt' },
+        { repoId: 'pyannote/wespeaker-voxceleb-resnet34-LM', modelId: 'pyannote_wespeaker_resnet34' },
+      ]) {
+        await ModelMirrorService.ensureHfHubSnapshotModel(pyRepo).catch((err) => {
+          log.warn(`[WhisperXDiarizationService] Mirror pre-stage for ${pyRepo.repoId} skipped: ${err.message}`);
+        });
+      }
     } catch (err) {
       log.warn(`[WhisperXDiarizationService] Ошибка подготовки моделей из зеркала: ${err.message}`);
     }

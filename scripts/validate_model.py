@@ -195,9 +195,16 @@ def validate_dir(dir_path: Path, required_files: list, weight_exts: list):
             elif lower.endswith((".ckpt", ".pt", ".pth")):
                 validate_torch_checkpoint(wf)
             elif lower.endswith(".nemo"):
-                with tarfile.open(wf, "r:*") as tf:
-                    if not tf.getmembers():
-                        raise ValueError(f"{wf.name}: empty NeMo archive")
+                if tarfile.is_tarfile(wf):
+                    with tarfile.open(wf, "r:*") as tf:
+                        if not tf.getmembers():
+                            raise ValueError(f"{wf.name}: empty NeMo archive")
+                elif zipfile.is_zipfile(wf):
+                    with zipfile.ZipFile(wf, "r") as zf:
+                        if not zf.namelist():
+                            raise ValueError(f"{wf.name}: empty NeMo zip archive")
+                else:
+                    raise ValueError(f"{wf.name}: unrecognized NeMo archive format")
             elif lower.endswith(".bin"):
                 check_no_error_payload(wf, allow_text=False)
             else:

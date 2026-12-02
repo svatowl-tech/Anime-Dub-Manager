@@ -88,6 +88,7 @@ function findModelSpec(query, registry = null) {
     reg.models.find((m) => m.id === q) ||
     reg.models.find((m) => m.target?.uvrModelId === q) ||
     reg.models.find((m) => m.target?.repo === q) ||
+    reg.models.find((m) => Array.isArray(m.target?.legacyRepos) && m.target.legacyRepos.includes(q)) ||
     reg.models.find((m) => m.target?.fastWhisperModel === q) ||
     reg.models.find((m) => m.target?.tessLang === q) ||
     reg.models.find((m) => m.target?.langCode === q) ||
@@ -317,6 +318,21 @@ function validateDownloadedFile(filePath, opts = {}) {
       if (headerBuf.length < 2 || headerBuf[0] !== 0x1f || headerBuf[1] !== 0x8b) {
         return { valid: false, reason: 'Archive does not start with gzip magic bytes (1f 8b)' };
       }
+    } else if (format === 'nemo') {
+      const isUstarTar =
+        headerBuf.length >= 262 && headerBuf.subarray(257, 262).toString('ascii') === 'ustar';
+      const isGzip = headerBuf.length >= 2 && headerBuf[0] === 0x1f && headerBuf[1] === 0x8b;
+      const isZip =
+        headerBuf.length >= 4 &&
+        headerBuf[0] === 0x50 &&
+        headerBuf[1] === 0x4b &&
+        (headerBuf[2] === 0x03 || headerBuf[2] === 0x05);
+      if (!isUstarTar && !isGzip && !isZip) {
+        return {
+          valid: false,
+          reason: `Unrecognized .nemo archive header (${headerBuf.subarray(0, 8).toString('hex')})`,
+        };
+      }
     } else if (format === 'gzip') {
       if (headerBuf.length < 2 || headerBuf[0] !== 0x1f || headerBuf[1] !== 0x8b) {
         return { valid: false, reason: 'File does not start with gzip magic bytes (1f 8b)' };
@@ -430,10 +446,10 @@ function validateExtractedModelDir(dirPath, validationSpec = {}) {
       if (lower.endsWith('.onnx')) fmt = 'onnx';
       else if (lower.endsWith('.safetensors')) fmt = 'safetensors';
       else if (lower.endsWith('.ckpt') || lower.endsWith('.pt') || lower.endsWith('.pth')) fmt = 'torch_zip_or_pickle';
-      else if (lower.endsWith('.nemo')) fmt = 'tar_gz';
+      else if (lower.endsWith('.nemo')) fmt = 'nemo';
       else if (lower.endsWith('.bin')) fmt = 'binary';
 
-      const wCheck = validateDownloadedFile(wf.abs, { format: lower.endsWith('.nemo') ? 'torch_zip_or_pickle' : fmt, minBytes: minWeightBytes });
+      const wCheck = validateDownloadedFile(wf.abs, { format: fmt, minBytes: minWeightBytes });
       if (!wCheck.valid) {
         return { valid: false, reason: `Corrupted weight file ${wf.rel}: ${wCheck.reason}` };
       }
