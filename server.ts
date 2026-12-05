@@ -1,9 +1,9 @@
 import express from 'express';
 import http from 'http';
-import { createServer as createViteServer } from 'vite';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import fs from 'fs/promises';
+import fsSync from 'fs';
 import dotenv from 'dotenv';
 import { createRequire } from 'module';
 
@@ -650,27 +650,46 @@ async function startServer() {
     `);
   });
 
-  // Vite middleware for development or static build in production
-  if (process.env.NODE_ENV !== 'production') {
-    const enableHmr =
-      process.env.ENABLE_HMR === 'true' &&
-      process.env.DISABLE_HMR !== 'true' &&
-      !process.env.CONTROL_PLANE_PORT;
-    const vite = await createViteServer({
-      server: {
-        middlewareMode: true,
-        hmr: enableHmr ? { server: httpServer } : false,
-        ...(enableHmr ? {} : { ws: false as const, watch: null }),
-      },
-      appType: 'spa',
-    });
-    app.use(vite.middlewares);
-  } else {
-    const distPath = path.join(process.cwd(), 'dist');
+  const serveStaticDist = () => {
+    const distPath = fsSync.existsSync(path.join(__dirname, 'dist'))
+      ? path.join(__dirname, 'dist')
+      : path.join(process.cwd(), 'dist');
     app.use(express.static(distPath));
     app.use((_req, res) => {
       res.sendFile(path.join(distPath, 'index.html'));
     });
+  };
+
+  // Vite middleware for development or static build in production
+  if (process.env.NODE_ENV !== 'production') {
+    try {
+      const { createServer: createViteServer } = await import('vite');
+      const enableHmr =
+        process.env.ENABLE_HMR === 'true' &&
+        process.env.DISABLE_HMR !== 'true' &&
+        !process.env.CONTROL_PLANE_PORT;
+      const vite = await createViteServer({
+        server: {
+          middlewareMode: true,
+          hmr: enableHmr ? { server: httpServer } : false,
+          ...(enableHmr ? {} : { ws: false as const, watch: null }),
+        },
+        appType: 'spa',
+      });
+      app.use(vite.middlewares);
+    } catch (viteErr: any) {
+      const hasBuiltDist =
+        fsSync.existsSync(path.join(__dirname, 'dist', 'index.html')) ||
+        fsSync.existsSync(path.join(process.cwd(), 'dist', 'index.html'));
+      if (hasBuiltDist) {
+        console.warn(`[Server] Vite unavailable (${viteErr?.code || viteErr?.message}); serving built dist/ static assets.`);
+        serveStaticDist();
+      } else {
+        throw viteErr;
+      }
+    }
+  } else {
+    serveStaticDist();
   }
 
   const shutdown = () => {
