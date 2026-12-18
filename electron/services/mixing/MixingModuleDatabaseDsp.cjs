@@ -14,39 +14,40 @@ const MODULE_DATABASE_DSP = [
       targetLufs: -16.0,
       truePeak: -1.0,
       loudnessRange: 11.0,
-      maxGainDb: 12.0,
+      maxGainDb: 7.5,
+      pauseAttenDb: -12.0,
       dualMono: true
     },
     presets: [
       {
-        id: 'streaming_standard',
-        title: '📺 Онлайн-кинотеатры (EBU R128 -16 LUFS)',
-        description: 'Золотой стандарт громкости для сериалов и аниме (Кинопоиск, Crunchyroll)',
-        params: { mode: 'loudnorm', targetLufs: -16.0, truePeak: -1.0, loudnessRange: 11.0, maxGainDb: 12.0, dualMono: true }
+        id: 'gentle_norm',
+        title: '🍃 Бережный (до +4.5 дБ, -18 LUFS)',
+        description: 'Минимальный подъём, мягкое приглушение пауз (-8 дБ), широкая естественная динамика',
+        params: { mode: 'loudnorm', targetLufs: -18.0, truePeak: -1.5, loudnessRange: 13.0, maxGainDb: 4.5, pauseAttenDb: -8.0, frameLenMs: 250, gaussSize: 31, compress: 6.0, dualMono: true }
       },
       {
-        id: 'loud_web',
-        title: '📢 Плотный веб-релиз (YouTube / VK -14 LUFS)',
-        description: 'Повышенная громкость для прослушивания через динамики смартфонов и ноутбуков',
-        params: { mode: 'loudnorm', targetLufs: -14.0, truePeak: -0.8, loudnessRange: 9.0, maxGainDb: 15.0, dualMono: true }
+        id: 'standard_norm',
+        title: '⚖️ Стандарт (до +7.5 дБ, -16 LUFS)',
+        description: 'Сбалансированное выравнивание для сериалов и аниме без вытаскивания шума в паузах',
+        params: { mode: 'loudnorm', targetLufs: -16.0, truePeak: -1.0, loudnessRange: 11.0, maxGainDb: 7.5, pauseAttenDb: -12.0, frameLenMs: 200, gaussSize: 25, compress: 9.0, dualMono: true }
       },
       {
-        id: 'cinema_wide',
-        title: '🎭 Кинематографичный дубляж (Широкая динамика -18 LUFS)',
-        description: 'Максимум выразительности: шепот остается тихим, крики звучат масштабно',
-        params: { mode: 'loudnorm', targetLufs: -18.0, truePeak: -1.5, loudnessRange: 14.0, maxGainDb: 9.0, dualMono: true }
+        id: 'dense_norm',
+        title: '📢 Плотный (до +11 дБ, -14.5 LUFS)',
+        description: 'Уверенный баланс для веба и смартфонов с пороговой защитой тишины и дыхания (-16 дБ)',
+        params: { mode: 'loudnorm', targetLufs: -14.5, truePeak: -1.0, loudnessRange: 9.0, maxGainDb: 11.0, pauseAttenDb: -16.0, frameLenMs: 160, gaussSize: 21, compress: 12.0, dualMono: true }
       },
       {
         id: 'dyn_leveler',
-        title: '🌊 Динамический левелер (DynAudNorm для скачков громкости)',
-        description: 'Автоматически подтягивает слишком тихие фразы и сглаживает пики',
-        params: { mode: 'dynaudnorm', targetLufs: -15.0, truePeak: -1.0, loudnessRange: 10.0, maxGainDb: 16.0, dualMono: true }
+        title: '🌊 Пофразовый левелер — Стандарт (защита пауз, до +7.5 дБ)',
+        description: 'Подтягивает тихие речевые фразы, мягко приглушает паузы и дыхание перед входом фраз',
+        params: { mode: 'dynaudnorm', targetLufs: -16.0, targetLevelDb: -17.5, truePeak: -1.0, loudnessRange: 11.0, maxGainDb: 7.5, pauseAttenDb: -12.0, frameLenMs: 200, gaussSize: 25, compress: 9.0, dualMono: true }
       },
       {
         id: 'pyloudnorm_ebu23',
-        title: '📊 EBU R128 pyloudnorm (-23 LUFS)',
-        description: 'Прецизионный открытый алгоритм pyloudnorm для эталонного ТВ/кино баланса',
-        params: { mode: 'pyloudnorm', targetLufs: -23.0, truePeak: -1.0, loudnessRange: 11.0, maxGainDb: 12.0, dualMono: true }
+        title: '📊 EBU R128 pyloudnorm (-23 LUFS, до +7.5 дБ)',
+        description: 'Линейная нормализация pyloudnorm с ограничением максимального усиления',
+        params: { mode: 'pyloudnorm', targetLufs: -23.0, truePeak: -1.0, loudnessRange: 11.0, maxGainDb: 7.5, dualMono: true }
       }
     ]
   },
@@ -55,31 +56,38 @@ const MODULE_DATABASE_DSP = [
     category: 'loudness',
     defaultPrefix: 'ebunorm_',
     title: 'EBU R128 Автобаланс Громкости (pyloudnorm)',
-    description: 'Прецизионная поканальная и мастер-нормализация интегрированной громкости по стандарту EBU R128 (-23 LUFS / -16 LUFS) с True Peak лимитированием через pyloudnorm.',
+    description: 'Прецизионная поканальная и мастер-нормализация интегрированной громкости по стандарту EBU R128 (-23 LUFS / -16 LUFS) с ограничением максимального усиления и True Peak лимитированием через pyloudnorm.',
     icon: 'BarChart2',
     defaultParams: {
       targetLufs: -23.0,
       truePeak: -1.0,
+      maxGainDb: 7.5,
       modeType: 'track'
     },
     presets: [
       {
-        id: 'tv_broadcast_23lufs',
-        title: '📺 ТВ / Кино вещание (EBU R128 -23 LUFS)',
-        description: 'Классический евростандарт EBU R128 (-23.0 LUFS, -1.0 dBTP)',
-        params: { targetLufs: -23.0, truePeak: -1.0, modeType: 'track' }
+        id: 'pyln_gentle',
+        title: '🍃 Бережный (-23 LUFS, до +4.5 дБ)',
+        description: 'Евростандарт EBU R128 с жёсткой защитой тихих участков от подъёма шума',
+        params: { targetLufs: -23.0, truePeak: -1.5, maxGainDb: 4.5, modeType: 'track' }
       },
       {
-        id: 'web_youtube_16lufs',
-        title: '🌐 Web / YouTube (-16 LUFS)',
-        description: 'Стандарт для онлайн-платформ и аниме-стриминга (-16.0 LUFS, -1.0 dBTP)',
-        params: { targetLufs: -16.0, truePeak: -1.0, modeType: 'track' }
+        id: 'pyln_standard',
+        title: '⚖️ Стандарт (-16 LUFS, до +7.5 дБ)',
+        description: 'Баланс для онлайн-платформ и аниме-стриминга без перегрузки шума',
+        params: { targetLufs: -16.0, truePeak: -1.0, maxGainDb: 7.5, modeType: 'track' }
+      },
+      {
+        id: 'pyln_dense',
+        title: '📢 Плотный (-14.5 LUFS, до +11 дБ)',
+        description: 'Повышенная громкость с ограничением максимального усиления +11 дБ',
+        params: { targetLufs: -14.5, truePeak: -1.0, maxGainDb: 11.0, modeType: 'track' }
       },
       {
         id: 'master_bus_23lufs',
         title: '🎛️ Финальный Мастер (-23 LUFS Master)',
         description: 'Мастер-баланс суммарного микса с ограничением True Peak',
-        params: { targetLufs: -23.0, truePeak: -1.0, modeType: 'master' }
+        params: { targetLufs: -23.0, truePeak: -1.0, maxGainDb: 6.0, modeType: 'master' }
       }
     ]
   },
@@ -504,7 +512,7 @@ const MODULE_DATABASE_DSP = [
     icon: 'Activity',
     defaultParams: {
       targetPeakDb: -6.0,
-      maxBoostDb: 36.0,
+      maxBoostDb: 9.0,
       manualGainDb: 0.0,
       autoHeadroom: true,
       lookaheadMs: 3.0,
@@ -512,10 +520,22 @@ const MODULE_DATABASE_DSP = [
     },
     presets: [
       {
+        id: 'headroom_gentle',
+        title: '🍃 Бережный (до +4.5 дБ, -6 dBFS Peak)',
+        description: 'Минимальный безопасный подъём с честным лимитером (level=disabled)',
+        params: { targetPeakDb: -6.0, maxBoostDb: 4.5, manualGainDb: 0.0, autoHeadroom: true, lookaheadMs: 3.0, mixPercent: 100 }
+      },
+      {
         id: 'safe_boost',
-        title: '🎯 Авто-подгонка к -6 dBFS Peak',
-        description: 'Оптимальный запас по громкости для последующей студийной обработки',
-        params: { targetPeakDb: -6.0, maxBoostDb: 30.0, manualGainDb: 0.0, autoHeadroom: true, lookaheadMs: 3.0, mixPercent: 100 }
+        title: '⚖️ Стандарт (до +7.5 дБ, -6 dBFS Peak)',
+        description: 'Оптимальный запас по громкости без разгона шума',
+        params: { targetPeakDb: -6.0, maxBoostDb: 7.5, manualGainDb: 0.0, autoHeadroom: true, lookaheadMs: 3.0, mixPercent: 100 }
+      },
+      {
+        id: 'headroom_dense',
+        title: '📢 Плотный (до +11 дБ, -3 dBFS Peak)',
+        description: 'Заметный подъём тихих записей с жёсткой True-Peak защитой',
+        params: { targetPeakDb: -3.0, maxBoostDb: 11.0, manualGainDb: 0.0, autoHeadroom: true, lookaheadMs: 4.0, mixPercent: 100 }
       }
     ]
   },
@@ -524,23 +544,38 @@ const MODULE_DATABASE_DSP = [
     category: 'dynamics',
     defaultPrefix: 'leveler_',
     title: 'Двухступенчатый выравниватель речи (Speech Leveler Pro)',
-    description: 'Плавный RMS авто-фейдер пауз и быстрый soft-knee лимитер всплесков для идеально ровного диалога.',
+    description: 'Выравнивает громкость только на речевых участках с мягким приглушением пауз и дыхания, линейным контролем dynaudnorm и True-Peak лимитером без автоподъёма.',
     icon: 'Sliders',
     defaultParams: {
-      targetLevelDb: -18.0,
-      levelingSpeedMs: 300.0,
-      maxBoostDb: 12.0,
-      maxCutDb: -18.0,
-      silenceGateDb: -45.0,
-      peakCeilingDb: -2.0,
+      targetLevelDb: -17.5,
+      levelingSpeedMs: 200.0,
+      gaussSize: 25,
+      compress: 9.0,
+      maxBoostDb: 7.5,
+      maxCutDb: -15.0,
+      pauseAttenDb: -12.0,
+      silenceGateDb: -43.0,
+      peakCeilingDb: -1.0,
       mixPercent: 100
     },
     presets: [
       {
+        id: 'leveler_gentle',
+        title: '🍃 Бережный (до +4.5 дБ, паузы -8 дБ)',
+        description: 'Сохраняет живую динамику и дыхание актёров, не трогает паузы',
+        params: { targetLevelDb: -19.0, levelingSpeedMs: 250.0, gaussSize: 31, compress: 6.0, maxBoostDb: 4.5, maxCutDb: -12.0, pauseAttenDb: -8.0, silenceGateDb: -46.0, peakCeilingDb: -1.5, mixPercent: 100 }
+      },
+      {
         id: 'dialog_level',
-        title: '🎙 Студийный диалоговый левелер',
-        description: 'Выравнивает разницу между шепотом и криком в репликах',
-        params: { targetLevelDb: -18.0, levelingSpeedMs: 300.0, maxBoostDb: 12.0, maxCutDb: -18.0, silenceGateDb: -45.0, peakCeilingDb: -2.0, mixPercent: 100 }
+        title: '⚖️ Стандарт (до +7.5 дБ, паузы -12 дБ)',
+        description: 'Ровный студийный диалог без шумовых всплесков перед фразами',
+        params: { targetLevelDb: -17.5, levelingSpeedMs: 200.0, gaussSize: 25, compress: 9.0, maxBoostDb: 7.5, maxCutDb: -15.0, pauseAttenDb: -12.0, silenceGateDb: -43.0, peakCeilingDb: -1.0, mixPercent: 100 }
+      },
+      {
+        id: 'leveler_dense',
+        title: '📢 Плотный (до +11 дБ, паузы -16 дБ)',
+        description: 'Усиленное выравнивание тихих и громких фраз с защитой от шума',
+        params: { targetLevelDb: -16.0, levelingSpeedMs: 160.0, gaussSize: 21, compress: 12.0, maxBoostDb: 11.0, maxCutDb: -18.0, pauseAttenDb: -16.0, silenceGateDb: -40.0, peakCeilingDb: -1.0, mixPercent: 100 }
       }
     ]
   },
@@ -1008,20 +1043,33 @@ const MODULE_DATABASE_DSP = [
     defaultParams: {
       targetLufs: -16.0,
       truePeak: -1.0,
-      lra: 11.0
+      lra: 11.0,
+      maxGainDb: 7.5
     },
     presets: [
       {
+        id: 'ff_lufs_gentle',
+        title: '🍃 Бережный (-18 LUFS, до +4.5 дБ)',
+        description: 'Двухпроходный EBU R128 с сохранением динамики',
+        params: { targetLufs: -18.0, truePeak: -1.5, lra: 13.0, maxGainDb: 4.5 }
+      },
+      {
         id: 'ff_lufs_16',
-        title: '📺 Стриминг и Аниме (-16 LUFS / -1 dBTP)',
-        description: 'Стандарт громкости для онлайн-платформ и видеоплееров',
-        params: { targetLufs: -16.0, truePeak: -1.0, lra: 11.0 }
+        title: '⚖️ Стандарт (-16 LUFS, до +7.5 дБ)',
+        description: 'Двухпроходный стандарт для онлайн-платформ и аниме',
+        params: { targetLufs: -16.0, truePeak: -1.0, lra: 11.0, maxGainDb: 7.5 }
+      },
+      {
+        id: 'ff_lufs_dense',
+        title: '📢 Плотный (-14.5 LUFS, до +11 дБ)',
+        description: 'Плотный веб-баланс с защитой True Peak (level=disabled)',
+        params: { targetLufs: -14.5, truePeak: -1.0, lra: 9.0, maxGainDb: 11.0 }
       },
       {
         id: 'ff_lufs_23',
         title: '📻 ТВ Бродкаст EBU R128 (-23 LUFS / -1 dBTP)',
         description: 'Строгий телевизионный стандарт EBU R128',
-        params: { targetLufs: -23.0, truePeak: -1.0, lra: 11.0 }
+        params: { targetLufs: -23.0, truePeak: -1.0, lra: 11.0, maxGainDb: 7.5 }
       }
     ]
   },

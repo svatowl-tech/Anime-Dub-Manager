@@ -996,7 +996,7 @@ async function transferAudioPhrase(sourcePath, targetPath, startSec, endSec, opt
     const filterComplex = [
       `[0:a]aresample=48000:async=1,aformat=sample_fmts=s16:channel_layouts=stereo[target_base]`,
       `[1:a]aresample=48000:async=1,aformat=sample_fmts=s16:channel_layouts=stereo,adelay=${delayMs}|${delayMs}[phrase_delayed]`,
-      `[target_base][phrase_delayed]amix=inputs=2:duration=first:dropout_transition=0:weights='1 1',alimiter=limit=-0.5dB:attack=2:release=35:level=true[out]`
+      `[target_base][phrase_delayed]amix=inputs=2:duration=first:dropout_transition=0:weights='1 1':normalize=0,alimiter=limit=-0.5dB:attack=3:release=55:level=disabled[out]`
     ].join(';');
 
     const cmd = ffmpeg()
@@ -1297,7 +1297,7 @@ async function applyFixesToOriginalAudio(originalPath, fixPath, outputPath, opti
   const filterComplex = [
     `[0:a]aresample=48000:async=1,aformat=sample_fmts=s16:channel_layouts=stereo,${origMuteFilter}[orig_muted]`,
     `[1:a]${fixInputFilter}[fix_ready]`,
-    `[orig_muted][fix_ready]amix=inputs=2:duration=first:dropout_transition=0:weights='1 1',alimiter=limit=0.95:attack=5:release=50[out]`
+    `[orig_muted][fix_ready]amix=inputs=2:duration=first:dropout_transition=0:weights='1 1':normalize=0,alimiter=limit=-0.5dB:attack=4:release=60:level=disabled[out]`
   ].join(';');
 
   const tempOut = path.join(path.dirname(outputPath), `temp_auto_fix_${Date.now()}_${Math.random().toString(36).slice(2, 7)}${ext}`);

@@ -13,6 +13,7 @@ const AudioAnalysisService = require("../AudioAnalysisService.cjs");
 const { trackProcess, killAllActiveProcesses } = require("../../lib/ProcessTracker.cjs");
 const { sanitizeProjectTitle, sanitizePath } = require("../../lib/pathSanitizer.cjs");
 const { MODULE_DATABASE, createDefaultPipeline } = require("./MixingModuleDatabase.cjs");
+const SafeLoudnessDsp = require("./SafeLoudnessDsp.cjs");
 
 class MixingVocalDspExecutors {
   /**
@@ -175,7 +176,14 @@ class MixingVocalDspExecutors {
 
       logFn(`[${i+1}/${inputFiles.length}] Обработка гейта для «${nick}»...`);
 
-      const filter = `agate=threshold=${thresholdDb}dB:range=${rangeDb}dB:attack=${attackMs}:release=${releaseMs}:detection=${detectionMode}`;
+      const filter = SafeLoudnessDsp.buildSafeSoftPauseGateFilter({
+        thresholdDb,
+        rangeDb: Math.max(-36, Math.min(-3, rangeDb > 0 ? -rangeDb : rangeDb)),
+        attackMs: Math.max(8, attackMs),
+        releaseMs: Math.max(120, releaseMs),
+        knee: 3.5,
+        detection: detectionMode,
+      });
 
       const cmd = ffmpeg(track.path)
         .audioFilters(filter)
@@ -265,6 +273,7 @@ class MixingVocalDspExecutors {
           targetLufs: trackTargetLufs,
           truePeak,
           modeType: 'track',
+          maxGainDb: SafeLoudnessDsp.clampMaxGainDb(maxGainDb),
           onProgress: (p) => {
             if (onProgress && p && typeof p.percent === 'number') {
               const current = trackStartPct + Math.round((p.percent / 100) * (trackEndPct - trackStartPct));
@@ -281,13 +290,54 @@ class MixingVocalDspExecutors {
         continue;
       }
 
+      const safeMaxGainDb = SafeLoudnessDsp.clampMaxGainDb(maxGainDb);
+      if (maxGainDb > safeMaxGainDb) {
+        logFn(`[Защита от шума] «${nick}»: maxGainDb=${maxGainDb} дБ ограничен до безопасных +${safeMaxGainDb.toFixed(1)} дБ`, 'warn');
+      }
+
       let filter = '';
       if (mode === 'dynaudnorm') {
-        const preGain = Math.max(-12, Math.min(maxGainDb, trackTargetLufs - (measuredI !== -24 ? measuredI : rms)));
-        filter = `volume=${preGain.toFixed(1)}dB,dynaudnorm=f=180:g=15:p=0.92:m=${maxGainDb}:s=12,alimiter=limit=${truePeak}dB:attack=1:release=40:level=true`;
+        const built = SafeLoudnessDsp.buildSafePhraseLevelerFilter({
+          stats,
+          targetLevelDb: Number(params.targetLevelDb ?? trackTargetLufs - 1.5),
+          maxBoostDb: safeMaxGainDb,
+          maxCutDb: Number(params.maxCutDb ?? -15.0),
+          frameLenMs: Number(params.frameLenMs ?? 200),
+          gaussSize: Number(params.gaussSize ?? 25),
+          compress: Number(params.compress ?? 9.0),
+          silenceGateDb: params.silenceGateDb,
+          pauseAttenDb: Number(params.pauseAttenDb ?? -12.0),
+          peakCeilingDb: truePeak,
+          attackMs: Number(params.attackMs ?? 15),
+          releaseMs: Number(params.releaseMs ?? 240),
+          knee: Number(params.knee ?? 3.5),
+          allowPreGain: true,
+        });
+        filter = built.filter;
+        logFn(`[Безопасный левелер] «${nick}»: режим ${built.meta.engine}, гейт пауз ${built.meta.gateThresholdDb} дБ (${built.meta.pauseAttenDb} дБ), макс. подъём +${built.meta.dynMaxGainDb} дБ, потолок ${built.meta.peakCeilingDb} dBTP (level=disabled)`);
       } else {
-        // Two-pass measured EBU R128 with intelligent pre-gain for weak mics
-        filter = `loudnorm=I=${trackTargetLufs}:TP=${truePeak}:LRA=${lra}:measured_I=${measuredI}:measured_TP=${measuredTp}:measured_LRA=${measuredLra}:measured_thresh=${measuredThresh}:linear=true:dual_mono=${dualMono ? 'true' : 'false'},alimiter=limit=${truePeak}dB:attack=1:release=40:level=true`;
+        // True two-pass measured EBU R128 linear normalization with strict maxGainDb cap and level=disabled limiter
+        const measureRes = await SafeLoudnessDsp.measureLoudnessTwoPass(track.path, {
+          targetLufs: trackTargetLufs,
+          truePeak,
+          lra,
+          dualMono,
+        });
+        const measured = measureRes.ok ? measureRes.measured : stats;
+        const built = SafeLoudnessDsp.buildSafeLoudnormFilter({
+          targetLufs: trackTargetLufs,
+          truePeak,
+          lra,
+          measured,
+          maxGainDb: safeMaxGainDb,
+          dualMono,
+        });
+        filter = built.filter;
+        if (built.skipped) {
+          logFn(`[Защита от шума] «${nick}»: ${built.reason === 'silent_track' ? 'дорожка слишком тихая/пустая' : 'нет точного замера'} — усиление пропущено, применён только True Peak лимитер.`);
+        } else {
+          logFn(`[2-pass EBU R128] «${nick}»: measured ${Number(measured.input_i ?? measured.integratedLufsDb).toFixed(1)} LUFS → target ${built.cappedTargetLufs} LUFS (${built.appliedGainDb >= 0 ? '+' : ''}${built.appliedGainDb} дБ, ${built.reason}, level=disabled)`);
+        }
       }
 
       const cmd = ffmpeg(track.path)
@@ -342,12 +392,14 @@ class MixingVocalDspExecutors {
 
       logFn(`[${i + 1}/${inputFiles.length}] EBU R128 pyloudnorm обработка «${nick}» -> ${outName}`);
 
+      const safeMaxGainDb = SafeLoudnessDsp.clampMaxGainDb(params.maxGainDb ?? 10.0);
       await AudioNeuralService.loudnessNorm({
         inputPath: file.path,
         outputPath: outPath,
         targetLufs,
         truePeak,
         modeType,
+        maxGainDb: safeMaxGainDb,
         onProgress: (p) => {
           if (onProgress && p && typeof p.percent === 'number') {
             const current = Math.round((i / inputFiles.length) * 100 + (p.percent / inputFiles.length));
@@ -393,7 +445,25 @@ class MixingVocalDspExecutors {
       const outName = this._resolveTrackOutName(file, inputFiles, i, prefix);
       const outPath = path.join(stepFolder, outName);
 
-      const filter = `loudnorm=I=${targetLufs}:TP=${truePeak}:LRA=${lra}:linear=true,alimiter=limit=${truePeak}dB:attack=1:release=40:level=true`;
+      const safeMaxGainDb = SafeLoudnessDsp.clampMaxGainDb(params.maxGainDb ?? 9.0);
+      const measureRes = await SafeLoudnessDsp.measureLoudnessTwoPass(file.path, {
+        targetLufs,
+        truePeak,
+        lra,
+      });
+      const built = SafeLoudnessDsp.buildSafeLoudnormFilter({
+        targetLufs,
+        truePeak,
+        lra,
+        measured: measureRes.ok ? measureRes.measured : null,
+        maxGainDb: safeMaxGainDb,
+      });
+      if (built.skipped) {
+        logFn(`[FFmpeg Loudnorm] «${nick}»: ${built.reason === 'silent_track' ? 'сигнал слишком тихий' : 'не удалось замерить'} — оставляем только True Peak лимитер без помпы.`);
+      } else {
+        logFn(`[FFmpeg Loudnorm] «${nick}»: 2-pass target ${built.cappedTargetLufs} LUFS (${built.appliedGainDb >= 0 ? '+' : ''}${built.appliedGainDb} дБ, level=disabled)`);
+      }
+      const filter = built.filter;
       const cmd = ffmpeg(file.path)
         .audioFilters(filter)
         .audioCodec('pcm_s16le')
@@ -494,10 +564,8 @@ class MixingVocalDspExecutors {
 
       // Cascaded LR4 highpass (poles=2 twice) + dynamic sub-frequency compressor & notch + dry/wet mix
       const compRatio = Math.max(2, Math.min(20, Math.round(Math.abs(depthDb) / 3)));
-      const coreFilter = `highpass=f=45:p=2,highpass=f=45:p=2,equalizer=f=${freqLimit}:t=q:w=1.5:g=${depthDb.toFixed(1)},acompressor=threshold=${thresholdDb}dB:ratio=${compRatio}:attack=2:release=${recoveryMs}:knee=3dB,alimiter=limit=-0.5dB`;
-      const filter = wetDry < 0.999
-        ? `asplit[orig][tofilt];[tofilt]${coreFilter}[filt];[orig]volume=${(1.0 - wetDry).toFixed(2)}[dry];[filt]volume=${wetDry.toFixed(2)}[wet];[dry][wet]amix=inputs=2:duration=first:dropout_transition=0`
-        : coreFilter;
+      const coreFilter = `highpass=f=45:p=2,highpass=f=45:p=2,equalizer=f=${freqLimit}:t=q:w=1.5:g=${depthDb.toFixed(1)},acompressor=threshold=${thresholdDb}dB:ratio=${compRatio}:attack=2:release=${recoveryMs}:knee=3dB,${SafeLoudnessDsp.buildSafeLimiterFilter({ limitDb: -0.5, attackMs: 3, releaseMs: 60 })}`;
+      const filter = SafeLoudnessDsp.buildSafeDryWetMixFilter({ coreFilter, mixRatio: wetDry });
 
       const cmd = ffmpeg(track.path)
         .audioFilters(filter)
@@ -552,10 +620,8 @@ class MixingVocalDspExecutors {
       const exciterAmount = (presenceClarity * 4.0).toFixed(1);
       const drive = (1.0 + tapeDensity * 1.5).toFixed(2);
 
-      const coreFilter = `equalizer=f=200:t=q:w=1.2:g=${bodyGain},aexciter=level_in=1:level_out=1:amount=${exciterAmount}:drive=${drive}:freq=3800,alimiter=limit=-0.5dB`;
-      const filter = mixRatio < 0.999
-        ? `asplit[orig][tofilt];[tofilt]${coreFilter}[filt];[orig]volume=${(1.0 - mixRatio).toFixed(2)}[dry];[filt]volume=${mixRatio.toFixed(2)}[wet];[dry][wet]amix=inputs=2:duration=first:dropout_transition=0`
-        : coreFilter;
+      const coreFilter = `equalizer=f=200:t=q:w=1.2:g=${bodyGain},aexciter=level_in=1:level_out=1:amount=${exciterAmount}:drive=${drive}:freq=3800,${SafeLoudnessDsp.buildSafeLimiterFilter({ limitDb: -0.5, attackMs: 3, releaseMs: 60 })}`;
+      const filter = SafeLoudnessDsp.buildSafeDryWetMixFilter({ coreFilter, mixRatio });
 
       const cmd = ffmpeg(track.path)
         .audioFilters(filter)
@@ -609,10 +675,8 @@ class MixingVocalDspExecutors {
       const noiseRed = Math.min(25, Math.abs(reductionDb) * 1.5).toFixed(1);
       const boxCut = (-1.5 - (decayTimeEstMs / 600.0)).toFixed(1);
       const clarityBoost = ((clarity / 100.0) * 2.5).toFixed(1);
-      const coreFilter = `afftdn=nf=-30:nr=${noiseRed}:nt=w,agate=threshold=-44dB:range=-14dB:attack=8:release=${Math.round(decayTimeEstMs * 0.45)},equalizer=f=480:t=q:w=1.5:g=${boxCut},equalizer=f=3200:t=q:w=1.3:g=${clarityBoost},alimiter=limit=-0.5dB`;
-      const filter = mixRatio < 0.999
-        ? `asplit[orig][tofilt];[tofilt]${coreFilter}[filt];[orig]volume=${(1.0 - mixRatio).toFixed(2)}[dry];[filt]volume=${mixRatio.toFixed(2)}[wet];[dry][wet]amix=inputs=2:duration=first:dropout_transition=0`
-        : coreFilter;
+      const coreFilter = `afftdn=nf=-30:nr=${noiseRed}:nt=w,${SafeLoudnessDsp.buildSafeSoftPauseGateFilter({ thresholdDb: -44.0, rangeDb: -12.0, attackMs: 12, releaseMs: Math.max(120, Math.round(decayTimeEstMs * 0.45)), knee: 3.5, detection: 'rms' })},equalizer=f=480:t=q:w=1.5:g=${boxCut},equalizer=f=3200:t=q:w=1.3:g=${clarityBoost},${SafeLoudnessDsp.buildSafeLimiterFilter({ limitDb: -0.5, attackMs: 3, releaseMs: 60 })}`;
+      const filter = SafeLoudnessDsp.buildSafeDryWetMixFilter({ coreFilter, mixRatio });
 
       const cmd = ffmpeg(track.path)
         .audioFilters(filter)
@@ -667,15 +731,18 @@ class MixingVocalDspExecutors {
 
       const stats = trackAnalysis[track.path] || trackAnalysis[track.name] || {};
       const currentPeak = typeof stats.peakDb === 'number' ? stats.peakDb : -6.0;
-      const neededHeadroom = autoHeadroom ? Math.max(0, targetPeakDb - currentPeak) : 0;
-      const totalGain = Math.min(maxBoostDb, Math.max(-24, neededHeadroom + manualGainDb + (autoHeadroom ? 3.0 : 0.0))).toFixed(1);
+      const safeMaxBoost = SafeLoudnessDsp.clampMaxGainDb(maxBoostDb, 14.0);
+      const isSilent = !Number.isFinite(stats.peakDb) || stats.peakDb <= SafeLoudnessDsp.SILENT_TRACK_LUFS;
+      const neededHeadroom = autoHeadroom && !isSilent ? Math.max(0, targetPeakDb - currentPeak) : 0;
+      const totalGainNum = isSilent
+        ? 0.0
+        : SafeLoudnessDsp.clamp(neededHeadroom + manualGainDb, -24.0, safeMaxBoost, 0.0);
+      const totalGain = totalGainNum.toFixed(1);
 
-      logFn(`[${i+1}/${inputFiles.length}] Headroom Recovery для «${nick}» (Текущий пик: ${currentPeak} dB, Подъем: +${totalGain} dB)...`);
+      logFn(`[${i+1}/${inputFiles.length}] Headroom Recovery для «${nick}» (Текущий пик: ${currentPeak} dB, Подъем: ${totalGainNum >= 0 ? '+' : ''}${totalGain} dB, лимит ${targetPeakDb} dBFS, level=disabled)...`);
 
-      const coreFilter = `volume=${totalGain}dB,alimiter=limit=${targetPeakDb}dB:attack=${lookaheadMs}:release=50:level=true`;
-      const filter = mixRatio < 0.999
-        ? `asplit[orig][tofilt];[tofilt]${coreFilter}[filt];[orig]volume=${(1.0 - mixRatio).toFixed(2)}[dry];[filt]volume=${mixRatio.toFixed(2)}[wet];[dry][wet]amix=inputs=2:duration=first:dropout_transition=0`
-        : coreFilter;
+      const coreFilter = `volume=${totalGain}dB,${SafeLoudnessDsp.buildSafeLimiterFilter({ limitDb: targetPeakDb, attackMs: Math.max(2, lookaheadMs), releaseMs: 60 })}`;
+      const filter = SafeLoudnessDsp.buildSafeDryWetMixFilter({ coreFilter, mixRatio });
 
       const cmd = ffmpeg(track.path)
         .audioFilters(filter)
@@ -731,15 +798,28 @@ class MixingVocalDspExecutors {
 
       const stats = trackAnalysis[track.path] || trackAnalysis[track.name] || {};
       const currentRms = typeof stats.speechRmsDb === 'number' ? stats.speechRmsDb : -24.0;
-      const minAllowedDelta = -Math.abs(maxCutDb);
-      const gainDelta = Math.max(minAllowedDelta, Math.min(maxBoostDb, targetLevelDb - currentRms));
+      const safeMaxBoost = SafeLoudnessDsp.clampMaxGainDb(maxBoostDb);
+      const built = SafeLoudnessDsp.buildSafePhraseLevelerFilter({
+        stats,
+        targetLevelDb,
+        maxBoostDb: safeMaxBoost,
+        maxCutDb,
+        frameLenMs: levelingSpeedMs,
+        gaussSize: Number(params.gaussSize ?? 25),
+        compress: Number(params.compress ?? 9.0),
+        silenceGateDb,
+        pauseAttenDb: Number(params.pauseAttenDb ?? -12.0),
+        peakCeilingDb,
+        attackMs: Number(params.attackMs ?? 15),
+        releaseMs: Number(params.releaseMs ?? 240),
+        knee: Number(params.knee ?? 3.5),
+        mixRatio,
+        allowPreGain: true,
+      });
 
-      logFn(`[${i+1}/${inputFiles.length}] Speech Leveler для «${nick}» (RMS: ${currentRms} dB -> пред-усиление: ${gainDelta >= 0 ? '+' : ''}${gainDelta.toFixed(1)} dB, окно: ${levelingSpeedMs} ms)...`);
+      logFn(`[${i+1}/${inputFiles.length}] Speech Leveler «${nick}»: RMS ${currentRms} dB, режим ${built.meta.engine}, гейт ${built.meta.gateThresholdDb} дБ (${built.meta.pauseAttenDb} дБ), макс. подъём +${built.meta.dynMaxGainDb} дБ, потолок ${built.meta.peakCeilingDb} dBFS (level=disabled)`);
 
-      const coreFilter = `agate=threshold=${silenceGateDb}dB:range=-24dB:attack=10:release=180,volume=${gainDelta.toFixed(1)}dB,dynaudnorm=f=${Math.round(levelingSpeedMs)}:g=15:p=0.92:m=${maxBoostDb}:s=12,alimiter=limit=${peakCeilingDb}dB:attack=1:release=45:level=true`;
-      const filter = mixRatio < 0.999
-        ? `asplit[orig][tofilt];[tofilt]${coreFilter}[filt];[orig]volume=${(1.0 - mixRatio).toFixed(2)}[dry];[filt]volume=${mixRatio.toFixed(2)}[wet];[dry][wet]amix=inputs=2:duration=first:dropout_transition=0`
-        : coreFilter;
+      const filter = built.filter;
 
       const cmd = ffmpeg(track.path)
         .audioFilters(filter)
@@ -920,11 +1000,11 @@ class MixingVocalDspExecutors {
       if (deessAmount > 0.05) {
         filterParts.push(`equalizer=f=${deessFreq}:t=q:w=2.2:g=${(-deessAmount * 7).toFixed(1)}`);
       }
-      filterParts.push(`acompressor=threshold=${compThresh}dB:ratio=${compRatio}:attack=${compAttack}:release=${compRelease}:knee=3dB:makeup=1.5dB`);
+      filterParts.push(`acompressor=threshold=${compThresh}dB:ratio=${compRatio}:attack=${compAttack}:release=${compRelease}:knee=3dB:makeup=1dB`);
       if (reverbWet > 0.01) {
         filterParts.push(`aecho=0.8:0.6:40|70:${(reverbWet * 3).toFixed(2)}|${(reverbWet * 2).toFixed(2)}`);
       }
-      filterParts.push(`alimiter=limit=${limiterThresh}dB:attack=1:release=40:level=true`);
+      filterParts.push(SafeLoudnessDsp.buildSafeLimiterFilter({ limitDb: limiterThresh, attackMs: 3, releaseMs: 60 }));
 
       const cmd = ffmpeg(track.path)
         .audioFilters(filterParts.join(','))
@@ -1048,7 +1128,7 @@ class MixingVocalDspExecutors {
         const drive = (1.0 + density * 1.2).toFixed(2);
         filterParts.push(`aexciter=level_in=1:level_out=1:amount=${(density * 2.0).toFixed(1)}:drive=${drive}:freq=3500`);
       }
-      filterParts.push('alimiter=limit=-0.5dB');
+      filterParts.push(SafeLoudnessDsp.buildSafeLimiterFilter({ limitDb: -0.5, attackMs: 3, releaseMs: 60 }));
 
       const cmd = ffmpeg(track.path)
         .audioFilters(filterParts.join(','))
@@ -1113,17 +1193,28 @@ class MixingVocalDspExecutors {
         const tr = inputFiles[i];
         const st = trackAnalysis[tr.path] || trackAnalysis[tr.name] || {};
         const rms = typeof st.speechRmsDb === 'number' ? st.speechRmsDb : -24.0;
-        // Equalize energy into the glue compressor bus at nominal -20 dB RMS
-        const balGain = Math.max(-14, Math.min(18, -20.0 - rms));
+        const isSilentTrack = !Number.isFinite(rms) || rms <= SafeLoudnessDsp.SILENT_TRACK_LUFS;
+        // Equalize energy into the glue compressor bus conservatively to avoid boosting room noise
+        const balGain = isSilentTrack ? 0.0 : SafeLoudnessDsp.clamp(-20.0 - rms, -12.0, 9.0, 0.0);
         const roleVolPct = this._resolveTrackVolumePercent(tr, timingMeta);
         const userVolGainDb = roleVolPct !== 100 ? (20 * Math.log10(Math.max(10, roleVolPct) / 100)) : 0;
-        const totalGain = Math.max(-24, Math.min(24, balGain + userVolGainDb));
-        filterParts.push(`[${i}:a]volume=${totalGain.toFixed(1)}dB[bal_${i}]`);
+        const totalGain = SafeLoudnessDsp.clamp(balGain + userVolGainDb, -18.0, 12.0, 0.0);
+        const gatePart = `${SafeLoudnessDsp.buildSafeSoftPauseGateFilter({
+          thresholdDb: SafeLoudnessDsp.computeSafeGateThresholdDb(st, { fallbackDb: -44.0 }),
+          rangeDb: -10.0,
+          attackMs: 15,
+          releaseMs: 240,
+          knee: 3.5,
+          detection: 'rms',
+        })},`;
+        filterParts.push(`[${i}:a]${gatePart}volume=${totalGain.toFixed(1)}dB[bal_${i}]`);
         mixInputs.push(`[bal_${i}]`);
         logFn(`  • Дорожка «${tr.dubberNick || tr.name}» (RMS ${rms} dB, громкость роли ${roleVolPct}%) -> пред-баланс шины: ${totalGain >= 0 ? '+' : ''}${totalGain.toFixed(1)} dB`, 'debug');
       }
+      const safeMakeupDb = SafeLoudnessDsp.clamp(makeupDb, 0.0, 3.0, 1.0);
+      const busLimiter = SafeLoudnessDsp.buildSafeLimiterFilter({ limitDb: peakLimitDb, attackMs: 4, releaseMs: 60 });
       filterParts.push(`${mixInputs.join('')}amix=inputs=${n}:dropout_transition=0:normalize=0[mixed]`);
-      filterParts.push(`[mixed]acompressor=threshold=${thresholdDb}dB:ratio=${ratio}:attack=${attackMs}:release=${releaseMs}:knee=${kneeDb}dB:makeup=${makeupDb}dB,alimiter=limit=${peakLimitDb}dB:attack=2:release=40:level=true[out]`);
+      filterParts.push(`[mixed]acompressor=threshold=${thresholdDb}dB:ratio=${ratio}:attack=${attackMs}:release=${releaseMs}:knee=${kneeDb}dB:makeup=${safeMakeupDb.toFixed(1)}dB,${busLimiter}[out]`);
       filter = filterParts.join(';');
 
       command.complexFilter(filter, ['out']);
@@ -1131,7 +1222,9 @@ class MixingVocalDspExecutors {
       const roleVolPct = this._resolveTrackVolumePercent(inputFiles[0], timingMeta);
       const userVolGainDb = roleVolPct !== 100 ? (20 * Math.log10(Math.max(10, roleVolPct) / 100)) : 0;
       const volFilter = userVolGainDb !== 0 ? `volume=${userVolGainDb.toFixed(1)}dB,` : '';
-      filter = `${volFilter}acompressor=threshold=${thresholdDb}dB:ratio=${ratio}:attack=${attackMs}:release=${releaseMs}:knee=${kneeDb}dB:makeup=${makeupDb}dB,alimiter=limit=${peakLimitDb}dB:attack=2:release=40:level=true`;
+      const safeMakeupDb = SafeLoudnessDsp.clamp(makeupDb, 0.0, 3.0, 1.0);
+      const busLimiter = SafeLoudnessDsp.buildSafeLimiterFilter({ limitDb: peakLimitDb, attackMs: 4, releaseMs: 60 });
+      filter = `${volFilter}acompressor=threshold=${thresholdDb}dB:ratio=${ratio}:attack=${attackMs}:release=${releaseMs}:knee=${kneeDb}dB:makeup=${safeMakeupDb.toFixed(1)}dB,${busLimiter}`;
       command.audioFilters(filter);
     }
 

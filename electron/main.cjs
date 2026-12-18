@@ -93,6 +93,7 @@ const { registerSystemHandlers, cleanupSystemHandlers } = require('./handlers/Sy
 const { registerApiHandlers } = require('./handlers/ApiController.cjs');
 const { registerSyncHandlers } = require('./handlers/SyncController.cjs');
 const { registerYoutubeHandlers } = require('./handlers/YoutubeController.cjs');
+const { registerAniCliHandlers } = require('./handlers/AniCliController.cjs');
 const { registerTelegramHandlers, cleanupTelegramHandlers } = require('./handlers/TelegramController.cjs');
 const { registerMixingHandlers } = require('./handlers/MixingController.cjs');
 const { registerStandaloneHandlers } = require('./handlers/StandaloneController.cjs');
@@ -673,6 +674,7 @@ app.whenReady().then(async () => {
     registerApiHandlers(getData, saveData, getMainWindow, taskQueue);
     registerSyncHandlers(getData, saveData, app.getPath('userData'));
     registerYoutubeHandlers(getData, getMainWindow, taskQueue);
+    registerAniCliHandlers(getData, saveData, getMainWindow);
     registerTelegramHandlers(getData, saveData, app.getPath('userData'));
     registerMixingHandlers(getData, getMainWindow);
     

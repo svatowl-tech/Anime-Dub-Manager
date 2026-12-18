@@ -2,7 +2,7 @@ const fs = require('fs/promises');
 const path = require('path');
 const log = require('electron-log');
 
-const { sanitizeFolderName: safeSanitizeFolder, sanitizeProjectTitle } = require('./pathSanitizer.cjs');
+const { sanitizeFolderName: safeSanitizeFolder } = require('./pathSanitizer.cjs');
 const {
   getEffectiveTimestamp,
   mergeEntityRecord,
@@ -17,11 +17,26 @@ function sanitizeFolderName(name) {
   return safeSanitizeFolder(name, 'Project');
 }
 
-const AUXILIARY_DIR_NAMES = new Set([
+// Technical folders skipped completely during recursive traversal
+const HARD_SKIP_DIR_NAMES = new Set([
   'torrents_temp',
   'torrents_meta',
   'backups',
   'models',
+  'temp',
+  'cache',
+  'vst3_presets',
+  '.git',
+  'node_modules',
+  '.trash',
+  '$recycle.bin',
+  'system volume information',
+]);
+
+// Auxiliary folders skipped when INFERRING projects/episodes from bare folder/media names
+// (explicit project.json / episode*.json inside them are still collected during recursive indexing!)
+const AUXILIARY_DIR_NAMES = new Set([
+  ...HARD_SKIP_DIR_NAMES,
   'subs',
   'audio',
   'dubs',
@@ -34,12 +49,40 @@ const AUXILIARY_DIR_NAMES = new Set([
   'sound_engineer',
   'qa',
   'timing',
-  'temp',
-  'cache',
-  'vst3_presets',
-  '.git',
-  'node_modules',
+  'metadata',
 ]);
+
+const VIDEO_EXTS = new Set(['.mp4', '.mkv', '.avi', '.mov', '.webm', '.ts']);
+const SUB_EXTS = new Set(['.ass', '.srt', '.vtt']);
+
+function normalizeKey(str) {
+  return String(str || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9а-яё]/gi, '');
+}
+
+function isEpisodeJsonFilename(fileName) {
+  const lower = String(fileName || '').toLowerCase();
+  if (!lower.endsWith('.json')) return false;
+  if (lower === 'episode.json') return true;
+  if (/^episode[._-]?\d+\.json$/.test(lower)) return true;
+  if (/^ep[._-]?\d+\.json$/.test(lower)) return true;
+  return false;
+}
+
+function isProjectJsonFilename(fileName) {
+  return String(fileName || '').toLowerCase() === 'project.json';
+}
+
+function isInsideDir(parentDir, childPath) {
+  const rel = path.relative(parentDir, childPath);
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
+function isStrictDescendant(parentDir, childPath) {
+  const rel = path.relative(parentDir, childPath);
+  return Boolean(rel) && !rel.startsWith('..') && !path.isAbsolute(rel);
+}
 
 function extractEpisodeNumberWithMeta(str, projectTitle, options = {}) {
   if (!str) return { number: null, confidence: 'none' };
@@ -176,6 +219,22 @@ function extractEpisodeNumber(str, projectTitle, options = {}) {
   return res.number;
 }
 
+function looksLikeEpisodeDirName(dirName) {
+  const lower = String(dirName || '').trim().toLowerCase();
+  if (!lower) return false;
+  if (AUXILIARY_DIR_NAMES.has(lower)) return false;
+  return /^(?:episode|ep|серия|эпизод|выпуск)[\s._#-]*\d+/i.test(lower) || /^\d{1,4}$/.test(lower);
+}
+
+function looksLikeGenericContainerDirName(dirName) {
+  const lower = String(dirName || '').trim().toLowerCase();
+  if (!lower) return true;
+  if (lower === 'projects' || lower === 'metadata' || lower === 'тайминг' || lower === 'timing' || lower === 'data') return true;
+  if (/^(?:season|сезон|part|часть|cour|s)[\s._-]*\d{1,2}$/i.test(lower)) return true;
+  if (/^(?:19|20)\d{2}$/.test(lower)) return true;
+  return false;
+}
+
 async function fileExists(p) {
   if (!p) return false;
   try {
@@ -194,6 +253,115 @@ async function dirExists(p) {
   } catch (e) {
     return false;
   }
+}
+
+/**
+ * Recursively collects ALL project.json, episode*.json, and media/subtitle files
+ * across all nested subdirectories with symlink cycle protection.
+ */
+async function collectTreeRecursive(rootDir, options = {}) {
+  const maxDepth = typeof options.maxDepth === 'number' ? options.maxDepth : 10;
+  const maxDirs = typeof options.maxDirs === 'number' ? options.maxDirs : 6000;
+
+  const result = {
+    rootDir: path.resolve(rootDir),
+    directoriesScanned: 0,
+    projectJsonFiles: [], // { filePath, dirPath, data, depth }
+    episodeJsonFiles: [], // { filePath, dirPath, name, data, depth }
+    mediaFiles: [],       // { filePath, dirPath, name, ext, depth }
+    parseErrors: [],      // { filePath, error }
+    readErrors: [],       // { dirPath, error }
+  };
+
+  if (!(await dirExists(rootDir))) return result;
+
+  const visitedRealPaths = new Set();
+
+  async function walk(currentDir, depth) {
+    if (depth > maxDepth || result.directoriesScanned >= maxDirs) return;
+
+    let realDir;
+    try {
+      realDir = await fs.realpath(currentDir);
+    } catch (_) {
+      realDir = path.resolve(currentDir);
+    }
+    if (visitedRealPaths.has(realDir)) return;
+    visitedRealPaths.add(realDir);
+
+    result.directoriesScanned++;
+
+    let entries;
+    try {
+      entries = await fs.readdir(currentDir, { withFileTypes: true });
+    } catch (err) {
+      result.readErrors.push({ dirPath: currentDir, error: err.message });
+      return;
+    }
+
+    const subDirs = [];
+
+    for (const entry of entries) {
+      const fullPath = path.join(currentDir, entry.name);
+      if (entry.isDirectory()) {
+        const lower = entry.name.toLowerCase();
+        if (HARD_SKIP_DIR_NAMES.has(lower)) continue;
+        subDirs.push(fullPath);
+      } else if (entry.isFile()) {
+        const lower = entry.name.toLowerCase();
+        if (isProjectJsonFilename(lower)) {
+          const jsonRes = await readJsonSafe(fullPath);
+          if (jsonRes.ok && jsonRes.data && typeof jsonRes.data === 'object' && !Array.isArray(jsonRes.data)) {
+            result.projectJsonFiles.push({
+              filePath: fullPath,
+              dirPath: currentDir,
+              data: jsonRes.data,
+              depth,
+            });
+          } else {
+            result.parseErrors.push({
+              filePath: fullPath,
+              error: jsonRes.error?.message || 'Invalid project JSON format',
+            });
+          }
+        } else if (isEpisodeJsonFilename(lower)) {
+          const jsonRes = await readJsonSafe(fullPath);
+          if (jsonRes.ok && jsonRes.data && typeof jsonRes.data === 'object' && !Array.isArray(jsonRes.data)) {
+            result.episodeJsonFiles.push({
+              filePath: fullPath,
+              dirPath: currentDir,
+              name: entry.name,
+              data: jsonRes.data,
+              depth,
+            });
+          } else {
+            result.parseErrors.push({
+              filePath: fullPath,
+              error: jsonRes.error?.message || 'Invalid episode JSON format',
+            });
+          }
+        } else {
+          const ext = path.extname(lower);
+          if (VIDEO_EXTS.has(ext) || SUB_EXTS.has(ext)) {
+            result.mediaFiles.push({
+              filePath: fullPath,
+              dirPath: currentDir,
+              name: entry.name,
+              ext,
+              depth,
+            });
+          }
+        }
+      }
+    }
+
+    for (const sd of subDirs) {
+      await walk(sd, depth + 1);
+    }
+  }
+
+  await walk(path.resolve(rootDir), 0);
+  return result;
 }
 
 /**
@@ -234,15 +402,16 @@ async function findProjectDirectory(baseDir, project) {
   }
 
   // Normalized folder search inside baseDir and baseDir/projects
-  const targetNorm = sanitizedTitle.toLowerCase().replace(/[^a-z0-9а-яё]/gi, '');
+  const targetNorm = normalizeKey(sanitizedTitle);
+  const targetOrigNorm = normalizeKey(project.originalTitle);
   const searchDirs = [baseDir, path.join(baseDir, 'projects')];
   for (const sd of searchDirs) {
     if (await dirExists(sd)) {
       const subEntries = await fs.readdir(sd, { withFileTypes: true }).catch(() => []);
       for (const se of subEntries) {
         if (se.isDirectory()) {
-          const normName = se.name.toLowerCase().replace(/[^a-z0-9а-яё]/gi, '');
-          if (normName && normName === targetNorm) {
+          const normName = normalizeKey(se.name);
+          if (normName && (normName === targetNorm || (targetOrigNorm && normName === targetOrigNorm))) {
             return path.join(sd, se.name);
           }
         }
@@ -253,79 +422,78 @@ async function findProjectDirectory(baseDir, project) {
   return path.join(baseDir, sanitizedTitle);
 }
 
+function pickPreferredMedia(files, kind) {
+  if (!files || files.length === 0) return null;
+  if (kind === 'video') {
+    const rawVideo = files.find((v) => {
+      const b = path.basename(v).toLowerCase();
+      return b.startsWith('raw_video') || b.startsWith('raw_');
+    });
+    return rawVideo || files[0];
+  }
+  const mainSub = files.find((s) => {
+    const b = path.basename(s).toLowerCase();
+    return b.startsWith('subtitles') || b.startsWith('subs_');
+  });
+  return mainSub || files[0];
+}
+
 /**
- * Scans an individual episode folder for video, subs, and episode.json
+ * Scans an individual episode folder (and nested metadata subfolders) for video, subs, and episode*.json
  */
 async function scanEpisodeFolder(epFolder, epNum) {
   const result = {
     folderPath: epFolder,
     episodeJson: null,
     episodeJsonPath: null,
+    episodeJsonTimestamp: 0,
     videoPath: null,
     subPath: null,
   };
 
-  const files = await fs.readdir(epFolder, { withFileTypes: true }).catch(() => []);
+  const tree = await collectTreeRecursive(epFolder, { maxDepth: 4, maxDirs: 200 });
 
-  // 1. Read episode.json and/or episode_${epNum}.json and merge by newest effective timestamp
-  for (const f of files) {
-    if (!f.isFile()) continue;
-    const lowerName = f.name.toLowerCase();
-    if (lowerName === 'episode.json' || lowerName === `episode_${epNum}.json`) {
-      const jsonPath = path.join(epFolder, f.name);
-      const jsonRes = await readJsonSafe(jsonPath);
-      if (jsonRes.ok && jsonRes.data && typeof jsonRes.data === 'object') {
-        if (!result.episodeJson) {
-          result.episodeJson = jsonRes.data;
-          result.episodeJsonPath = jsonPath;
-        } else {
-          const mergedRes = mergeEntityRecord(result.episodeJson, jsonRes.data);
-          result.episodeJson = mergedRes.merged;
-          if (mergedRes.source === 'remote' || lowerName === 'episode.json') {
-            result.episodeJsonPath = jsonPath;
-          }
-        }
-      } else if (!jsonRes.ok) {
-        log.warn(`[ProjectScanner] Error reading episode JSON in ${epFolder}:`, jsonRes.error?.message);
+  for (const ej of tree.episodeJsonFiles) {
+    const lowerName = ej.name.toLowerCase();
+    // Accept episode.json, episode_<num>.json, ep_<num>.json (including leading zeros)
+    const numMatch = lowerName.match(/^(?:episode|ep)[._-]?0*(\d+)\.json$/);
+    if (numMatch && epNum && Number(numMatch[1]) !== Number(epNum)) {
+      // Only skip if this file explicitly names a different episode number
+      // AND its own JSON payload doesn't match epNum
+      if (!ej.data.number || Number(ej.data.number) !== Number(epNum)) {
+        continue;
+      }
+    }
+
+    const candTs = getEffectiveTimestamp(ej.data);
+    if (!result.episodeJson) {
+      result.episodeJson = ej.data;
+      result.episodeJsonPath = ej.filePath;
+      result.episodeJsonTimestamp = candTs;
+    } else {
+      const mergedRes = mergeEntityRecord(result.episodeJson, ej.data);
+      result.episodeJson = mergedRes.merged;
+      if (candTs > result.episodeJsonTimestamp || (candTs === result.episodeJsonTimestamp && lowerName === 'episode.json')) {
+        result.episodeJsonPath = ej.filePath;
+        result.episodeJsonTimestamp = Math.max(candTs, result.episodeJsonTimestamp);
       }
     }
   }
 
-  // 2. Scan for video and subtitle files
-  const videoExts = ['.mp4', '.mkv', '.avi', '.mov', '.webm', '.ts'];
-  const subExts = ['.ass', '.srt', '.vtt'];
+  for (const pe of tree.parseErrors) {
+    log.warn(`[ProjectScanner] Error reading episode JSON in ${epFolder}:`, pe.filePath, pe.error);
+  }
 
   const foundVideos = [];
   const foundSubs = [];
-
-  for (const f of files) {
-    if (!f.isFile()) continue;
-    const lowerName = f.name.toLowerCase();
-    const ext = path.extname(lowerName);
-    const fullPath = path.join(epFolder, f.name);
-
-    if (videoExts.includes(ext)) {
-      foundVideos.push(fullPath);
-    } else if (subExts.includes(ext)) {
-      foundSubs.push(fullPath);
-    }
+  for (const mf of tree.mediaFiles) {
+    if (mf.depth > 1) continue; // Keep episode media close to the episode folder
+    if (VIDEO_EXTS.has(mf.ext)) foundVideos.push(mf.filePath);
+    else if (SUB_EXTS.has(mf.ext)) foundSubs.push(mf.filePath);
   }
 
-  if (foundVideos.length > 0) {
-    const rawVideo = foundVideos.find(v => {
-      const b = path.basename(v).toLowerCase();
-      return b.startsWith('raw_video') || b.startsWith('raw_');
-    });
-    result.videoPath = rawVideo || foundVideos[0];
-  }
-
-  if (foundSubs.length > 0) {
-    const mainSub = foundSubs.find(s => {
-      const b = path.basename(s).toLowerCase();
-      return b.startsWith('subtitles') || b.startsWith('subs_');
-    });
-    result.subPath = mainSub || foundSubs[0];
-  }
+  result.videoPath = pickPreferredMedia(foundVideos, 'video');
+  result.subPath = pickPreferredMedia(foundSubs, 'sub');
 
   return result;
 }
@@ -334,7 +502,7 @@ let isScanInProgress = false;
 
 /**
  * Saves a single episode's individual episode.json atomically on disk.
- * Never silently downgrades a strictly newer episode.json already present on disk.
+ * Honors discovered episodeJsonPath / folderPath when available and NEVER downgrades a strictly newer on-disk JSON.
  */
 async function saveEpisodeJsonOnDisk(baseDir, project, episode) {
   if (!baseDir || !project || !episode) return;
@@ -342,16 +510,28 @@ async function saveEpisodeJsonOnDisk(baseDir, project, episode) {
     const projectDir = await findProjectDirectory(baseDir, project);
     if (!projectDir) return;
 
-    const folderName = sanitizeFolderName(`Episode_${episode.number}`);
-    const epFolder = path.join(projectDir, folderName);
-    await fs.mkdir(epFolder, { recursive: true });
+    let epJsonPath = null;
+    if (episode.episodeJsonPath && (await fileExists(episode.episodeJsonPath))) {
+      epJsonPath = episode.episodeJsonPath;
+    } else if (episode.folderPath && (await dirExists(episode.folderPath))) {
+      epJsonPath = path.join(episode.folderPath, 'episode.json');
+    } else {
+      const folderName = sanitizeFolderName(`Episode_${episode.number}`);
+      const epFolder = path.join(projectDir, folderName);
+      await fs.mkdir(epFolder, { recursive: true });
+      epJsonPath = path.join(epFolder, 'episode.json');
+    }
 
-    const epJsonPath = path.join(epFolder, 'episode.json');
-    const { project: _p, ...cleanEp } = episode;
+    const { project: _p, episodeJsonPath: _epPath, folderPath: _fp, ...cleanEp } = episode;
 
     const existing = await readJsonSafe(epJsonPath);
     let dataToWrite = cleanEp;
     if (existing.ok && existing.data && typeof existing.data === 'object') {
+      const diskTs = getEffectiveTimestamp(existing.data);
+      const dbTs = getEffectiveTimestamp(cleanEp);
+      if (diskTs > dbTs) {
+        return;
+      }
       const mergedRes = mergeEntityRecord(existing.data, cleanEp);
       dataToWrite = mergedRes.merged;
       if (isDeepEqualJson(existing.data, dataToWrite)) {
@@ -359,6 +539,7 @@ async function saveEpisodeJsonOnDisk(baseDir, project, episode) {
       }
     }
 
+    await fs.mkdir(path.dirname(epJsonPath), { recursive: true });
     await writeFileAtomic(epJsonPath, JSON.stringify(dataToWrite, null, 2));
     log.info(`[ProjectScanner] Saved individual episode.json for Ep ${episode.number} at ${epJsonPath}`);
   } catch (err) {
@@ -383,6 +564,11 @@ async function saveProjectJsonOnDisk(baseDir, project) {
     const existing = await readJsonSafe(projJsonPath);
     let dataToWrite = cleanProj;
     if (existing.ok && existing.data && typeof existing.data === 'object') {
+      const diskTs = getEffectiveTimestamp(existing.data);
+      const dbTs = getEffectiveTimestamp(cleanProj);
+      if (diskTs > dbTs) {
+        return;
+      }
       const mergedRes = mergeEntityRecord(existing.data, cleanProj);
       dataToWrite = mergedRes.merged;
       if (isDeepEqualJson(existing.data, dataToWrite)) {
@@ -426,7 +612,7 @@ async function removeEpisodeOnDisk(baseDir, project, episode) {
         for (const f of files) {
           if (!f.isFile()) continue;
           const lf = f.name.toLowerCase();
-          if (lf === 'episode.json' || lf === `episode_${episode.number}.json`) {
+          if (isEpisodeJsonFilename(lf)) {
             await fs.unlink(path.join(epFolder, f.name)).catch(() => {});
           }
         }
@@ -459,12 +645,65 @@ function isEpisodeTombstoned(deletedLookup, projectId, epNum, epId, itemUpdatedA
   );
 }
 
+function mergeDiskMapEntry(diskMap, resolvedEpNum, incoming) {
+  const prevDisk = diskMap.get(resolvedEpNum);
+  if (!prevDisk) {
+    diskMap.set(resolvedEpNum, { ...incoming });
+    return;
+  }
+
+  let mergedJson = prevDisk.episodeJson || incoming.episodeJson;
+  let chosenJsonPath = prevDisk.episodeJsonPath || incoming.episodeJsonPath;
+  if (prevDisk.episodeJson && incoming.episodeJson) {
+    const prevTs = getEffectiveTimestamp(prevDisk.episodeJson);
+    const incTs = getEffectiveTimestamp(incoming.episodeJson);
+    const mergedRes = mergeEntityRecord(prevDisk.episodeJson, incoming.episodeJson);
+    mergedJson = mergedRes.merged;
+    if (incTs > prevTs || (!prevDisk.episodeJsonPath && incoming.episodeJsonPath)) {
+      chosenJsonPath = incoming.episodeJsonPath || prevDisk.episodeJsonPath;
+    }
+  }
+
+  diskMap.set(resolvedEpNum, {
+    folderPath: prevDisk.folderPath || incoming.folderPath,
+    episodeJson: mergedJson,
+    episodeJsonPath: chosenJsonPath,
+    videoPath: prevDisk.videoPath || incoming.videoPath,
+    subPath: prevDisk.subPath || incoming.subPath,
+  });
+}
+
+function resolveEpisodeNumberFromRecordAndPath(epJson, dirPath, fileName, projectTitle, extractOpts) {
+  if (epJson && typeof epJson.number === 'number' && Number.isFinite(epJson.number) && epJson.number > 0) {
+    return epJson.number;
+  }
+  if (epJson && typeof epJson.number === 'string' && /^\d+$/.test(epJson.number.trim())) {
+    const parsed = parseInt(epJson.number.trim(), 10);
+    if (parsed > 0) return parsed;
+  }
+  if (fileName) {
+    const m = String(fileName).toLowerCase().match(/^(?:episode|ep)[._-]?0*(\d+)\.json$/);
+    if (m && m[1]) {
+      const parsed = parseInt(m[1], 10);
+      if (parsed > 0) return parsed;
+    }
+  }
+  if (dirPath) {
+    const baseName = path.basename(dirPath);
+    const fromDir = extractEpisodeNumber(baseName, projectTitle, extractOpts);
+    if (fromDir !== null) return fromDir;
+    const parentName = path.basename(path.dirname(dirPath));
+    if (AUXILIARY_DIR_NAMES.has(baseName.toLowerCase())) {
+      return extractEpisodeNumber(parentName, projectTitle, extractOpts);
+    }
+  }
+  return null;
+}
+
 /**
- * Scans project folder for episode subfolders/files, restores missing episodes,
- * reconciles episode.json strictly by newest timestamp (NEVER overwrites newer on-disk JSON),
- * updates missing/broken paths, and atomically writes missing/older episode.json files.
+ * Reconciles a prepared diskMap of episodes for a single project into allEpisodes (strictly newest-wins).
  */
-async function scanAndRecoverProject(baseDir, project, allEpisodes, deletedEpisodes = [], options = {}) {
+async function reconcileProjectDiskMap(baseDir, project, projectDir, diskMap, allEpisodes, deletedEpisodes = [], options = {}) {
   const stats = {
     episodesRestored: 0,
     episodesUpdated: 0,
@@ -473,124 +712,18 @@ async function scanAndRecoverProject(baseDir, project, allEpisodes, deletedEpiso
     statusChanges: [],
   };
 
-  if (!baseDir || !project) {
-    return { hasChanges: false, updatedEpisodes: allEpisodes, stats };
-  }
-
-  const projectDir = await findProjectDirectory(baseDir, project);
-  if (!(await dirExists(projectDir))) {
-    return { hasChanges: false, updatedEpisodes: allEpisodes, stats };
-  }
-
-  log.info(`[ProjectScanner] Scanning project folder for "${project.title}" at: ${projectDir}`);
-
   const ignoreTombstones = Boolean(options.ignoreTombstones);
   const skipDiskWrite = Boolean(options.skipDiskWrite);
   const deletedLookup = ignoreTombstones ? null : buildDeletedLookup(deletedEpisodes);
-  const extractOpts = { totalEpisodes: project.totalEpisodes || 0 };
-  const diskMap = new Map(); // epNum -> { folderPath, episodeJson, episodeJsonPath, videoPath, subPath }
-
-  // 1. Scan subdirectories in projectDir
-  const entries = await fs.readdir(projectDir, { withFileTypes: true }).catch(() => []);
-
-  for (const entry of entries) {
-    if (entry.isDirectory()) {
-      const dirName = entry.name;
-      if (AUXILIARY_DIR_NAMES.has(dirName.toLowerCase())) continue;
-
-      const epNumFromName = extractEpisodeNumber(dirName, project.title, extractOpts);
-      if (epNumFromName !== null) {
-        const epFolder = path.join(projectDir, dirName);
-        const scannedData = await scanEpisodeFolder(epFolder, epNumFromName);
-
-        // Ignore unrelated folders that contain no episode.json and no media/subtitles
-        if (!scannedData.episodeJson && !scannedData.videoPath && !scannedData.subPath) {
-          continue;
-        }
-
-        // Verify episode.json belongs to this project if specified
-        if (scannedData.episodeJson && scannedData.episodeJson.projectId && scannedData.episodeJson.projectId !== project.id) {
-          continue;
-        }
-
-        const resolvedEpNum = (scannedData.episodeJson && typeof scannedData.episodeJson.number === 'number' && scannedData.episodeJson.number > 0)
-          ? scannedData.episodeJson.number
-          : epNumFromName;
-
-        const prevDisk = diskMap.get(resolvedEpNum);
-        if (!prevDisk) {
-          diskMap.set(resolvedEpNum, scannedData);
-        } else {
-          let mergedJson = prevDisk.episodeJson || scannedData.episodeJson;
-          if (prevDisk.episodeJson && scannedData.episodeJson) {
-            mergedJson = mergeEntityRecord(prevDisk.episodeJson, scannedData.episodeJson).merged;
-          }
-          diskMap.set(resolvedEpNum, {
-            folderPath: prevDisk.folderPath || scannedData.folderPath,
-            episodeJson: mergedJson,
-            episodeJsonPath: scannedData.episodeJsonPath || prevDisk.episodeJsonPath,
-            videoPath: prevDisk.videoPath || scannedData.videoPath,
-            subPath: prevDisk.subPath || scannedData.subPath,
-          });
-        }
-      }
-    }
-  }
-
-  // 2. Scan ONLY actual video & subtitle files in projectDir root
-  const videoExts = ['.mp4', '.mkv', '.avi', '.mov', '.webm', '.ts'];
-  const subExts = ['.ass', '.srt', '.vtt'];
-
-  for (const entry of entries) {
-    if (entry.isFile()) {
-      const ext = path.extname(entry.name).toLowerCase();
-      if (!videoExts.includes(ext) && !subExts.includes(ext)) continue;
-
-      const epNum = extractEpisodeNumber(entry.name, project.title, extractOpts);
-      if (epNum !== null) {
-        const fullPath = path.join(projectDir, entry.name);
-        const existingDisk = diskMap.get(epNum) || { folderPath: null, episodeJson: null, episodeJsonPath: null, videoPath: null, subPath: null };
-        if (videoExts.includes(ext) && !existingDisk.videoPath) {
-          existingDisk.videoPath = fullPath;
-        } else if (subExts.includes(ext) && !existingDisk.subPath) {
-          existingDisk.subPath = fullPath;
-        }
-        diskMap.set(epNum, existingDisk);
-      }
-    }
-  }
-
-  // Check subs subdirectory if present
-  const subsDir = path.join(projectDir, 'subs');
-  if (await dirExists(subsDir)) {
-    const subFiles = await fs.readdir(subsDir, { withFileTypes: true }).catch(() => []);
-    for (const sf of subFiles) {
-      if (sf.isFile()) {
-        const ext = path.extname(sf.name).toLowerCase();
-        if (!subExts.includes(ext)) continue;
-
-        const epNum = extractEpisodeNumber(sf.name, project.title, extractOpts);
-        if (epNum !== null) {
-          const existingDisk = diskMap.get(epNum) || { folderPath: null, episodeJson: null, episodeJsonPath: null, videoPath: null, subPath: null };
-          if (!existingDisk.subPath) {
-            existingDisk.subPath = path.join(subsDir, sf.name);
-            diskMap.set(epNum, existingDisk);
-          }
-        }
-      }
-    }
-  }
 
   let hasChanges = false;
-  const projectEpisodes = allEpisodes.filter(e => e.projectId === project.id);
+  const projectEpisodes = allEpisodes.filter((e) => e && e.projectId === project.id);
 
-  // 3. Reconcile scanned disk map with episodes list (strictly newest-wins!)
   for (const [epNum, diskData] of diskMap.entries()) {
-    const existingIdx = allEpisodes.findIndex(e => e && e.projectId === project.id && e.number === epNum);
+    const existingIdx = allEpisodes.findIndex((e) => e && e.projectId === project.id && Number(e.number) === Number(epNum));
     let existingEp = existingIdx !== -1 ? allEpisodes[existingIdx] : null;
 
     if (!existingEp) {
-      // Never auto-restore an episode that has no media/metadata
       if (!diskData.episodeJson && !diskData.videoPath && !diskData.subPath) {
         continue;
       }
@@ -604,12 +737,14 @@ async function scanAndRecoverProject(baseDir, project, allEpisodes, deletedEpiso
         continue;
       }
 
-      log.info(`[ProjectScanner] Restoring missing episode ${epNum} for project "${project.title}" from disk files!`);
+      log.info(`[ProjectScanner] Restoring missing episode ${epNum} for project "${project.title}" from disk!`);
       const nowIso = new Date().toISOString();
       const { project: _p, ...cleanBaseJson } = baseJson;
       const newEp = {
         ...cleanBaseJson,
-        id: cleanBaseJson.id || `ep_${project.id}_${epNum}_${Date.now()}`,
+        id: cleanBaseJson.id && !allEpisodes.some((e) => e && e.id === cleanBaseJson.id && e.projectId !== project.id)
+          ? cleanBaseJson.id
+          : `ep_${project.id}_${epNum}_${Date.now()}_${Math.floor(Math.random() * 100)}`,
         projectId: project.id,
         number: epNum,
         status: cleanBaseJson.status || ((diskData.videoPath || diskData.subPath) ? 'ROLES' : 'UPLOAD'),
@@ -623,7 +758,6 @@ async function scanAndRecoverProject(baseDir, project, allEpisodes, deletedEpiso
           ? cleanBaseJson.statusHistory
           : [{ status: cleanBaseJson.status || 'UPLOAD', timestamp: cleanBaseJson.createdAt || nowIso }],
         createdAt: cleanBaseJson.createdAt || nowIso,
-        // Preserve original updatedAt from episode.json if present so sync ordering stays honest!
         updatedAt: cleanBaseJson.updatedAt || cleanBaseJson.createdAt || nowIso,
       };
 
@@ -637,12 +771,11 @@ async function scanAndRecoverProject(baseDir, project, allEpisodes, deletedEpiso
       let mergedEp = existingEp;
       let epChanged = false;
 
-      // Merge episode.json strictly by newest effective timestamp (recovers newer status, links, history, templates!)
       if (diskData.episodeJson) {
-        const { project: _p, ...cleanDiskEp } = diskData.episodeJson;
+        const { project: _p, projectId: _pid, ...cleanDiskEp } = diskData.episodeJson;
         const mergeRes = mergeEntityRecord(existingEp, cleanDiskEp, { preserveId: true });
         if (mergeRes.changed) {
-          mergedEp = mergeRes.merged;
+          mergedEp = { ...mergeRes.merged, projectId: project.id, number: epNum };
           epChanged = true;
           if (prevStatus !== mergedEp.status) {
             stats.statusChanges.push({
@@ -655,7 +788,6 @@ async function scanAndRecoverProject(baseDir, project, allEpisodes, deletedEpiso
         }
       }
 
-      // Check rawPath validity and backfill from disk if broken/missing
       const currentRawValid = mergedEp.rawPath
         ? (path.isAbsolute(mergedEp.rawPath) ? await fileExists(mergedEp.rawPath) : await fileExists(path.join(baseDir, mergedEp.rawPath)))
         : false;
@@ -665,7 +797,6 @@ async function scanAndRecoverProject(baseDir, project, allEpisodes, deletedEpiso
         epChanged = true;
       }
 
-      // Check subPath validity and backfill from disk if broken/missing
       const currentSubValid = mergedEp.subPath
         ? (path.isAbsolute(mergedEp.subPath) ? await fileExists(mergedEp.subPath) : await fileExists(path.join(baseDir, mergedEp.subPath)))
         : false;
@@ -677,7 +808,7 @@ async function scanAndRecoverProject(baseDir, project, allEpisodes, deletedEpiso
 
       if (epChanged) {
         allEpisodes[existingIdx] = mergedEp;
-        const projEpIdx = projectEpisodes.findIndex(e => e.id === existingEp.id || e.number === epNum);
+        const projEpIdx = projectEpisodes.findIndex((e) => e.id === existingEp.id || Number(e.number) === Number(epNum));
         if (projEpIdx !== -1) projectEpisodes[projEpIdx] = mergedEp;
         hasChanges = true;
         stats.episodesUpdated++;
@@ -685,13 +816,15 @@ async function scanAndRecoverProject(baseDir, project, allEpisodes, deletedEpiso
     }
   }
 
-  // 4. Write individual episode.json atomically ONLY when missing or older than DB record (NEVER downgrade newer disk JSON!)
-  if (!skipDiskWrite) {
+  // Write individual episode.json atomically ONLY when missing or older than DB record
+  if (!skipDiskWrite && projectDir && (await dirExists(projectDir))) {
     for (const ep of projectEpisodes) {
       try {
-        const diskData = diskMap.get(ep.number);
-        const epFolder = diskData?.folderPath || path.join(projectDir, sanitizeFolderName(`Episode_${ep.number}`));
-        const epJsonPath = path.join(epFolder, 'episode.json');
+        const diskData = diskMap.get(Number(ep.number));
+        const epJsonPath = diskData?.episodeJsonPath
+          ? diskData.episodeJsonPath
+          : path.join(diskData?.folderPath || path.join(projectDir, sanitizeFolderName(`Episode_${ep.number}`)), 'episode.json');
+        const epFolder = path.dirname(epJsonPath);
         const { project: _p, ...cleanEp } = ep;
 
         const existingDiskJson = await readJsonSafe(epJsonPath);
@@ -699,7 +832,6 @@ async function scanAndRecoverProject(baseDir, project, allEpisodes, deletedEpiso
           const diskTs = getEffectiveTimestamp(existingDiskJson.data);
           const dbTs = getEffectiveTimestamp(cleanEp);
           if (diskTs > dbTs) {
-            // Never overwrite a strictly newer on-disk episode.json!
             continue;
           }
           const finalMerge = mergeEntityRecord(existingDiskJson.data, cleanEp);
@@ -723,18 +855,179 @@ async function scanAndRecoverProject(baseDir, project, allEpisodes, deletedEpiso
 }
 
 /**
- * Main function to scan all loaded system projects (or a user-selected recovery directory).
- * Returns a structured summary report of all discovered/restored/updated records.
+ * Scans project folder recursively for ALL nested episode subfolders/files and episode*.json,
+ * restores missing episodes, reconciles strictly by newest timestamp (NEVER overwrites newer on-disk JSON),
+ * updates missing/broken paths, and atomically writes missing/older episode.json files.
+ */
+async function scanAndRecoverProject(baseDir, project, allEpisodes, deletedEpisodes = [], options = {}) {
+  const emptyStats = {
+    episodesRestored: 0,
+    episodesUpdated: 0,
+    episodeJsonWritten: 0,
+    skippedTombstoned: 0,
+    statusChanges: [],
+  };
+
+  if (!baseDir || !project) {
+    return { hasChanges: false, updatedEpisodes: allEpisodes, stats: emptyStats };
+  }
+
+  const projectDir = options.projectDir || (await findProjectDirectory(baseDir, project));
+  if (!projectDir || !(await dirExists(projectDir))) {
+    return { hasChanges: false, updatedEpisodes: allEpisodes, stats: emptyStats };
+  }
+
+  log.info(`[ProjectScanner] Recursively scanning project "${project.title}" at: ${projectDir}`);
+
+  const extractOpts = { totalEpisodes: project.totalEpisodes || 0 };
+  const knownProjectIds = options.knownProjectIds instanceof Set ? options.knownProjectIds : new Set([project.id]);
+  const diskMap = new Map();
+
+  const tree = await collectTreeRecursive(projectDir, { maxDepth: 8, maxDirs: 2000 });
+
+  // 1. Collect ALL episode*.json files anywhere inside projectDir (including nested/renamed folders!)
+  for (const ej of tree.episodeJsonFiles) {
+    // Only skip if episode.json explicitly belongs to a DIFFERENT known existing project
+    if (ej.data.projectId && ej.data.projectId !== project.id && knownProjectIds.has(ej.data.projectId)) {
+      continue;
+    }
+
+    const resolvedEpNum = resolveEpisodeNumberFromRecordAndPath(
+      ej.data,
+      ej.dirPath,
+      ej.name,
+      project.title,
+      extractOpts
+    );
+    if (!resolvedEpNum) continue;
+
+    // Pair with media files sitting in the same folder (or parent folder if JSON is inside metadata/timing)
+    const mediaSearchDir = AUXILIARY_DIR_NAMES.has(path.basename(ej.dirPath).toLowerCase())
+      ? path.dirname(ej.dirPath)
+      : ej.dirPath;
+    const siblingVideos = [];
+    const siblingSubs = [];
+    for (const mf of tree.mediaFiles) {
+      if (mf.dirPath === mediaSearchDir || mf.dirPath === ej.dirPath) {
+        if (VIDEO_EXTS.has(mf.ext)) siblingVideos.push(mf.filePath);
+        else if (SUB_EXTS.has(mf.ext)) siblingSubs.push(mf.filePath);
+      }
+    }
+
+    mergeDiskMapEntry(diskMap, resolvedEpNum, {
+      folderPath: mediaSearchDir,
+      episodeJson: ej.data,
+      episodeJsonPath: ej.filePath,
+      videoPath: pickPreferredMedia(siblingVideos, 'video'),
+      subPath: pickPreferredMedia(siblingSubs, 'sub'),
+    });
+  }
+
+  // 2. Also discover episodes from bare video/subtitle files inside projectDir & nested non-hard-skipped folders
+  for (const mf of tree.mediaFiles) {
+    const parentName = path.basename(mf.dirPath);
+    const parentIsAux = AUXILIARY_DIR_NAMES.has(parentName.toLowerCase());
+    // Try filename first, then enclosing folder name
+    let epNum = extractEpisodeNumber(mf.name, project.title, extractOpts);
+    if (epNum === null && !parentIsAux && path.resolve(mf.dirPath) !== path.resolve(projectDir)) {
+      epNum = extractEpisodeNumber(parentName, project.title, extractOpts);
+    }
+    if (epNum === null) continue;
+
+    const entry = {
+      folderPath: path.resolve(mf.dirPath) === path.resolve(projectDir) || parentIsAux ? null : mf.dirPath,
+      episodeJson: null,
+      episodeJsonPath: null,
+      videoPath: VIDEO_EXTS.has(mf.ext) ? mf.filePath : null,
+      subPath: SUB_EXTS.has(mf.ext) ? mf.filePath : null,
+    };
+    mergeDiskMapEntry(diskMap, epNum, entry);
+  }
+
+  return await reconcileProjectDiskMap(baseDir, project, projectDir, diskMap, allEpisodes, deletedEpisodes, options);
+}
+
+/**
+ * Helper to find the nearest ancestor directory that represents a known/discovered project root.
+ */
+function findNearestAncestorProject(fileDir, projectDirMap) {
+  let best = null;
+  let bestLen = -1;
+  for (const [projDir, proj] of projectDirMap.entries()) {
+    if (isInsideDir(projDir, fileDir)) {
+      const len = projDir.length;
+      if (len > bestLen) {
+        best = { projDir, proj };
+        bestLen = len;
+      }
+    }
+  }
+  return best;
+}
+
+/**
+ * Infers a clean enclosing project folder for an orphaned episode*.json when no project.json exists.
+ */
+function inferProjectRootForOrphanedEpisode(epFileDir, scanRoot) {
+  let dir = epFileDir;
+  const resolvedRoot = path.resolve(scanRoot);
+
+  // Walk up past auxiliary dirs (metadata/, timing/, etc.)
+  if (AUXILIARY_DIR_NAMES.has(path.basename(dir).toLowerCase()) && isStrictDescendant(resolvedRoot, dir)) {
+    dir = path.dirname(dir);
+  }
+  // Walk up past Episode_X / Ep_X directory
+  if (looksLikeEpisodeDirName(path.basename(dir)) && isStrictDescendant(resolvedRoot, dir)) {
+    dir = path.dirname(dir);
+  }
+  // Walk up past Season X / Part X container if there's a parent title folder
+  if (looksLikeGenericContainerDirName(path.basename(dir)) && isStrictDescendant(resolvedRoot, dir)) {
+    const parent = path.dirname(dir);
+    if (isInsideDir(resolvedRoot, parent) && !looksLikeGenericContainerDirName(path.basename(parent))) {
+      dir = parent;
+    }
+  }
+
+  return dir;
+}
+
+/**
+ * Main two-pass recursive function to scan ALL nested folders, ALL project.json files,
+ * and ALL episode*.json files, placing everything into the right projects with newest-wins safety.
  */
 async function scanAndRecoverAllProjects(getData, saveData, userDataPath, baseDir, options = {}) {
   if (isScanInProgress) {
     log.info('[ProjectScanner] Scan already in progress, skipping concurrent trigger.');
-    return { busy: true, scannedDir: baseDir || '', projectsDiscovered: 0, projectsUpdated: 0, episodesRestored: 0, episodesUpdated: 0, episodeJsonWritten: 0, skippedTombstoned: 0, statusChanges: [], errors: [] };
+    return {
+      busy: true,
+      scannedDir: baseDir || '',
+      directoriesScanned: 0,
+      projectJsonsFound: 0,
+      episodeJsonsFound: 0,
+      nestedEpisodesMatched: 0,
+      orphanedEpisodesRecovered: 0,
+      projectsDiscovered: 0,
+      projectsUpdated: 0,
+      episodesRestored: 0,
+      episodesUpdated: 0,
+      episodeJsonWritten: 0,
+      skippedTombstoned: 0,
+      statusChanges: [],
+      projectVsEpisodeMismatch: [],
+      unmatchedFiles: [],
+      parseErrors: [],
+      errors: [],
+    };
   }
   isScanInProgress = true;
 
   const summary = {
     scannedDir: '',
+    directoriesScanned: 0,
+    projectJsonsFound: 0,
+    episodeJsonsFound: 0,
+    nestedEpisodesMatched: 0,
+    orphanedEpisodesRecovered: 0,
     projectsDiscovered: 0,
     projectsUpdated: 0,
     episodesRestored: 0,
@@ -742,6 +1035,9 @@ async function scanAndRecoverAllProjects(getData, saveData, userDataPath, baseDi
     episodeJsonWritten: 0,
     skippedTombstoned: 0,
     statusChanges: [],
+    projectVsEpisodeMismatch: [],
+    unmatchedFiles: [],
+    parseErrors: [],
     errors: [],
   };
 
@@ -749,10 +1045,15 @@ async function scanAndRecoverAllProjects(getData, saveData, userDataPath, baseDi
     const config = await getData('config.json').catch(() => ({}));
     const scanRoot = options.targetDir || baseDir || config?.baseDir || userDataPath;
     if (!scanRoot) return summary;
-    summary.scannedDir = scanRoot;
+    const resolvedScanRoot = path.resolve(scanRoot);
+    summary.scannedDir = resolvedScanRoot;
 
     const ignoreTombstones = Boolean(options.ignoreTombstones);
-    const isCustomDir = Boolean(options.targetDir && config?.baseDir && path.resolve(options.targetDir) !== path.resolve(config.baseDir));
+    const isCustomDir = Boolean(
+      options.targetDir &&
+      config?.baseDir &&
+      path.resolve(options.targetDir) !== path.resolve(config.baseDir)
+    );
 
     let projects = await getData('projects.json');
     if (!Array.isArray(projects)) projects = [];
@@ -775,103 +1076,365 @@ async function scanAndRecoverAllProjects(getData, saveData, userDataPath, baseDi
     const deletedProjectTitles = new Set(
       ignoreTombstones
         ? []
-        : deletedProjects
-            .map(p => (p?.title || '').toLowerCase().replace(/[^a-z0-9а-яё]/gi, ''))
-            .filter(Boolean)
+        : deletedProjects.map((p) => normalizeKey(p?.title)).filter(Boolean)
     );
 
+    // =========================================================================
+    // PASS 1: Full recursive tree scan across ALL nested folders
+    // =========================================================================
+    const tree = await collectTreeRecursive(resolvedScanRoot, {
+      maxDepth: options.maxDepth || 10,
+      maxDirs: options.maxDirs || 6000,
+    });
+
+    summary.directoriesScanned = tree.directoriesScanned;
+    summary.projectJsonsFound = tree.projectJsonFiles.length;
+    summary.episodeJsonsFound = tree.episodeJsonFiles.length;
+    summary.parseErrors = tree.parseErrors.map((e) => ({ filePath: e.filePath, error: e.error }));
+    for (const re of tree.readErrors) {
+      summary.errors.push(`${re.dirPath}: ${re.error}`);
+    }
+
     let projectsChanged = false;
+    const projectDirMap = new Map(); // resolvedDirPath -> project object
+    const projectById = new Map();
+    const projectByNormTitle = new Map();
 
-    // Discover & reconcile projects on disk (including project.json metadata!)
-    const searchDirs = [scanRoot, path.join(scanRoot, 'projects')];
-    for (const sd of searchDirs) {
-      if (!(await dirExists(sd))) continue;
-      const subEntries = await fs.readdir(sd, { withFileTypes: true }).catch(() => []);
-      for (const se of subEntries) {
-        if (!se.isDirectory()) continue;
-        const dirName = se.name;
-        if (AUXILIARY_DIR_NAMES.has(dirName.toLowerCase()) || dirName.toLowerCase() === 'projects') continue;
+    const indexProject = (proj, dirPath = null) => {
+      if (!proj || !proj.id) return;
+      projectById.set(proj.id, proj);
+      const nt = normalizeKey(proj.title);
+      if (nt) projectByNormTitle.set(nt, proj);
+      const ot = normalizeKey(proj.originalTitle);
+      if (ot) projectByNormTitle.set(ot, proj);
+      if (dirPath) {
+        projectDirMap.set(path.resolve(dirPath), proj);
+      }
+    };
 
-        const folderPath = path.join(sd, dirName);
-        const normDirName = dirName.toLowerCase().replace(/[^a-z0-9а-яё]/gi, '');
+    for (const p of projects) {
+      indexProject(p);
+      if (p?.folderPath && isInsideDir(resolvedScanRoot, path.resolve(p.folderPath))) {
+        projectDirMap.set(path.resolve(p.folderPath), p);
+      }
+    }
 
-        const projJsonPath = path.join(folderPath, 'project.json');
-        const projJsonRes = await readJsonSafe(projJsonPath);
-        const diskProj = projJsonRes.ok && projJsonRes.data && typeof projJsonRes.data === 'object' ? projJsonRes.data : null;
+    // Sort project.json files oldest-first so newest updates win cleanly during sequential merge
+    const sortedProjJsons = [...tree.projectJsonFiles].sort(
+      (a, b) => getEffectiveTimestamp(a.data) - getEffectiveTimestamp(b.data)
+    );
 
-        const existingIdx = projects.findIndex(p => {
-          if (!p) return false;
-          if (diskProj?.id && p.id === diskProj.id) return true;
-          if (p.id === dirName || p.title === dirName) return true;
-          if (diskProj?.title && p.title === diskProj.title) return true;
-          const normTitle = (p.title || '').toLowerCase().replace(/[^a-z0-9а-яё]/gi, '');
-          return normTitle && normTitle === normDirName;
-        });
+    // =========================================================================
+    // PASS 2A: Reconcile & discover ALL projects from every discovered project.json
+    // =========================================================================
+    for (const pj of sortedProjJsons) {
+      const diskProj = pj.data;
+      const folderPath = path.resolve(pj.dirPath);
+      const dirName = path.basename(folderPath);
+      const normDirName = normalizeKey(dirName);
+      const normDiskTitle = normalizeKey(diskProj.title);
+      const normDiskOrig = normalizeKey(diskProj.originalTitle);
 
-        if (existingIdx !== -1) {
-          // Reconcile existing project with newer project.json if present!
-          if (diskProj) {
-            const { episodes: _e, soundEngineer: _s, assignedDubbers: _a, ...cleanDiskProj } = diskProj;
-            const prevStatus = projects[existingIdx].status;
-            const mergeRes = mergeEntityRecord(projects[existingIdx], cleanDiskProj, { preserveId: true });
-            if (mergeRes.changed) {
-              projects[existingIdx] = mergeRes.merged;
-              projectsChanged = true;
-              summary.projectsUpdated++;
-              if (prevStatus !== mergeRes.merged.status) {
-                summary.statusChanges.push({
-                  projectTitle: mergeRes.merged.title || dirName,
-                  episodeNumber: null,
-                  from: prevStatus,
-                  to: mergeRes.merged.status,
-                });
-              }
-            }
+      const existingIdx = projects.findIndex((p) => {
+        if (!p) return false;
+        if (diskProj.id && p.id === diskProj.id) return true;
+        if (p.id === dirName || p.title === dirName) return true;
+        if (diskProj.title && p.title === diskProj.title) return true;
+        const pNorm = normalizeKey(p.title);
+        const pOrigNorm = normalizeKey(p.originalTitle);
+        if (normDiskTitle && (pNorm === normDiskTitle || pOrigNorm === normDiskTitle)) return true;
+        if (normDiskOrig && (pNorm === normDiskOrig || pOrigNorm === normDiskOrig)) return true;
+        if (normDirName && pNorm && pNorm === normDirName) return true;
+        return false;
+      });
+
+      if (existingIdx !== -1) {
+        const { episodes: _e, soundEngineer: _s, assignedDubbers: _a, ...cleanDiskProj } = diskProj;
+        const prevStatus = projects[existingIdx].status;
+        const mergeRes = mergeEntityRecord(projects[existingIdx], cleanDiskProj, { preserveId: true });
+        if (mergeRes.changed) {
+          projects[existingIdx] = mergeRes.merged;
+          projectsChanged = true;
+          summary.projectsUpdated++;
+          if (prevStatus !== mergeRes.merged.status) {
+            summary.statusChanges.push({
+              projectTitle: mergeRes.merged.title || dirName,
+              episodeNumber: null,
+              from: prevStatus,
+              to: mergeRes.merged.status,
+            });
           }
-          continue;
         }
+        indexProject(projects[existingIdx], folderPath);
+        continue;
+      }
 
-        // Skip explicitly deleted projects unless ignoreTombstones or project.json is newer than tombstone
-        if (!ignoreTombstones) {
-          if (diskProj && deletedProjLookup && isEntityTombstoned(diskProj, deletedProjLookup, false)) {
+      if (!ignoreTombstones && deletedProjLookup && isEntityTombstoned(diskProj, deletedProjLookup, false)) {
+        summary.skippedTombstoned++;
+        continue;
+      }
+
+      log.info(`[ProjectScanner] Discovered unindexed project from project.json at ${folderPath}`);
+      const nowIso = new Date().toISOString();
+      const { episodes: _e, soundEngineer: _s, assignedDubbers: _a, ...cleanDiskProj } = diskProj;
+      const newProj = {
+        ...cleanDiskProj,
+        id: cleanDiskProj.id || `proj_${Date.now()}_${Math.floor(Math.random() * 10000)}`,
+        title: cleanDiskProj.title || dirName,
+        status: cleanDiskProj.status || 'IN_PROGRESS',
+        releaseType: cleanDiskProj.releaseType || 'VOICEOVER',
+        folderPath: cleanDiskProj.folderPath || folderPath,
+        createdAt: cleanDiskProj.createdAt || nowIso,
+        updatedAt: cleanDiskProj.updatedAt || cleanDiskProj.createdAt || nowIso,
+      };
+      projects.push(newProj);
+      projectsChanged = true;
+      summary.projectsDiscovered++;
+      indexProject(newProj, folderPath);
+    }
+
+    // Also resolve existing DB project directories inside scanRoot (even if nested or missing project.json)
+    for (const p of projects) {
+      if (!p) continue;
+      const alreadyMapped = Array.from(projectDirMap.values()).some((mp) => mp.id === p.id);
+      if (alreadyMapped) continue;
+      const foundDir = await findProjectDirectory(resolvedScanRoot, p);
+      if (foundDir && (await dirExists(foundDir)) && isInsideDir(resolvedScanRoot, foundDir)) {
+        projectDirMap.set(path.resolve(foundDir), p);
+      }
+    }
+
+    // =========================================================================
+    // PASS 2B: Assign EVERY discovered episode*.json to the right project!
+    // (Never drops nested/renamed/orphaned episode JSONs even if project.json was overwritten!)
+    // =========================================================================
+    const epMapsByProjectId = new Map(); // projectId -> Map<epNum, diskEntry>
+    const getOrCreateDiskMap = (projId) => {
+      let m = epMapsByProjectId.get(projId);
+      if (!m) {
+        m = new Map();
+        epMapsByProjectId.set(projId, m);
+      }
+      return m;
+    };
+
+    // Index media files by directory for O(1) sibling matching
+    const mediaByDir = new Map();
+    for (const mf of tree.mediaFiles) {
+      let arr = mediaByDir.get(mf.dirPath);
+      if (!arr) {
+        arr = [];
+        mediaByDir.set(mf.dirPath, arr);
+      }
+      arr.push(mf);
+    }
+
+    const sortedEpJsons = [...tree.episodeJsonFiles].sort(
+      (a, b) => getEffectiveTimestamp(a.data) - getEffectiveTimestamp(b.data)
+    );
+
+    for (const ej of sortedEpJsons) {
+      const epData = ej.data;
+      let targetProj = null;
+      let matchSource = '';
+
+      const ancestorMatch = findNearestAncestorProject(ej.dirPath, projectDirMap);
+
+      // Priority 1: Exact projectId match to an existing/discovered project
+      if (epData.projectId && projectById.has(epData.projectId)) {
+        targetProj = projectById.get(epData.projectId);
+        matchSource = 'projectId';
+      }
+
+      // Priority 2: Nearest ancestor folder belonging to a known/discovered project
+      // (Recovers episodes whose projectId was regenerated when the project was recreated!)
+      if (!targetProj && ancestorMatch) {
+        targetProj = ancestorMatch.proj;
+        matchSource = 'ancestor';
+      }
+
+      // Priority 3: Match by episode.projectTitle or inferred enclosing folder name
+      const inferredRoot = inferProjectRootForOrphanedEpisode(ej.dirPath, resolvedScanRoot);
+      const inferredFolderName = path.basename(inferredRoot);
+      if (!targetProj) {
+        const candidates = [
+          normalizeKey(epData.projectTitle),
+          normalizeKey(epData.project?.title),
+          normalizeKey(inferredFolderName),
+        ].filter(Boolean);
+        for (const c of candidates) {
+          if (projectByNormTitle.has(c)) {
+            targetProj = projectByNormTitle.get(c);
+            matchSource = 'title';
+            break;
+          }
+        }
+      }
+
+      // Priority 4: Auto-recover missing/overwritten parent project from enclosing folder!
+      if (!targetProj) {
+        const inferredTitle = String(epData.projectTitle || epData.project?.title || inferredFolderName || '').trim();
+        const normInferred = normalizeKey(inferredTitle);
+
+        if (inferredTitle && !looksLikeGenericContainerDirName(inferredTitle) && !looksLikeEpisodeDirName(inferredTitle)) {
+          if (!ignoreTombstones && normInferred && deletedProjectTitles.has(normInferred)) {
             summary.skippedTombstoned++;
             continue;
           }
-          if (!diskProj && deletedProjectTitles.has(normDirName)) {
+          if (!ignoreTombstones && epData.projectId && deletedProjLookup && isEntityTombstoned({ id: epData.projectId, updatedAt: epData.updatedAt }, deletedProjLookup, false)) {
             summary.skippedTombstoned++;
             continue;
           }
-        }
 
-        // Check if folder contains episode subfolders with media/episode.json or project.json
-        const innerFiles = await fs.readdir(folderPath, { withFileTypes: true }).catch(() => []);
-        const mediaExts = new Set(['.mp4', '.mkv', '.avi', '.mov', '.webm', '.ts', '.ass', '.srt', '.vtt']);
-        const hasEpContent = Boolean(diskProj) || innerFiles.some(f => {
-          if (f.name.toLowerCase() === 'project.json') return true;
-          if (f.isFile() && !mediaExts.has(path.extname(f.name).toLowerCase())) return false;
-          if (f.isDirectory() && AUXILIARY_DIR_NAMES.has(f.name.toLowerCase())) return false;
-          const epNum = extractEpisodeNumber(f.name);
-          return epNum !== null;
-        });
-
-        if (hasEpContent) {
-          log.info(`[ProjectScanner] Discovered unindexed project folder on disk: "${dirName}" at ${folderPath}`);
           const nowIso = new Date().toISOString();
-          const { episodes: _e, soundEngineer: _s, assignedDubbers: _a, ...cleanDiskProj } = diskProj || {};
           const newProj = {
-            ...cleanDiskProj,
-            id: cleanDiskProj.id || `proj_${Date.now()}_${Math.floor(Math.random() * 1000)}`,
-            title: cleanDiskProj.title || dirName,
-            status: cleanDiskProj.status || 'IN_PROGRESS',
-            releaseType: cleanDiskProj.releaseType || 'VOICEOVER',
-            folderPath: cleanDiskProj.folderPath || folderPath,
-            createdAt: cleanDiskProj.createdAt || nowIso,
-            updatedAt: cleanDiskProj.updatedAt || cleanDiskProj.createdAt || nowIso,
+            id: epData.projectId || `proj_${Date.now()}_${Math.floor(Math.random() * 10000)}`,
+            title: inferredTitle,
+            status: 'IN_PROGRESS',
+            releaseType: 'VOICEOVER',
+            folderPath: inferredRoot,
+            createdAt: epData.createdAt || nowIso,
+            updatedAt: epData.updatedAt || epData.createdAt || nowIso,
           };
           projects.push(newProj);
           projectsChanged = true;
           summary.projectsDiscovered++;
+          indexProject(newProj, inferredRoot);
+          targetProj = newProj;
+          matchSource = 'recovered_parent';
         }
+      }
+
+      if (!targetProj) {
+        summary.unmatchedFiles.push({
+          filePath: ej.filePath,
+          reason: 'Не удалось определить родительский проект по ID или имени папки',
+        });
+        continue;
+      }
+
+      const resolvedEpNum = resolveEpisodeNumberFromRecordAndPath(
+        epData,
+        ej.dirPath,
+        ej.name,
+        targetProj.title,
+        { totalEpisodes: targetProj.totalEpisodes || 0 }
+      );
+      if (!resolvedEpNum) {
+        summary.unmatchedFiles.push({
+          filePath: ej.filePath,
+          reason: 'В файле и имени папки отсутствует корректный номер серии',
+        });
+        continue;
+      }
+
+      if (ej.depth > 2 || matchSource !== 'projectId') {
+        summary.nestedEpisodesMatched++;
+      }
+      if (matchSource === 'ancestor' || matchSource === 'title' || matchSource === 'recovered_parent') {
+        summary.orphanedEpisodesRecovered++;
+      }
+
+      const mediaSearchDir = AUXILIARY_DIR_NAMES.has(path.basename(ej.dirPath).toLowerCase())
+        ? path.dirname(ej.dirPath)
+        : ej.dirPath;
+      const nearbyMedia = [
+        ...(mediaByDir.get(ej.dirPath) || []),
+        ...(mediaSearchDir !== ej.dirPath ? mediaByDir.get(mediaSearchDir) || [] : []),
+      ];
+      const siblingVideos = nearbyMedia.filter((m) => VIDEO_EXTS.has(m.ext)).map((m) => m.filePath);
+      const siblingSubs = nearbyMedia.filter((m) => SUB_EXTS.has(m.ext)).map((m) => m.filePath);
+
+      mergeDiskMapEntry(getOrCreateDiskMap(targetProj.id), resolvedEpNum, {
+        folderPath: mediaSearchDir,
+        episodeJson: epData,
+        episodeJsonPath: ej.filePath,
+        videoPath: pickPreferredMedia(siblingVideos, 'video'),
+        subPath: pickPreferredMedia(siblingSubs, 'sub'),
+      });
+    }
+
+    // PASS 2C: Also attach bare media/subtitle files inside matched projects OR discover media-only project folders
+    for (const mf of tree.mediaFiles) {
+      const ancestorMatch = findNearestAncestorProject(mf.dirPath, projectDirMap);
+      if (ancestorMatch) {
+        const proj = ancestorMatch.proj;
+        const projDir = ancestorMatch.projDir;
+        const parentName = path.basename(mf.dirPath);
+        const parentIsAux = AUXILIARY_DIR_NAMES.has(parentName.toLowerCase());
+        const extractOpts = { totalEpisodes: proj.totalEpisodes || 0 };
+
+        let epNum = extractEpisodeNumber(mf.name, proj.title, extractOpts);
+        if (epNum === null && !parentIsAux && path.resolve(mf.dirPath) !== path.resolve(projDir)) {
+          epNum = extractEpisodeNumber(parentName, proj.title, extractOpts);
+        }
+        if (epNum !== null) {
+          mergeDiskMapEntry(getOrCreateDiskMap(proj.id), epNum, {
+            folderPath: path.resolve(mf.dirPath) === path.resolve(projDir) || parentIsAux ? null : mf.dirPath,
+            episodeJson: null,
+            episodeJsonPath: null,
+            videoPath: VIDEO_EXTS.has(mf.ext) ? mf.filePath : null,
+            subPath: SUB_EXTS.has(mf.ext) ? mf.filePath : null,
+          });
+        }
+        continue;
+      }
+
+      // Check if this media file sits inside an unindexed project folder (no project.json, no episode.json)
+      if (path.resolve(mf.dirPath) === resolvedScanRoot) continue;
+      const inferredRoot = inferProjectRootForOrphanedEpisode(mf.dirPath, resolvedScanRoot);
+      const inferredName = path.basename(inferredRoot);
+      if (
+        !inferredName ||
+        path.resolve(inferredRoot) === resolvedScanRoot ||
+        looksLikeGenericContainerDirName(inferredName) ||
+        looksLikeEpisodeDirName(inferredName) ||
+        AUXILIARY_DIR_NAMES.has(inferredName.toLowerCase())
+      ) {
+        continue;
+      }
+
+      const normInferred = normalizeKey(inferredName);
+      if (!ignoreTombstones && normInferred && deletedProjectTitles.has(normInferred)) {
+        summary.skippedTombstoned++;
+        continue;
+      }
+
+      let proj = projectByNormTitle.get(normInferred);
+      if (!proj) {
+        const epNumCheck =
+          extractEpisodeNumber(mf.name) ??
+          extractEpisodeNumber(path.basename(mf.dirPath));
+        if (epNumCheck === null) continue;
+
+        const nowIso = new Date().toISOString();
+        proj = {
+          id: `proj_${Date.now()}_${Math.floor(Math.random() * 10000)}`,
+          title: inferredName,
+          status: 'IN_PROGRESS',
+          releaseType: 'VOICEOVER',
+          folderPath: inferredRoot,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        };
+        projects.push(proj);
+        projectsChanged = true;
+        summary.projectsDiscovered++;
+        indexProject(proj, inferredRoot);
+      }
+
+      const epNum =
+        extractEpisodeNumber(mf.name, proj.title) ??
+        extractEpisodeNumber(path.basename(mf.dirPath), proj.title);
+      if (epNum !== null) {
+        const parentIsAux = AUXILIARY_DIR_NAMES.has(path.basename(mf.dirPath).toLowerCase());
+        mergeDiskMapEntry(getOrCreateDiskMap(proj.id), epNum, {
+          folderPath: path.resolve(mf.dirPath) === path.resolve(inferredRoot) || parentIsAux ? null : mf.dirPath,
+          episodeJson: null,
+          episodeJsonPath: null,
+          videoPath: VIDEO_EXTS.has(mf.ext) ? mf.filePath : null,
+          subPath: SUB_EXTS.has(mf.ext) ? mf.filePath : null,
+        });
       }
     }
 
@@ -880,17 +1443,27 @@ async function scanAndRecoverAllProjects(getData, saveData, userDataPath, baseDi
       await saveData('projects.json', projects);
     }
 
+    // Reconcile every project's merged diskMap back into episodes.json (strictly newest-wins!)
     let overallEpisodeChanges = false;
+    const projectDirById = new Map();
+    for (const [dPath, p] of projectDirMap.entries()) {
+      if (!projectDirById.has(p.id)) projectDirById.set(p.id, dPath);
+    }
 
     for (const project of projects) {
       try {
-        const { hasChanges, updatedEpisodes, stats } = await scanAndRecoverProject(
-          scanRoot,
+        const diskMap = epMapsByProjectId.get(project.id) || new Map();
+        const projectDir = projectDirById.get(project.id) || (await findProjectDirectory(resolvedScanRoot, project));
+        const { hasChanges, updatedEpisodes, stats } = await reconcileProjectDiskMap(
+          resolvedScanRoot,
           project,
+          projectDir,
+          diskMap,
           episodes,
           deletedEpisodes,
           { ignoreTombstones, skipDiskWrite: isCustomDir }
         );
+
         if (hasChanges) {
           overallEpisodeChanges = true;
           episodes = updatedEpisodes;
@@ -901,12 +1474,32 @@ async function scanAndRecoverAllProjects(getData, saveData, userDataPath, baseDi
         summary.skippedTombstoned += stats.skippedTombstoned;
         summary.statusChanges.push(...stats.statusChanges);
 
-        // Keep project.json updated on disk (primary baseDir only, non-destructive)
-        if (!isCustomDir) {
-          const pDir = await findProjectDirectory(scanRoot, project);
-          if (pDir && await dirExists(pDir)) {
-            await saveProjectJsonOnDisk(scanRoot, project);
+        // Detect project JSON vs newer episode JSON mismatch (overwritten stale project.json!)
+        const projEps = episodes.filter((e) => e && e.projectId === project.id);
+        if (projEps.length > 0) {
+          const newestEpTs = Math.max(...projEps.map((e) => getEffectiveTimestamp(e)));
+          const projTs = getEffectiveTimestamp(project);
+          const allReleased = projEps.every((e) => e.status === 'RELEASED');
+          const someReleased = projEps.some((e) => e.status === 'RELEASED');
+          if (
+            (project.status === 'PLANNED' || project.status === 'ON_HOLD' || (project.status === 'IN_PROGRESS' && allReleased)) &&
+            newestEpTs > projTs &&
+            someReleased
+          ) {
+            summary.projectVsEpisodeMismatch.push({
+              projectId: project.id,
+              projectTitle: project.title,
+              projectStatus: project.status,
+              episodeCount: projEps.length,
+              newestEpisodeDate: new Date(newestEpTs).toISOString(),
+              note: 'В проекте обнаружены более свежие серийные JSON со статусом RELEASED, чем текущий статус проектного JSON',
+            });
           }
+        }
+
+        // Keep project.json updated on disk (primary baseDir only, non-destructive)
+        if (!isCustomDir && projectDir && (await dirExists(projectDir))) {
+          await saveProjectJsonOnDisk(resolvedScanRoot, project);
         }
       } catch (projErr) {
         log.error(`[ProjectScanner] Error scanning project "${project?.title}":`, projErr);
@@ -931,6 +1524,9 @@ async function scanAndRecoverAllProjects(getData, saveData, userDataPath, baseDi
 module.exports = {
   sanitizeFolderName,
   extractEpisodeNumber,
+  isEpisodeJsonFilename,
+  isProjectJsonFilename,
+  collectTreeRecursive,
   findProjectDirectory,
   saveEpisodeJsonOnDisk,
   saveProjectJsonOnDisk,

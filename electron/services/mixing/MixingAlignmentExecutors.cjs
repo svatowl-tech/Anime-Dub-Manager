@@ -13,6 +13,7 @@ const AudioAnalysisService = require("../AudioAnalysisService.cjs");
 const { trackProcess, killAllActiveProcesses } = require("../../lib/ProcessTracker.cjs");
 const { sanitizeProjectTitle, sanitizePath } = require("../../lib/pathSanitizer.cjs");
 const { MODULE_DATABASE, createDefaultPipeline } = require("./MixingModuleDatabase.cjs");
+const SafeLoudnessDsp = require("./SafeLoudnessDsp.cjs");
 
 class MixingAlignmentExecutors {
   /**
@@ -584,11 +585,33 @@ class MixingAlignmentExecutors {
       const measuredLra = typeof stats.loudnessRangeDb === 'number' ? stats.loudnessRangeDb : 9.0;
       const measuredThresh = typeof stats.lufsThresholdDb === 'number' ? stats.lufsThresholdDb : -33.0;
 
-      // Enforce maxGainDb ceiling so overly quiet tracks do not boost background noise beyond maxGainDb
-      const cappedTargetLufs = Math.min(trackTargetLufs, Number((measuredI + maxGainDb).toFixed(1)));
+      const safeMaxGainDb = SafeLoudnessDsp.clampMaxGainDb(maxGainDb);
+      if (maxGainDb > safeMaxGainDb) {
+        logFn(`[Защита от шума] «${nick}»: maxGainDb=${maxGainDb} дБ ограничен до безопасных +${safeMaxGainDb.toFixed(1)} дБ`, 'warn');
+      }
 
-      // Intelligent EBU R128 loudness normalization
-      let filter = `loudnorm=I=${cappedTargetLufs}:TP=${truePeak}:LRA=10:measured_I=${measuredI}:measured_TP=${measuredTp}:measured_LRA=${measuredLra}:measured_thresh=${measuredThresh}:linear=true,alimiter=limit=${truePeak}dB:attack=1:release=40:level=true`;
+      // True speech-only phrase leveling: softly attenuates pauses/breath before phrases,
+      // applies clamped pre-gain + noise-thresholded dynaudnorm (linear m, t > 0), and limits with level=disabled.
+      const built = SafeLoudnessDsp.buildSafePhraseLevelerFilter({
+        stats,
+        targetLevelDb: Number(params.targetLevelDb ?? trackTargetLufs - 1.5),
+        maxBoostDb: safeMaxGainDb,
+        maxCutDb: Number(params.maxCutDb ?? -15.0),
+        frameLenMs: Number(params.frameLenMs ?? 200),
+        gaussSize: Number(params.gaussSize ?? 25),
+        compress: Number(params.compress ?? 9.0),
+        silenceGateDb: params.silenceGateDb,
+        pauseAttenDb: Number(params.pauseAttenDb ?? -12.0),
+        peakCeilingDb: truePeak,
+        attackMs: Number(params.attackMs ?? 15),
+        releaseMs: Number(params.releaseMs ?? 240),
+        knee: Number(params.knee ?? 3.5),
+        allowPreGain: true,
+      });
+
+      logFn(`[Пофразовый левелер] «${nick}»: режим ${built.meta.engine}, гейт пауз ${built.meta.gateThresholdDb} дБ (${built.meta.pauseAttenDb} дБ), макс. подъём +${built.meta.dynMaxGainDb} дБ, потолок ${built.meta.peakCeilingDb} dBTP (level=disabled)`);
+
+      const filter = built.filter;
 
       const cmd = ffmpeg(track.path)
         .audioFilters(filter)

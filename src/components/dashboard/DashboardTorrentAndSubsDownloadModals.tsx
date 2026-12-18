@@ -1,4 +1,4 @@
-import React from "react";
+import React, { useState } from "react";
 import {
   X,
   AlertCircle,
@@ -12,8 +12,13 @@ import {
 import { toast } from "sonner";
 import { ipcSafe } from "../../lib/ipcSafe";
 import { extractEpisodeNumber } from "../../lib/episodeNumberExtractor";
+import { AniCliTabPanel } from "./AniCliTabPanel";
+import { UrlDownloadTabPanel } from "./UrlDownloadTabPanel";
+
+type RawSourceTab = 'nyaa' | 'anime365' | 'anicli' | 'url';
 
 export const DashboardTorrentAndSubsDownloadModals: React.FC<any> = (props) => {
+  const [sourceTab, setSourceTab] = useState<RawSourceTab>('nyaa');
   const {
     selectedProject,
     currentEpisode,
@@ -64,18 +69,19 @@ export const DashboardTorrentAndSubsDownloadModals: React.FC<any> = (props) => {
     setSubSourceLanguage,
     isSearchingSubs,
     subDownloadResults,
-    handleDownloadAndImportSubtitle
+    handleDownloadAndImportSubtitle,
+    onRefresh
   } = props;
 
   return (
     <>
       {isTorrentModalOpen && (
         <div className="fixed inset-0 bg-black/80 flex items-center justify-center z-[9999] p-4">
-          <div className="bg-neutral-900 border border-neutral-800 rounded-2xl w-full max-w-2xl shadow-2xl overflow-hidden flex flex-col pointer-events-auto max-h-[90vh]">
-            <div className="p-4 border-b border-neutral-800 flex items-center justify-between bg-neutral-950/50">
-              <h3 className="text-lg font-bold text-white flex items-center gap-2">
-                <Globe className="w-5 h-5 text-indigo-400" />
-                Скачивание RAW с торрента
+          <div className="bg-neutral-900 border border-neutral-800 rounded-2xl w-full max-w-3xl shadow-2xl overflow-hidden flex flex-col pointer-events-auto max-h-[90dvh]">
+            <div className="px-4 py-3.5 border-b border-neutral-800 flex items-center justify-between bg-neutral-950/60 shrink-0">
+              <h3 className="text-base font-bold text-white flex items-center gap-2">
+                <Globe className="w-4 h-4 text-indigo-400" />
+                Поиск и скачивание исходников
               </h3>
               <button 
                 onClick={() => {
@@ -94,15 +100,40 @@ export const DashboardTorrentAndSubsDownloadModals: React.FC<any> = (props) => {
             </div>
 
             {downloadStep === 'search' ? (
-              <div className="p-6 flex flex-col gap-4 overflow-y-auto">
-                {/* Anime 365 RAW block */}
-                <div className="bg-neutral-950/65 p-4 border border-indigo-900/30 rounded-xl mb-1 text-left">
-                  <div className="flex items-center justify-between mb-2.5 border-b border-indigo-950 pb-2">
-                    <span className="text-xs font-bold text-indigo-400 tracking-wider uppercase flex items-center gap-1.5 font-sans">
+              <div className="flex flex-col flex-1 min-h-0">
+                {/* 4 Source Tabs */}
+                <div className="px-4 pt-3 border-b border-neutral-800 flex items-center gap-1 overflow-x-auto shrink-0 bg-neutral-950/30">
+                  {([
+                    ['nyaa', 'Nyaa.si'],
+                    ['anime365', 'Anime365'],
+                    ['anicli', 'ani-cli'],
+                    ['url', 'По ссылке'],
+                  ] as Array<[RawSourceTab, string]>).map(([id, label]) => (
+                    <button
+                      key={id}
+                      type="button"
+                      onClick={() => setSourceTab(id)}
+                      className={`px-3.5 py-2 text-xs font-medium whitespace-nowrap shrink-0 border-b-2 transition-colors cursor-pointer ${
+                        sourceTab === id
+                          ? 'border-indigo-500 text-white'
+                          : 'border-transparent text-neutral-400 hover:text-neutral-200'
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="p-5 flex flex-col gap-4 flex-1 min-h-0 overflow-y-auto">
+                {sourceTab === 'anime365' && (
+                /* Anime 365 RAW block */
+                <div className="bg-neutral-950/65 p-4 border border-neutral-800 rounded-xl text-left">
+                  <div className="flex items-center justify-between mb-2.5 border-b border-neutral-800 pb-2">
+                    <span className="text-xs font-semibold text-neutral-200 flex items-center gap-1.5 font-sans">
                       <Zap className="w-4 h-4 text-amber-400" />
-                      Anime365 RAW Стримы (Прямое скачивание)
+                      Anime365 RAW Стримы
                     </span>
-                    <span className="text-[10px] text-neutral-500 font-sans">Без хардсаба • Оригинал</span>
+                    <span className="text-[11px] text-neutral-500 font-sans">Без хардсаба · Оригинал</span>
                   </div>
 
                   {/* Anime365 Auth Status Header Bar */}
@@ -210,7 +241,10 @@ export const DashboardTorrentAndSubsDownloadModals: React.FC<any> = (props) => {
                     </div>
                   )}
                 </div>
+                )}
 
+                {sourceTab === 'nyaa' && (
+                <>
                 <div className="bg-neutral-950/40 p-3 rounded-lg border border-neutral-800/50 text-xs text-neutral-400">
                   <span className="text-indigo-400 font-semibold">Поиск на Nyaa.si:</span> Мы автоматически подставили название проекта и номер серии. При необходимости вы можете изменить запрос вручную.
                 </div>
@@ -358,6 +392,27 @@ export const DashboardTorrentAndSubsDownloadModals: React.FC<any> = (props) => {
                       <span className="text-xs">Введите поисковый запрос и нажмите кнопку «Поиск».<br />Мы найдем лучшие раздачи прямо с Nyaa в качестве RAW-видео.</span>
                     </div>
                   )}
+                </div>
+                </>
+                )}
+
+                {sourceTab === 'anicli' && (
+                  <AniCliTabPanel
+                    selectedProject={selectedProject}
+                    currentEpisode={currentEpisode}
+                    onRefresh={onRefresh}
+                    onDownloaded={() => setIsTorrentModalOpen(false)}
+                  />
+                )}
+
+                {sourceTab === 'url' && (
+                  <UrlDownloadTabPanel
+                    selectedProject={selectedProject}
+                    currentEpisode={currentEpisode}
+                    onRefresh={onRefresh}
+                    onDownloaded={() => setIsTorrentModalOpen(false)}
+                  />
+                )}
                 </div>
               </div>
             ) : downloadStep === 'getting_meta' ? (

@@ -277,6 +277,11 @@ export function handleProjectsAndMediaIpcMock(channel: string, args: any[]): { h
       handled: true,
       result: {
         scannedDir: args[0]?.targetDir || '',
+        directoriesScanned: 0,
+        projectJsonsFound: 0,
+        episodeJsonsFound: 0,
+        nestedEpisodesMatched: 0,
+        orphanedEpisodesRecovered: 0,
         projectsDiscovered: 0,
         projectsUpdated: 0,
         episodesRestored: 0,
@@ -284,6 +289,9 @@ export function handleProjectsAndMediaIpcMock(channel: string, args: any[]): { h
         episodeJsonWritten: 0,
         skippedTombstoned: 0,
         statusChanges: [],
+        projectVsEpisodeMismatch: [],
+        unmatchedFiles: [],
+        parseErrors: [],
         errors: [],
       },
     };

@@ -2598,11 +2598,17 @@ def process_loudness_norm(args):
 
         emit_progress(50.0, f"Измеренная EBU R128 громкость: {loudness:.2f} LUFS")
 
-        if np.isinf(loudness) or np.isnan(loudness) or loudness < -70.0:
+        max_gain_db = float(getattr(args, "max_gain_db", 10.0) if getattr(args, "max_gain_db", None) is not None else 10.0)
+        max_gain_db = max(0.5, min(14.0, max_gain_db))
+
+        if np.isinf(loudness) or np.isnan(loudness) or loudness < -60.0:
             emit_progress(70.0, "Тишина или слишком тихий сигнал, пропуск масштабирования")
             normalized_audio = data
         else:
-            normalized_audio = pyln.normalize.loudness(data, loudness, target_lufs)
+            capped_target_lufs = min(target_lufs, float(loudness) + max_gain_db)
+            if capped_target_lufs < target_lufs:
+                emit_progress(60.0, f"Ограничение усиления max_gain_db (+{max_gain_db:.1f} дБ): цель {capped_target_lufs:.1f} LUFS вместо {target_lufs:.1f} LUFS")
+            normalized_audio = pyln.normalize.loudness(data, loudness, capped_target_lufs)
 
         max_allowed_peak = 10.0 ** (true_peak / 20.0)
         peak = np.max(np.abs(normalized_audio)) if normalized_audio.size > 0 else 0.0
@@ -4936,6 +4942,7 @@ def main():
     parser.add_argument("--target_lufs", type=float, default=-23.0, help="Target integrated loudness in LUFS (-23.0 for EBU R128 TV, -16.0 for Web)")
     parser.add_argument("--true_peak", type=float, default=-1.0, help="Max True Peak limit in dBTP")
     parser.add_argument("--mode_type", default="track", choices=["track", "master"], help="Loudness norm target mode")
+    parser.add_argument("--max_gain_db", type=float, default=10.0, help="Max allowed gain boost in dB to prevent noise amplification")
 
     # Voice Timbre Match EQ (LTAS Neutral Studio Harmonization)
     parser.add_argument("--match_intensity", type=float, default=75.0, help="Timbre match intensity 0-100%%")

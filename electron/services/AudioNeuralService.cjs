@@ -802,7 +802,7 @@ class AudioNeuralService {
   /**
    * EBU R128 Loudness Normalization (pyloudnorm)
    */
-  async loudnessNorm({ inputPath, outputPath, targetLufs = -23.0, truePeak = -1.0, modeType = 'track', onProgress, onLog, abortSignal }) {
+  async loudnessNorm({ inputPath, outputPath, targetLufs = -23.0, truePeak = -1.0, modeType = 'track', maxGainDb = 10.0, onProgress, onLog, abortSignal }) {
     if (!fs.existsSync(inputPath)) {
       throw new Error(`Входной файл не существует: ${inputPath}`);
     }
@@ -813,7 +813,8 @@ class AudioNeuralService {
       '--output', outputPath,
       '--target_lufs', String(targetLufs),
       '--true_peak', String(truePeak),
-      '--mode_type', modeType
+      '--mode_type', modeType,
+      '--max_gain_db', String(maxGainDb)
     ];
 
     const res = await this._runPythonSidecar(args, {

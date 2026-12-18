@@ -13,6 +13,7 @@ const AudioAnalysisService = require("../AudioAnalysisService.cjs");
 const { trackProcess, killAllActiveProcesses } = require("../../lib/ProcessTracker.cjs");
 const { sanitizeProjectTitle, sanitizePath } = require("../../lib/pathSanitizer.cjs");
 const { MODULE_DATABASE, createDefaultPipeline } = require("./MixingModuleDatabase.cjs");
+const SafeLoudnessDsp = require("./SafeLoudnessDsp.cjs");
 
 class MixingMasterExecutors {
   /**
@@ -311,7 +312,12 @@ class MixingMasterExecutors {
 
     logFn(`Сведение мастер-аудио: голос «${path.basename(voicePath)}» (${voiceVolume}x), фон «${path.basename(duckedAudioPath)}» (${bgVolume}x, стереобаза: ${stereoWidth}x, потолок: ${ceilingDb}dB)...`);
 
-    const filter = `[0:a]volume=${bgVolume},extrastereo=m=${stereoWidth}[bg];[1:a]volume=${voiceVolume}[voc];[bg][voc]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0,alimiter=limit=${ceilingDb}dB:attack=5:release=${limiterReleaseMs}[mixout]`;
+    const masterLimiter = SafeLoudnessDsp.buildSafeLimiterFilter({
+      limitDb: ceilingDb,
+      attackMs: 4,
+      releaseMs: Math.max(50, limiterReleaseMs),
+    });
+    const filter = `[0:a]volume=${bgVolume},extrastereo=m=${stereoWidth}[bg];[1:a]volume=${voiceVolume}[voc];[bg][voc]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0,${masterLimiter}[mixout]`;
 
     const masterCmd = ffmpeg()
       .input(duckedAudioPath)

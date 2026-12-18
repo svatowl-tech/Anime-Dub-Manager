@@ -189,27 +189,36 @@ const MODULE_DATABASE_VOICE = [
     icon: 'Sliders',
     defaultParams: {
       targetLufs: -16.0,
+      targetLevelDb: -17.5,
       truePeak: -1.0,
-      maxGainDb: 14.0
+      maxGainDb: 7.5,
+      maxCutDb: -15.0,
+      pauseAttenDb: -12.0,
+      frameLenMs: 200,
+      gaussSize: 25,
+      compress: 9.0,
+      attackMs: 15,
+      releaseMs: 240,
+      knee: 3.5
     },
     presets: [
       {
+        id: 'phrase_gentle',
+        title: '🍃 Бережный (до +4.5 дБ, паузы -8 дБ)',
+        description: 'Усиливает только тихие фразы с мягким приглушением пауз и без вытаскивания шума',
+        params: { targetLufs: -18.0, targetLevelDb: -19.0, truePeak: -1.5, maxGainDb: 4.5, maxCutDb: -12.0, pauseAttenDb: -8.0, frameLenMs: 250, gaussSize: 31, compress: 6.0, attackMs: 18, releaseMs: 260, knee: 4.0 }
+      },
+      {
         id: 'broadcast_16lufs',
-        title: '📺 Стандарт вещания (-16 LUFS, Peak -1.0 dB)',
-        description: 'Равномерное звучание всех реплик диалога по стандарту стримингов',
-        params: { targetLufs: -16.0, truePeak: -1.0, maxGainDb: 14.0 }
+        title: '⚖️ Стандарт (до +7.5 дБ, паузы -12 дБ)',
+        description: 'Ровное звучание реплик по стандарту стримингов с защитой тишины и дыхания перед фразами',
+        params: { targetLufs: -16.0, targetLevelDb: -17.5, truePeak: -1.0, maxGainDb: 7.5, maxCutDb: -15.0, pauseAttenDb: -12.0, frameLenMs: 200, gaussSize: 25, compress: 9.0, attackMs: 15, releaseMs: 240, knee: 3.5 }
       },
       {
         id: 'web_punchy_14lufs',
-        title: '📢 Громкий веб (-14 LUFS, Peak -0.8 dB)',
-        description: 'Максимальная читаемость диалогов на телефонах и планшетах',
-        params: { targetLufs: -14.0, truePeak: -0.8, maxGainDb: 16.0 }
-      },
-      {
-        id: 'whisper_boost',
-        title: '🤫 Вытягивание тихого шепота (Max +18 dB)',
-        description: 'Автоматически подтягивает слишком тихие эмоциональные реплики',
-        params: { targetLufs: -16.0, truePeak: -1.0, maxGainDb: 18.0 }
+        title: '📢 Плотный (до +11 дБ, паузы -16 дБ)',
+        description: 'Уверенная читаемость диалогов на смартфонах с пороговой защитой от всплесков шума',
+        params: { targetLufs: -14.5, targetLevelDb: -16.0, truePeak: -1.0, maxGainDb: 11.0, maxCutDb: -18.0, pauseAttenDb: -16.0, frameLenMs: 160, gaussSize: 21, compress: 12.0, attackMs: 12, releaseMs: 220, knee: 3.0 }
       }
     ]
   },

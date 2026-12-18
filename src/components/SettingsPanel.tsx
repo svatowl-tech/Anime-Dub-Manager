@@ -71,12 +71,27 @@ export default function SettingsPanel() {
   const [isScanning, setIsScanning] = useState(false);
   const [scanResult, setScanResult] = useState<{
     scannedDir: string;
+    directoriesScanned?: number;
+    projectJsonsFound?: number;
+    episodeJsonsFound?: number;
+    nestedEpisodesMatched?: number;
+    orphanedEpisodesRecovered?: number;
     projectsDiscovered: number;
     projectsUpdated: number;
     episodesRestored: number;
     episodesUpdated: number;
     skippedTombstoned: number;
     statusChanges: Array<{ projectTitle: string; episodeNumber: number | null; from: string; to: string }>;
+    projectVsEpisodeMismatch?: Array<{
+      projectId?: string;
+      projectTitle: string;
+      projectStatus: string;
+      episodeCount: number;
+      newestEpisodeDate?: string;
+      note?: string;
+    }>;
+    unmatchedFiles?: Array<{ filePath: string; reason: string } | string>;
+    parseErrors?: Array<{ filePath: string; error: string } | string>;
     errors: string[];
   } | null>(null);
   const [includeDeletedOnScan, setIncludeDeletedOnScan] = useState(false);
@@ -394,16 +409,36 @@ export default function SettingsPanel() {
                   </button>
                 </div>
                 {scanResult && (
-                  <div className="pt-2 border-t border-neutral-800/80 text-xs text-neutral-300 space-y-1">
+                  <div className="pt-2.5 border-t border-neutral-800/80 text-xs text-neutral-300 space-y-2">
                     <div className="flex flex-wrap gap-x-4 gap-y-1 tabular-nums">
-                      <span>Найдено проектов: <strong className="text-white">{scanResult.projectsDiscovered}</strong></span>
-                      <span>Обновлено проектов: <strong className="text-white">{scanResult.projectsUpdated}</strong></span>
+                      <span>Папок: <strong className="text-white">{scanResult.directoriesScanned ?? 0}</strong></span>
+                      <span>project.json: <strong className="text-white">{scanResult.projectJsonsFound ?? 0}</strong></span>
+                      <span>episode.json: <strong className="text-white">{scanResult.episodeJsonsFound ?? 0}</strong></span>
+                      {(scanResult.nestedEpisodesMatched ?? 0) > 0 && (
+                        <span>Вложенных: <strong className="text-sky-400">{scanResult.nestedEpisodesMatched}</strong></span>
+                      )}
+                      {(scanResult.orphanedEpisodesRecovered ?? 0) > 0 && (
+                        <span>Без project.json: <strong className="text-amber-400">{scanResult.orphanedEpisodesRecovered}</strong></span>
+                      )}
+                    </div>
+                    <div className="flex flex-wrap gap-x-4 gap-y-1 tabular-nums text-neutral-400">
+                      <span>Найдено проектов: <strong className="text-neutral-200">{scanResult.projectsDiscovered}</strong></span>
+                      <span>Обновлено проектов: <strong className="text-neutral-200">{scanResult.projectsUpdated}</strong></span>
                       <span>Восстановлено серий: <strong className="text-emerald-400">{scanResult.episodesRestored}</strong></span>
                       <span>Обновлено серий: <strong className="text-sky-400">{scanResult.episodesUpdated}</strong></span>
                       {scanResult.skippedTombstoned > 0 && (
-                        <span className="text-neutral-400">Пропущено удалённых: {scanResult.skippedTombstoned}</span>
+                        <span>Пропущено удалённых: {scanResult.skippedTombstoned}</span>
                       )}
                     </div>
+                    {scanResult.projectVsEpisodeMismatch && scanResult.projectVsEpisodeMismatch.length > 0 && (
+                      <div className="text-[11px] text-amber-300 pt-1">
+                        Расхождение статуса проекта и серий ({scanResult.projectVsEpisodeMismatch.length}):{' '}
+                        {scanResult.projectVsEpisodeMismatch.slice(0, 6).map((m) =>
+                          `${m.projectTitle} (${m.projectStatus}, серий: ${m.episodeCount})`
+                        ).join(' · ')}
+                        {scanResult.projectVsEpisodeMismatch.length > 6 ? '…' : ''}
+                      </div>
+                    )}
                     {scanResult.statusChanges.length > 0 && (
                       <div className="text-[11px] text-neutral-400 pt-1">
                         Обновлены статусы ({scanResult.statusChanges.length}):{' '}
@@ -415,10 +450,29 @@ export default function SettingsPanel() {
                         {scanResult.statusChanges.length > 6 ? '…' : ''}
                       </div>
                     )}
-                    {scanResult.errors.length > 0 && (
-                      <div className="text-[11px] text-amber-400 pt-1">
-                        Часть папок не удалось прочитать ({scanResult.errors.length}).
-                      </div>
+                    {((scanResult.unmatchedFiles?.length ?? 0) > 0 || (scanResult.parseErrors?.length ?? 0) > 0 || scanResult.errors.length > 0) && (
+                      <details className="text-[11px] text-neutral-400 pt-1">
+                        <summary className="cursor-pointer text-amber-400 hover:text-amber-300 select-none">
+                          Подробности диагностики (не сопоставлено: {scanResult.unmatchedFiles?.length ?? 0} · ошибок разбора: {scanResult.parseErrors?.length ?? 0} · ошибок чтения: {scanResult.errors.length})
+                        </summary>
+                        <div className="mt-1.5 pl-3 border-l border-neutral-800 space-y-1 max-h-40 overflow-y-auto text-[10px] text-neutral-400 font-mono">
+                          {scanResult.unmatchedFiles?.map((f, i) => {
+                            const label = typeof f === 'string' ? f : `${f.filePath} — ${f.reason}`;
+                            return (
+                              <div key={`um-${i}`} className="truncate" title={label}>[unmatched] {label}</div>
+                            );
+                          })}
+                          {scanResult.parseErrors?.map((e, i) => {
+                            const label = typeof e === 'string' ? e : `${e.filePath} — ${e.error}`;
+                            return (
+                              <div key={`pe-${i}`} className="text-amber-300/90 break-words">[parse] {label}</div>
+                            );
+                          })}
+                          {scanResult.errors.map((e, i) => (
+                            <div key={`err-${i}`} className="text-red-300/90 break-words">[read] {e}</div>
+                          ))}
+                        </div>
+                      </details>
                     )}
                   </div>
                 )}

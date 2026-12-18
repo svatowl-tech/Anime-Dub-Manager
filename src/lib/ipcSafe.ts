@@ -105,6 +105,15 @@ const HEAVY_CHANNELS: Record<string, number> = {
   'get-torrent-metadata': 30000,
   'anime365-download-subtitle': 20000,
   'anime365-start-direct-download': 30000,
+  'anicli-search': 30000,
+  'anicli-get-episodes': 30000,
+  'anicli-get-streams': 45000,
+  'anicli-download-episode': 600000,
+  'youtube-get-info': 45000,
+  'youtube-download': 600000,
+  'ytdlp-get-info': 45000,
+  'ytdlp-download': 600000,
+  'ytdlp-cancel-download': 15000,
   'telegram-download-file': 120000,
   'telegram-upload-file': 120000,
   'telegram-mtproto-download-audio': 180000,
@@ -156,6 +165,7 @@ const POLLING_CHANNELS = new Set([
   'telegram-mtproto-get-status',
   'telegram-mtproto-get-logs',
   'telegram-mtproto-check-qr',
+  'ytdlp-get-progress',
   'timing-save-state'
 ]);
 
