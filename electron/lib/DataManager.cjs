@@ -3,6 +3,12 @@ const path = require('path');
 const { z } = require('zod');
 const log = require('electron-log');
 const ProjectScanner = require('./ProjectScanner.cjs');
+const {
+  getEffectiveTimestamp,
+  mergeConfigRecord,
+  mergeEntityLists,
+  writeFileAtomic,
+} = require('./dataMerge.cjs');
 
 // Zod Schemas for validation
 const ParticipantSchema = z.object({
@@ -140,19 +146,10 @@ class DataManager {
   }
 
   /**
-   * Helper to extract valid timestamp from entity
+   * Helper to extract valid effective timestamp from entity
    */
   getItemTimestamp(item) {
-    if (!item) return 0;
-    if (item.updatedAt) {
-      const t = new Date(item.updatedAt).getTime();
-      if (!isNaN(t) && t > 0) return t;
-    }
-    if (item.createdAt) {
-      const t = new Date(item.createdAt).getTime();
-      if (!isNaN(t) && t > 0) return t;
-    }
-    return 0;
+    return getEffectiveTimestamp(item);
   }
 
   /**
@@ -203,80 +200,50 @@ class DataManager {
         
         if (folderData) {
           if (file === 'config.json') {
-            // Merge configs
-            const merged = { ...(localData || {}), ...folderData };
-            await this.saveData(file, merged);
+            const { merged, changed } = mergeConfigRecord(localData, folderData);
+            if (!localData || changed) {
+              await this.createBackup(file, 'presync');
+              await this.saveData(file, merged);
+            }
           } else {
-            // Entities: smart merge prioritizing newer updatedAt and preserving rich nested arrays
-            const mergedList = Array.isArray(localData) ? [...localData] : [];
-            const folderList = Array.isArray(folderData) ? folderData : [];
-
-            let deletedById = new Map();
-            let deletedEpByProjNum = new Map();
-            if (file === 'episodes.json' || file === 'projects.json') {
-              const tombFile = file === 'episodes.json' ? 'deleted_episodes.json' : 'deleted_projects.json';
-              const tombList = await this.getData(tombFile).catch(() => []);
-              if (Array.isArray(tombList)) {
-                for (const t of tombList) {
-                  if (!t) continue;
-                  const delTs = t.deletedAt ? new Date(t.deletedAt).getTime() : 0;
-                  if (t.id) deletedById.set(t.id, Math.max(deletedById.get(t.id) || 0, delTs));
-                  if (file === 'episodes.json' && t.projectId && typeof t.number === 'number') {
-                    const key = `${t.projectId}::${t.number}`;
-                    deletedEpByProjNum.set(key, Math.max(deletedEpByProjNum.get(key) || 0, delTs));
-                  }
-                }
-              }
+            const isEpisode = file === 'episodes.json';
+            const isProject = file === 'projects.json';
+            const isTombstoneList = file === 'deleted_episodes.json' || file === 'deleted_projects.json';
+            let tombList = [];
+            if (isEpisode || isProject) {
+              const tombFile = isEpisode ? 'deleted_episodes.json' : 'deleted_projects.json';
+              tombList = await this.getData(tombFile).catch(() => []);
             }
 
-            const isItemTombstoned = (item) => {
-              if (!item) return false;
-              const itemTs = this.getItemTimestamp(item);
-              if (item.id && deletedById.has(item.id) && deletedById.get(item.id) >= itemTs) return true;
-              if (file === 'episodes.json' && item.projectId && typeof item.number === 'number') {
-                const key = `${item.projectId}::${item.number}`;
-                if (deletedEpByProjNum.has(key) && deletedEpByProjNum.get(key) >= itemTs) return true;
-              }
-              return false;
-            };
-            
-            for (const folderItem of folderList) {
-              if (!folderItem || !folderItem.id) continue;
-              if (isItemTombstoned(folderItem)) continue;
+            const { merged, changed, stats } = mergeEntityLists(
+              Array.isArray(localData) ? localData : [],
+              Array.isArray(folderData) ? folderData : [],
+              tombList,
+              { isEpisode, isProject, isTombstoneList }
+            );
 
-              const existingIndex = mergedList.findIndex(item => item && item.id === folderItem.id);
-              if (existingIndex === -1) {
-                mergedList.push(folderItem);
-              } else {
-                const localItem = mergedList[existingIndex];
-                const localUpdate = this.getItemTimestamp(localItem);
-                const folderUpdate = this.getItemTimestamp(folderItem);
-                
-                let mergedItem;
-                if (folderUpdate > localUpdate) {
-                  mergedItem = { ...localItem, ...folderItem };
-                } else if (localUpdate > folderUpdate) {
-                  mergedItem = { ...folderItem, ...localItem };
-                } else {
-                  // Equal timestamps: preserve non-empty array fields from local if folder lacks them
-                  mergedItem = { ...localItem, ...folderItem };
-                  for (const key of Object.keys(localItem)) {
-                    if (Array.isArray(localItem[key]) && localItem[key].length > 0 && (!Array.isArray(folderItem[key]) || folderItem[key].length === 0)) {
-                      mergedItem[key] = localItem[key];
-                    } else if (localItem[key] && !folderItem[key]) {
-                      mergedItem[key] = localItem[key];
-                    }
-                  }
-                }
-                mergedList[existingIndex] = mergedItem;
+            if (!localData || changed) {
+              if (localData && changed) {
+                await this.createBackup(file, 'presync');
+              }
+              await this.saveData(file, merged);
+              log.info(
+                `DataManager: Merged ${file} from baseDir (added=${stats.added}, updated=${stats.updatedFromRemote}, keptLocal=${stats.keptLocalNewer})`
+              );
+            } else {
+              // Ensure baseDir receives newer local data if local is ahead
+              const folderDiff = mergeEntityLists(
+                Array.isArray(folderData) ? folderData : [],
+                merged,
+                tombList,
+                { isEpisode, isProject, isTombstoneList }
+              );
+              if (folderDiff.changed) {
+                const targetFolderPath = path.join(this.baseDir, file);
+                await writeFileAtomic(targetFolderPath, JSON.stringify(merged, null, 2));
+                log.info(`DataManager: Updated stale baseDir ${file} with newer local data.`);
               }
             }
-
-            const cleanedMergedList = (file === 'episodes.json' || file === 'projects.json')
-              ? mergedList.filter(item => !isItemTombstoned(item))
-              : mergedList;
-            
-            await this.saveData(file, cleanedMergedList);
           }
         } else if (localData) {
           // If no folder data but local data exists, sync it to the folder
@@ -285,7 +252,7 @@ class DataManager {
       }
       log.info('DataManager: Successfully synced local databases with working directory:', this.baseDir);
 
-      // Perform initial project scan and recovery
+      // Perform initial project scan and recovery (non-destructive, newest-wins)
       await ProjectScanner.scanAndRecoverAllProjects(
         (file) => this.getData(file),
         (file, data) => this.saveData(file, data),
@@ -376,7 +343,6 @@ class DataManager {
 
   async _performSave(filename, data) {
     const filePath = path.join(this.userDataPath, filename);
-    const tempPath = `${filePath}.tmp`;
 
     try {
       // 1. Validate data against Zod schema
@@ -384,31 +350,26 @@ class DataManager {
         Schemas[filename].parse(data);
       }
 
-      // 2. Create a backup before overwriting
+      // 2. Guard against sudden catastrophic shrink on core lists
+      if ((filename === 'projects.json' || filename === 'episodes.json') && Array.isArray(data)) {
+        try {
+          const prevStr = await fs.readFile(filePath, 'utf-8');
+          const prevArr = JSON.parse(prevStr);
+          if (Array.isArray(prevArr) && prevArr.length >= 3 && data.length < prevArr.length * 0.5) {
+            await this.createBackup(filename, 'preshrink');
+            log.warn(
+              `[DataManager] Large shrink detected for ${filename} (${prevArr.length} -> ${data.length}). Saved extra preshrink backup.`
+            );
+          }
+        } catch (_) {}
+      }
+
+      // 3. Create rolling + daily backup before overwriting
       await this.createBackup(filename);
 
-      // 3. Atomic Write: Write to a temporary file first
-      // Circular references are assumed to be handled by the caller (as per project state)
+      // 4. Atomic Write to userDataPath
       const json = JSON.stringify(data, null, 2);
-      await fs.writeFile(tempPath, json, 'utf-8');
-
-      // 4. Atomic Write: Rename temp file to original file (OS-level atomic operation)
-      // Retry logic for EPERM on Windows (often caused by Antivirus locks or short-lived open handles)
-      let renameSuccess = false;
-      let retries = 5;
-      while (!renameSuccess && retries > 0) {
-        try {
-          await fs.rename(tempPath, filePath);
-          renameSuccess = true;
-        } catch (renameErr) {
-          if (renameErr.code === 'EPERM' && retries > 1) {
-            retries--;
-            await new Promise(resolve => setTimeout(resolve, 50));
-          } else {
-            throw renameErr;
-          }
-        }
-      }
+      await writeFileAtomic(filePath, json);
       
       log.info(`DataManager: Successfully saved ${filename} atomically.`);
 
@@ -418,68 +379,111 @@ class DataManager {
         log.info('DataManager: Dynamically updated baseDir to:', this.baseDir);
       }
       
-      // If baseDir is configured, duplicate/sync the file as requested!
+      // If baseDir is configured, duplicate/sync the file atomically (prevents torn writes with Yandex.Disk)
       if (this.baseDir) {
         try {
-          await fs.mkdir(this.baseDir, { recursive: true });
           const targetFolderPath = path.join(this.baseDir, filename);
-          const json = JSON.stringify(data, null, 2);
-          await fs.writeFile(targetFolderPath, json, 'utf-8');
-          log.info(`DataManager: Duplicated/Synced ${filename} to working directory: ${targetFolderPath}`);
+          await writeFileAtomic(targetFolderPath, json);
+          log.info(`DataManager: Atomically synced ${filename} to working directory: ${targetFolderPath}`);
         } catch (syncErr) {
           log.error(`DataManager: Failed to sync ${filename} to working directory:`, syncErr);
         }
       }
     } catch (e) {
       log.error(`DataManager: Failed to save ${filename}:`, e);
-      
-      // Cleanup temp file if it exists
-      try {
-        await fs.unlink(tempPath);
-      } catch (unlinkError) {
-        // Ignore unlink errors
-      }
-      
       throw e;
     }
   }
 
   /**
-   * Create a timestamped backup of the file
+   * Create a timestamped backup (+ daily snapshot) of the file.
+   * Optional tag: 'presync' | 'preshrink' | null.
    */
-  async createBackup(filename) {
+  async createBackup(filename, tag = null) {
     const filePath = path.join(this.userDataPath, filename);
     try {
-      // Check if original file exists before backing up
       await fs.access(filePath);
-      
-      const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
+      await fs.mkdir(this.backupPath, { recursive: true });
+
+      const now = new Date();
+      const iso = now.toISOString();
+      const timestamp = iso.replace(/[:.]/g, '-');
+      const dateStr = iso.slice(0, 10);
+
+      if (tag) {
+        const taggedBackup = path.join(this.backupPath, `${filename}.${timestamp}.${tag}.bak`);
+        await fs.copyFile(filePath, taggedBackup);
+        await this.rotateTaggedBackups(filename, tag, 15);
+        return;
+      }
+
       const backupFile = path.join(this.backupPath, `${filename}.${timestamp}.bak`);
-      
       await fs.copyFile(filePath, backupFile);
-      
-      // Keep only the last 5 versions
+
+      // Keep one daily snapshot per day for long-term recovery (up to 30 days)
+      const dailyFile = path.join(this.backupPath, `${filename}.${dateStr}.daily.bak`);
+      try {
+        await fs.access(dailyFile);
+      } catch (_) {
+        await fs.copyFile(filePath, dailyFile);
+      }
+
       await this.rotateBackups(filename);
     } catch (e) {
       // File doesn't exist yet, skip backup
     }
   }
 
+  async rotateTaggedBackups(filename, tag, keepCount = 15) {
+    try {
+      const files = await fs.readdir(this.backupPath);
+      const suffix = `.${tag}.bak`;
+      const matched = files
+        .filter((f) => f.startsWith(`${filename}.`) && f.endsWith(suffix))
+        .sort()
+        .reverse();
+      if (matched.length > keepCount) {
+        for (const file of matched.slice(keepCount)) {
+          await fs.unlink(path.join(this.backupPath, file)).catch(() => {});
+        }
+      }
+    } catch (e) {
+      log.error(`DataManager: Failed to rotate ${tag} backups for ${filename}:`, e);
+    }
+  }
+
   /**
-   * Keep only the last 5 backups for a specific file
+   * Keep last 30 rolling backups and last 30 daily snapshots for a specific file
    */
   async rotateBackups(filename) {
     try {
       const files = await fs.readdir(this.backupPath);
-      const backups = files
-        .filter(f => f.startsWith(filename) && f.endsWith('.bak'))
+      const rolling = files
+        .filter(
+          (f) =>
+            f.startsWith(`${filename}.`) &&
+            f.endsWith('.bak') &&
+            !f.endsWith('.daily.bak') &&
+            !f.endsWith('.presync.bak') &&
+            !f.endsWith('.preshrink.bak')
+        )
         .sort()
         .reverse();
 
-      if (backups.length > 5) {
-        const toDelete = backups.slice(5);
-        for (const file of toDelete) {
-          await fs.unlink(path.join(this.backupPath, file));
+      if (rolling.length > 30) {
+        for (const file of rolling.slice(30)) {
+          await fs.unlink(path.join(this.backupPath, file)).catch(() => {});
+        }
+      }
+
+      const daily = files
+        .filter((f) => f.startsWith(`${filename}.`) && f.endsWith('.daily.bak'))
+        .sort()
+        .reverse();
+
+      if (daily.length > 30) {
+        for (const file of daily.slice(30)) {
+          await fs.unlink(path.join(this.backupPath, file)).catch(() => {});
         }
       }
     } catch (e) {

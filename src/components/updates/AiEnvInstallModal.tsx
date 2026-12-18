@@ -75,7 +75,11 @@ export function AiEnvInstallModal() {
   const isCudaMode = request.mode === 'cuda';
   const hasNvidia = Boolean(envStatus?.hasNvidiaGpu);
   const cudaAvailable = Boolean(envStatus?.cudaAddonAvailable ?? true);
-  const canInstallCuda = hasNvidia && cudaAvailable && !envStatus?.cudaActive;
+  const canInstallCuda = hasNvidia && cudaAvailable && (!envStatus?.cudaActive || Boolean(envStatus?.cudaNeedsSwitch));
+  const recommendedVariant: 'auto' | 'pascal' | 'default' = envStatus?.recommendedCudaVariant || 'auto';
+  const cudaLabel = envStatus?.requiresLegacyCuda
+    ? 'CUDA 11.8 (совместимость с Pascal / P104-100)'
+    : 'NVIDIA CUDA';
 
   const handleInstall = async () => {
     setStage('installing');
@@ -86,9 +90,9 @@ export function AiEnvInstallModal() {
         setProgress({
           status: 'downloading',
           percent: 0,
-          message: 'Подключение к серверу релизов (CUDA аддон)...',
+          message: `Подключение к серверу релизов (${cudaLabel})...`,
         });
-        await installCudaAddon();
+        await installCudaAddon(recommendedVariant);
       } else {
         setProgress({
           status: 'downloading',
@@ -101,9 +105,9 @@ export function AiEnvInstallModal() {
           setProgress({
             status: 'downloading',
             percent: 0,
-            message: 'Загрузка аддона аппаратного ускорения NVIDIA CUDA...',
+            message: `Загрузка аддона аппаратного ускорения ${cudaLabel}...`,
           });
-          await installCudaAddon();
+          await installCudaAddon(recommendedVariant);
         }
       }
 
@@ -186,11 +190,15 @@ export function AiEnvInstallModal() {
                 <div className="space-y-0.5">
                   <div className="text-xs font-semibold text-white flex items-center gap-1.5">
                     <Zap className="w-3.5 h-3.5 text-emerald-400" />
-                    <span>Подключить аппаратное ускорение NVIDIA GPU (CUDA)</span>
+                    <span>
+                      Подключить аппаратное ускорение {cudaLabel}
+                    </span>
                   </div>
                   <div className="text-[11px] text-neutral-400">
-                    Обнаружена видеокарта {envStatus?.gpuName || 'NVIDIA'}. Аддон скачивается в отдельном пакете и
-                    существенно ускоряет обработку аудио.
+                    Обнаружена видеокарта {envStatus?.gpuName || 'NVIDIA'}
+                    {envStatus?.isPascalGpu
+                      ? ' (архитектура Pascal) — будет загружена совместимая сборка CUDA 11.8 (cu118).'
+                      : '. Аддон скачивается в отдельном пакете и существенно ускоряет обработку аудио.'}
                   </div>
                 </div>
               </label>

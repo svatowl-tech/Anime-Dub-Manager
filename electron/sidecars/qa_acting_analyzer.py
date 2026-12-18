@@ -1474,6 +1474,13 @@ def compute_cosine(vec_a, vec_b) -> float:
 def get_compute_device():
     import torch
     if torch.cuda.is_available():
+        try:
+            major, _minor = torch.cuda.get_device_capability(0)
+            # Pascal (sm_60/61, e.g. P104-100) and Maxwell lack Tensor Cores; FP16 runs at 1/64 throughput or errors.
+            if major < 7:
+                return torch.device("cuda"), torch.float32
+        except Exception:
+            return torch.device("cuda"), torch.float32
         return torch.device("cuda"), torch.float16
     return torch.device("cpu"), torch.float32
 

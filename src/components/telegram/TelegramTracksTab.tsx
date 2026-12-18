@@ -106,7 +106,9 @@ export const TelegramTracksTab: React.FC<TelegramTracksTabProps> = ({
             role: 'SOUND_ENGINEER'
           });
           if (res && res.success && res.epDir) {
-            setTargetDir(`${res.epDir}/Дорожки_Telegram`);
+            const sep = String(res.epDir).includes('\\') ? '\\' : '/';
+            const cleanEpDir = String(res.epDir).replace(/[\\/]+$/, '');
+            setTargetDir(`${cleanEpDir}${sep}Дорожки_Telegram`);
           }
         } catch {}
       }
@@ -146,7 +148,7 @@ export const TelegramTracksTab: React.FC<TelegramTracksTabProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [selectedChatId, isCustomPeer, isConnected]);
+  }, [selectedChatId, customChatPeer, isCustomPeer, isConnected]);
 
   const handleLoadAudioFiles = async () => {
     if (!isConnected) {

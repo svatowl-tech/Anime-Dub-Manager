@@ -250,6 +250,13 @@ function registerTelegramHandlers(getData, saveData, userDataPath) {
       return await service.testConnection();
     })
   );
+
+  ipcMain.handle(
+    'telegram-mtproto-test-network',
+    wrapIpcHandler(async (event, overrides = {}) => {
+      return await service.testNetwork(overrides);
+    })
+  );
 }
 
 async function cleanupTelegramHandlers() {

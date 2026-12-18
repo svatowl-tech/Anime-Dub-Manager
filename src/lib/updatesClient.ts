@@ -17,12 +17,35 @@ export interface AiEnvStatusDto {
   needsInstall: boolean;
   updateAvailable: boolean;
   hashMismatch?: boolean;
-  // NVIDIA CUDA properties
+  // GPU architecture & Pascal detection
   hasNvidiaGpu?: boolean;
   gpuName?: string | null;
-  gpus?: Array<{ name: string; index: string; memoryMb?: number | null }>;
+  gpus?: Array<{
+    name: string;
+    index: string;
+    memoryMb?: number | null;
+    computeCapability?: string | null;
+    driverVersion?: string | null;
+    architecture?: string;
+    isPascalGpu?: boolean;
+  }>;
+  architecture?: string;
+  computeCapability?: string | null;
+  driverVersion?: string | null;
+  isPascalGpu?: boolean;
+  requiresLegacyCuda?: boolean;
+  recommendedCudaVariant?: 'pascal' | 'default';
+  // NVIDIA CUDA properties
   cudaActive?: boolean;
+  cudaCompatible?: boolean;
+  cudaError?: string | null;
   cudaInstalled?: boolean;
+  cudaVariant?: 'pascal' | 'default';
+  cudaVariantInstalled?: string | null;
+  cudaNeedsSwitch?: boolean;
+  cudaVersionTarget?: string | null;
+  cudaWheelTag?: string | null;
+  cudaAssetLabel?: string | null;
   cudaAddonAvailable?: boolean;
   cudaAssetUrl?: string | null;
   cudaAssetSize?: number | null;
@@ -151,8 +174,16 @@ export async function installOrUpdateAiEnv(force = false): Promise<{ success: bo
   return res;
 }
 
-export async function installCudaAddon(): Promise<{ success: boolean; cudaActive: boolean; status: AiEnvStatusDto }> {
-  const res = unwrapIpc(await ipcRenderer.invoke('install-cuda-addon'));
+export async function installCudaAddon(
+  variant: 'auto' | 'pascal' | 'default' = 'auto'
+): Promise<{ success: boolean; cudaActive: boolean; cudaVariant?: string; cudaError?: string | null; status: AiEnvStatusDto | UnifiedUpdateStatus }> {
+  if (isWeb) {
+    return await fetchJson('/api/updates/install-cuda', {
+      method: 'POST',
+      body: JSON.stringify({ variant }),
+    });
+  }
+  const res = unwrapIpc(await ipcRenderer.invoke('install-cuda-addon', { variant }));
   return res;
 }
 

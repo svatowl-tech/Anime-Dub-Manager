@@ -7,6 +7,33 @@ export interface QuickUploadLink {
   url: string;
 }
 
+export type TelegramTransportMode = 'auto' | 'tcp' | 'wss';
+export type TelegramSenderMode = 'auto' | 'mtproto' | 'bot';
+export type TelegramProxyType = 'none' | 'socks5' | 'http' | 'mtproxy';
+
+export interface TelegramProxyConfig {
+  enabled: boolean;
+  type: TelegramProxyType;
+  host: string;
+  port: number;
+  username?: string;
+  password?: string;
+  secret?: string;
+}
+
+export interface TelegramNetworkProbeResult {
+  success?: boolean;
+  transportMode: TelegramTransportMode;
+  proxyEnabled: boolean;
+  proxyType: TelegramProxyType;
+  proxyReachable: { ok: boolean; latencyMs: number; error: string | null } | null;
+  mtprotoTcp: { ok: boolean; latencyMs: number; error: string | null } | null;
+  mtprotoWss: { ok: boolean; latencyMs: number; error: string | null } | null;
+  botApi: { ok: boolean; statusCode?: number; latencyMs: number; error: string | null } | null;
+  recommendedTransport: TelegramTransportMode;
+  summary: string;
+}
+
 export interface TelegramMTProtoSettings {
   apiId: number | string;
   apiHash: string;
@@ -16,6 +43,10 @@ export interface TelegramMTProtoSettings {
   autoPin: boolean;
   autoNotify: boolean;
   parseMode: 'html' | 'md';
+  transportMode?: TelegramTransportMode;
+  senderMode?: TelegramSenderMode;
+  proxy?: TelegramProxyConfig;
+  isUsingDefaultApi?: boolean;
   headerTemplate: string;
   footerTemplate: string;
   startNoticeTemplate?: string;
@@ -36,6 +67,7 @@ export interface TelegramMTProtoMe {
 export interface TelegramMTProtoStatus {
   status: 'disconnected' | 'code_sent' | 'password_required' | 'connected';
   me: TelegramMTProtoMe | null;
+  transport?: string;
   botConnected?: boolean;
   botMe?: {
     id: number;

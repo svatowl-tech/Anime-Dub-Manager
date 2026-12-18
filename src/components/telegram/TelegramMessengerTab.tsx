@@ -8,7 +8,8 @@ import {
   X,
   FileText,
   RefreshCw,
-  Hash
+  Hash,
+  AlertTriangle
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { ipcSafe } from '../../lib/ipcSafe';
@@ -34,6 +35,7 @@ export const TelegramMessengerTab: React.FC<TelegramMessengerTabProps> = ({
 }) => {
   const [messages, setMessages] = useState<Record<string, TelegramChatMessage[]>>({});
   const [isLoadingMessages, setIsLoadingMessages] = useState<boolean>(false);
+  const [loadError, setLoadError] = useState<string>('');
   const [inputMessage, setInputMessage] = useState<string>('');
   const [isSilent, setIsSilent] = useState<boolean>(false);
   const [isPin, setIsPin] = useState<boolean>(false);
@@ -42,7 +44,6 @@ export const TelegramMessengerTab: React.FC<TelegramMessengerTabProps> = ({
   const [chatSearch, setChatSearch] = useState<string>('');
   const [customPeerInput, setCustomPeerInput] = useState<string>('');
 
-  // Forum Topics state
   const [topics, setTopics] = useState<TelegramForumTopic[]>([]);
   const [selectedTopicId, setSelectedTopicId] = useState<string>('');
 
@@ -63,7 +64,12 @@ export const TelegramMessengerTab: React.FC<TelegramMessengerTabProps> = ({
         }
       : dialogs[0] || null);
 
-  const currentChatKey = `${currentDialog?.id || 'default'}_${selectedTopicId || 'all'}`;
+  const activePeer =
+    customPeerInput.trim() ||
+    currentDialog?.id ||
+    (currentDialog?.username ? `@${currentDialog.username}` : '');
+
+  const currentChatKey = `${activePeer || 'default'}_${selectedTopicId || 'all'}`;
   const chatMessages = messages[currentChatKey] || [
     {
       id: 'welcome-1',
@@ -71,7 +77,7 @@ export const TelegramMessengerTab: React.FC<TelegramMessengerTabProps> = ({
       text: isConnected
         ? 'Выберите диалог слева (и при необходимости тему форума сверху) для чтения и отправки сообщений напрямую в Telegram.'
         : hasBot
-        ? 'Подключен Bot API. Вы можете отправлять сообщения в каналы и чаты, указав @username или ID.'
+        ? 'Подключен резервный Bot API. Вы можете отправлять сообщения и файлы в каналы и чаты, указав @username или ID.'
         : 'Подключение к Telegram отсутствует. Войдите через QR-код, телефон или StringSession, чтобы загрузить ваши чаты и сообщения.',
       time: new Date().toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' }),
       isMe: false,
@@ -79,20 +85,17 @@ export const TelegramMessengerTab: React.FC<TelegramMessengerTabProps> = ({
     }
   ];
 
-  // Load Forum Topics when dialog changes
+  // Load Forum Topics when dialog or customPeerInput changes
   useEffect(() => {
-    if (!currentDialog || !isConnected) {
+    if (!activePeer || !isConnected) {
       setTopics([]);
       setSelectedTopicId('');
       return;
     }
 
     let cancelled = false;
-    const peer = currentDialog.id || (currentDialog.username ? `@${currentDialog.username}` : '');
-    if (!peer) return;
-
     ipcSafe
-      .invoke('telegram-mtproto-get-forum-topics', { chatId: peer, limit: 100 })
+      .invoke('telegram-mtproto-get-forum-topics', { chatId: activePeer, limit: 100 })
       .then((res) => {
         if (!cancelled && res && Array.isArray(res.topics)) {
           setTopics(res.topics);
@@ -106,25 +109,25 @@ export const TelegramMessengerTab: React.FC<TelegramMessengerTabProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [currentDialog?.id, isConnected]);
+  }, [activePeer, isConnected]);
 
   useEffect(() => {
-    if (currentDialog && isConnected) {
-      loadMessagesForChat(currentDialog, selectedTopicId);
+    if (activePeer && isConnected) {
+      loadMessagesForPeer(activePeer, selectedTopicId);
+    } else {
+      setLoadError('');
     }
-  }, [currentDialog?.id, selectedTopicId, isConnected]);
+  }, [activePeer, selectedTopicId, isConnected]);
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [chatMessages.length, currentChatKey]);
 
-  const loadMessagesForChat = async (dialog: TelegramMTProtoDialog, topicIdStr = '') => {
-    if (!isConnected) return;
-    const peer = dialog.id || (dialog.username ? `@${dialog.username}` : '');
-    if (!peer) return;
-
-    const key = `${dialog.id}_${topicIdStr || 'all'}`;
+  const loadMessagesForPeer = async (peer: string, topicIdStr = '') => {
+    if (!isConnected || !peer) return;
+    const key = `${peer}_${topicIdStr || 'all'}`;
     setIsLoadingMessages(true);
+    setLoadError('');
     try {
       const res = await ipcSafe.invoke('telegram-mtproto-get-messages', {
         chatId: peer,
@@ -140,6 +143,8 @@ export const TelegramMessengerTab: React.FC<TelegramMessengerTabProps> = ({
         }));
       }
     } catch (e: any) {
+      const msg = e?.message || 'Не удалось загрузить историю сообщений';
+      setLoadError(msg);
       console.warn('Could not load chat messages:', e);
     } finally {
       setIsLoadingMessages(false);
@@ -164,31 +169,26 @@ export const TelegramMessengerTab: React.FC<TelegramMessengerTabProps> = ({
     if (!inputMessage.trim() && !mediaPath) return;
 
     const textToSend = inputMessage.trim();
-    const targetPeer =
-      customPeerInput.trim() ||
-      currentDialog?.id ||
-      (currentDialog?.username ? `@${currentDialog.username}` : '');
-
-    if (!targetPeer) {
+    if (!activePeer) {
       toast.error('Выберите чат или укажите @username получателя');
       return;
     }
 
     setIsSending(true);
     try {
-      await ipcSafe.invoke('telegram-mtproto-send-post', {
-        targetPeer,
+      const res = await ipcSafe.invoke('telegram-mtproto-send-post', {
+        targetPeer: activePeer,
         topicId: selectedTopicId ? Number(selectedTopicId) : undefined,
         text: textToSend,
         mediaPath: mediaPath || undefined,
         silent: isSilent,
         pin: isPin,
-        parseMode: 'html'
+        parseMode: 'plain'
       });
 
       const newMsg: TelegramChatMessage = {
-        id: String(Date.now()),
-        senderName: 'Вы',
+        id: String(res?.messageId || Date.now()),
+        senderName: res?.via === 'bot' ? 'Бот (резерв)' : 'Вы',
         text: textToSend || (mediaPath ? `📎 Файл: ${mediaPath.split(/[\\/]/).pop()}` : ''),
         time: new Date().toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' }),
         isMe: true,
@@ -204,7 +204,11 @@ export const TelegramMessengerTab: React.FC<TelegramMessengerTabProps> = ({
 
       setInputMessage('');
       setMediaPath('');
-      toast.success('Сообщение отправлено');
+      toast.success(
+        res?.via === 'bot'
+          ? 'Сообщение отправлено через резервного бота'
+          : 'Сообщение отправлено'
+      );
     } catch (err: any) {
       toast.error(err.message || 'Ошибка отправки сообщения');
     } finally {
@@ -236,10 +240,13 @@ export const TelegramMessengerTab: React.FC<TelegramMessengerTabProps> = ({
           }
         ]
       });
-      if (res && typeof res === 'string') {
-        setMediaPath(res);
-      } else if (res && res.filePath) {
-        setMediaPath(res.filePath);
+      if (res?.canceled) return;
+      const picked =
+        typeof res === 'string'
+          ? res
+          : res?.path || res?.filePath || res?.filePaths?.[0] || '';
+      if (picked) {
+        setMediaPath(picked);
       }
     } catch (e) {
       console.warn('File attach canceled:', e);
@@ -309,7 +316,7 @@ export const TelegramMessengerTab: React.FC<TelegramMessengerTabProps> = ({
             </div>
           ) : (
             filteredDialogs.map((d) => {
-              const isSelected = currentDialog && currentDialog.id === d.id;
+              const isSelected = currentDialog && currentDialog.id === d.id && !customPeerInput.trim();
               return (
                 <button
                   key={d.id}
@@ -318,7 +325,7 @@ export const TelegramMessengerTab: React.FC<TelegramMessengerTabProps> = ({
                     onSelectChat(d.id);
                   }}
                   className={`w-full p-3 text-left flex items-center gap-2.5 transition cursor-pointer ${
-                    isSelected ? 'bg-sky-600/15' : 'hover:bg-neutral-850'
+                    isSelected ? 'bg-sky-600/15' : 'hover:bg-neutral-800/70'
                   }`}
                 >
                   <div
@@ -365,7 +372,9 @@ export const TelegramMessengerTab: React.FC<TelegramMessengerTabProps> = ({
                 {customPeerInput.trim() || (currentDialog ? currentDialog.title : 'Выберите чат')}
               </h3>
               <p className="text-[11px] text-neutral-400">
-                {currentDialog?.username
+                {customPeerInput.trim()
+                  ? customPeerInput.trim()
+                  : currentDialog?.username
                   ? `@${currentDialog.username} · ID: ${currentDialog.id}`
                   : currentDialog?.id || 'Telegram MTProto'}
               </p>
@@ -388,9 +397,9 @@ export const TelegramMessengerTab: React.FC<TelegramMessengerTabProps> = ({
               </select>
             )}
 
-            {currentDialog && isConnected && (
+            {activePeer && isConnected && (
               <button
-                onClick={() => loadMessagesForChat(currentDialog, selectedTopicId)}
+                onClick={() => loadMessagesForPeer(activePeer, selectedTopicId)}
                 disabled={isLoadingMessages}
                 className="p-1.5 px-2.5 rounded-lg bg-neutral-800 hover:bg-neutral-700 text-neutral-300 hover:text-white text-xs flex items-center gap-1.5 cursor-pointer"
                 title="Обновить историю сообщений"
@@ -401,6 +410,23 @@ export const TelegramMessengerTab: React.FC<TelegramMessengerTabProps> = ({
             )}
           </div>
         </div>
+
+        {/* Inline Message Load Error */}
+        {loadError && (
+          <div className="mx-4 mt-3 p-3 bg-red-950/40 border border-red-800/60 rounded-xl flex items-center justify-between gap-2 text-xs text-red-200">
+            <div className="flex items-center gap-2">
+              <AlertTriangle className="w-4 h-4 text-red-400 shrink-0" />
+              <span>{loadError}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => activePeer && loadMessagesForPeer(activePeer, selectedTopicId)}
+              className="px-2.5 py-1 bg-neutral-800 hover:bg-neutral-700 text-white rounded-lg text-[11px] font-semibold cursor-pointer shrink-0"
+            >
+              Повторить
+            </button>
+          </div>
+        )}
 
         {/* Messages List */}
         <div className="flex-1 overflow-y-auto p-4 space-y-3 select-text">

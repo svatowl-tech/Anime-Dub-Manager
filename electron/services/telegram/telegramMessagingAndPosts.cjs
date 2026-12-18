@@ -1,8 +1,17 @@
 const fs = require('fs');
+const path = require('path');
 const https = require('https');
-const { Api } = require('telegram');
+const {
+  createHttpsAgentForProxy,
+  detectBotMediaSpec,
+  normalizeSenderMode
+} = require('./telegramNetwork.cjs');
+const {
+  createTranslatedError,
+  extractTelegramErrorCode
+} = require('./telegramErrorTranslator.cjs');
 
-function fetchHttpsHtml(urlStr, redirectCount = 0) {
+function fetchHttpsHtml(urlStr, agent = undefined, redirectCount = 0) {
   return new Promise((resolve, reject) => {
     if (redirectCount > 4) {
       return reject(new Error('Too many redirects'));
@@ -10,6 +19,7 @@ function fetchHttpsHtml(urlStr, redirectCount = 0) {
     const req = https.get(
       urlStr,
       {
+        agent,
         headers: {
           'User-Agent':
             'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
@@ -28,7 +38,7 @@ function fetchHttpsHtml(urlStr, redirectCount = 0) {
           const nextUrl = res.headers.location.startsWith('http')
             ? res.headers.location
             : `https://t.me${res.headers.location}`;
-          return resolve(fetchHttpsHtml(nextUrl, redirectCount + 1));
+          return resolve(fetchHttpsHtml(nextUrl, agent, redirectCount + 1));
         }
 
         let body = '';
@@ -41,7 +51,7 @@ function fetchHttpsHtml(urlStr, redirectCount = 0) {
     req.on('error', (err) => reject(err));
     req.on('timeout', () => {
       req.destroy();
-      reject(new Error('Timeout fetching public Telegram channel page'));
+      reject(new Error('TIMEOUT'));
     });
   });
 }
@@ -133,11 +143,24 @@ function parsePublicWebPreviewPosts(html, channelUsername, query = '', limit = 5
   return filtered.slice(0, Math.max(1, Number(limit) || 50));
 }
 
+function normalizeParseMode(parseMode) {
+  const v = String(parseMode || 'html').trim().toLowerCase();
+  if (v === 'plain' || v === 'none' || v === 'text') return 'plain';
+  if (v === 'md' || v === 'markdown') return 'md';
+  return 'html';
+}
+
 class TelegramMessagingAndPostsService {
   constructor(configStore, entityResolver, authEngine) {
     this.configStore = configStore;
     this.entityResolver = entityResolver;
     this.authEngine = authEngine;
+  }
+
+  _translate(err) {
+    return createTranslatedError(err, {
+      usingProxy: Boolean(this.configStore.settings.proxy?.enabled)
+    });
   }
 
   async getChatMessages({ chatPeer, topicId, limit = 50 } = {}) {
@@ -146,62 +169,245 @@ class TelegramMessagingAndPostsService {
       throw new Error('Подключите аккаунт Telegram MTProto для чтения сообщений чата');
     }
 
+    try {
+      const client = this.authEngine.client;
+      const inputPeer = await this.entityResolver.resolvePeer(client, chatPeer);
+      const fetchLimit = Math.min(150, Math.max(10, Number(limit) || 50));
+      const numericTopicId = topicId ? Number(topicId) : null;
+
+      const params = { limit: fetchLimit };
+      if (numericTopicId && !Number.isNaN(numericTopicId)) {
+        params.replyTo = numericTopicId;
+      }
+
+      const rawMessages = await client.getMessages(inputPeer, params);
+      const formatted = [];
+
+      for (const msg of rawMessages || []) {
+        if (!msg) continue;
+        const text = String(msg.message || '').trim();
+        const hasMedia = Boolean(msg.media);
+        if (!text && !hasMedia) continue;
+
+        const isMe = Boolean(msg.out);
+        let senderName = isMe ? 'Вы' : 'Участник';
+        const sender = msg.sender || msg._sender;
+        if (!isMe && sender) {
+          senderName =
+            [sender.firstName, sender.lastName].filter(Boolean).join(' ') ||
+            sender.title ||
+            (sender.username ? `@${sender.username}` : 'Участник');
+        }
+
+        let mediaLabel = undefined;
+        if (hasMedia) {
+          const doc = msg.media?.document;
+          const attrs = Array.isArray(doc?.attributes) ? doc.attributes : [];
+          const fnAttr = attrs.find((a) => a.className === 'DocumentAttributeFilename');
+          mediaLabel = fnAttr?.fileName || (msg.media?.photo ? 'photo.jpg' : 'media_attachment');
+        }
+
+        const dt = msg.date ? new Date(msg.date * 1000) : new Date();
+        const timeStr = dt.toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' });
+
+        formatted.push({
+          id: String(msg.id),
+          senderName,
+          text: text || (mediaLabel ? `📎 Медиафайл: ${mediaLabel}` : ''),
+          time: timeStr,
+          isMe,
+          mediaPath: mediaLabel,
+          isPinned: Boolean(msg.pinned),
+          topicId: msg.replyTo?.replyToTopId || msg.replyTo?.replyToMsgId || undefined
+        });
+      }
+
+      formatted.reverse();
+      return {
+        success: true,
+        messages: formatted
+      };
+    } catch (err) {
+      throw this._translate(err);
+    }
+  }
+
+  async _sendViaMtproto({ peerStr, numericTopicId, text, mode, silent, pin, scheduleDate, mediaPath }) {
+    const isConnected = await this.authEngine.ensureConnected();
+    if (!isConnected || !this.authEngine.client) {
+      throw new Error('Личный аккаунт Telegram (MTProto) не подключен');
+    }
+
     const client = this.authEngine.client;
-    const inputPeer = await this.entityResolver.resolvePeer(client, chatPeer);
-    const fetchLimit = Math.min(150, Math.max(10, Number(limit) || 50));
-    const numericTopicId = topicId ? Number(topicId) : null;
+    const inputPeer = await this.entityResolver.resolvePeer(client, peerStr);
 
-    const params = { limit: fetchLimit };
+    let scheduleTs = undefined;
+    if (scheduleDate) {
+      const parsedTime = new Date(scheduleDate).getTime();
+      if (!Number.isNaN(parsedTime) && parsedTime > Date.now() + 15000) {
+        scheduleTs = Math.floor(parsedTime / 1000);
+      }
+    }
+
+    const sendOptions = {
+      message: String(text || ''),
+      silent: Boolean(silent),
+      schedule: scheduleTs
+    };
+
+    if (mode === 'html') sendOptions.parseMode = 'html';
+    else if (mode === 'md') sendOptions.parseMode = 'markdown';
+
     if (numericTopicId && !Number.isNaN(numericTopicId)) {
-      params.replyTo = numericTopicId;
+      sendOptions.replyTo = numericTopicId;
     }
 
-    const rawMessages = await client.getMessages(inputPeer, params);
-    const formatted = [];
-
-    for (const msg of rawMessages) {
-      if (!msg) continue;
-      const text = String(msg.message || '').trim();
-      const hasMedia = Boolean(msg.media);
-      if (!text && !hasMedia) continue;
-
-      const isMe = Boolean(msg.out);
-      let senderName = isMe ? 'Вы' : 'Участник';
-      const sender = msg.sender || msg._sender;
-      if (!isMe && sender) {
-        senderName =
-          [sender.firstName, sender.lastName].filter(Boolean).join(' ') ||
-          sender.title ||
-          (sender.username ? `@${sender.username}` : 'Участник');
-      }
-
-      let mediaLabel = undefined;
-      if (hasMedia) {
-        const doc = msg.media?.document;
-        const attrs = Array.isArray(doc?.attributes) ? doc.attributes : [];
-        const fnAttr = attrs.find((a) => a.className === 'DocumentAttributeFilename');
-        mediaLabel = fnAttr?.fileName || (msg.media?.photo ? 'photo.jpg' : 'media_attachment');
-      }
-
-      const dt = msg.date ? new Date(msg.date * 1000) : new Date();
-      const timeStr = dt.toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' });
-
-      formatted.push({
-        id: String(msg.id),
-        senderName,
-        text: text || (mediaLabel ? `📎 Медиафайл: ${mediaLabel}` : ''),
-        time: timeStr,
-        isMe,
-        mediaPath: mediaLabel,
-        isPinned: Boolean(msg.pinned),
-        topicId: msg.replyTo?.replyToTopId || msg.replyTo?.replyToMsgId || undefined
-      });
+    const cleanMediaPath = mediaPath ? String(mediaPath).trim() : '';
+    if (cleanMediaPath && fs.existsSync(cleanMediaPath)) {
+      sendOptions.file = cleanMediaPath;
     }
 
-    formatted.reverse();
+    let sentMsg;
+    try {
+      sentMsg = await client.sendMessage(inputPeer, sendOptions);
+    } catch (err) {
+      // Retry as plain text if markup parsing failed
+      if (mode !== 'plain' && extractTelegramErrorCode(err) === 'ENTITY_PARSE_ERROR') {
+        const plainOptions = { ...sendOptions };
+        delete plainOptions.parseMode;
+        sentMsg = await client.sendMessage(inputPeer, plainOptions);
+      } else {
+        throw err;
+      }
+    }
+
+    if (pin && sentMsg && sentMsg.id && !scheduleTs) {
+      try {
+        await client.pinMessage(inputPeer, sentMsg.id, { notify: !silent });
+      } catch (pinErr) {
+        this.configStore.addLog(
+          'warn',
+          'Post',
+          `Сообщение отправлено, но закрепить не удалось: ${pinErr.message}`
+        );
+      }
+    }
+
+    this.configStore.addLog(
+      'info',
+      'Post',
+      `Сообщение отправлено через личный аккаунт MTProto в ${peerStr} (ID: ${sentMsg?.id || 'ok'})`
+    );
+
     return {
       success: true,
-      messages: formatted
+      via: 'mtproto',
+      messageId: sentMsg?.id || Date.now()
+    };
+  }
+
+  async _sendViaBot({ peerStr, numericTopicId, text, mode, silent, pin, mediaPath }) {
+    const botToken = String(this.configStore.settings.botToken || '').trim();
+    if (!botToken) {
+      throw new Error('Токен резервного Telegram-бота не указан');
+    }
+
+    const cleanMediaPath = mediaPath ? String(mediaPath).trim() : '';
+    const hasMediaFile = Boolean(cleanMediaPath && fs.existsSync(cleanMediaPath));
+    const botParseMode = mode === 'md' ? 'Markdown' : mode === 'html' ? 'HTML' : undefined;
+
+    let sent;
+    if (hasMediaFile) {
+      const mediaSpec = detectBotMediaSpec(cleanMediaPath);
+      const buffer = await fs.promises.readFile(cleanMediaPath);
+      const fields = {
+        chat_id: peerStr,
+        caption: String(text || '').slice(0, 1024),
+        disable_notification: Boolean(silent) ? 'true' : 'false'
+      };
+      if (botParseMode) fields.parse_mode = botParseMode;
+      if (numericTopicId && !Number.isNaN(numericTopicId)) {
+        fields.message_thread_id = String(numericTopicId);
+      }
+
+      const fileSpec = {
+        field: mediaSpec.field,
+        fileName: path.basename(cleanMediaPath),
+        mime: mediaSpec.mime,
+        buffer
+      };
+
+      try {
+        sent = await this.authEngine.callBotApiMultipart(
+          botToken,
+          mediaSpec.method,
+          fields,
+          fileSpec
+        );
+      } catch (err) {
+        if (botParseMode && extractTelegramErrorCode(err) === 'ENTITY_PARSE_ERROR') {
+          const fallbackFields = { ...fields };
+          delete fallbackFields.parse_mode;
+          sent = await this.authEngine.callBotApiMultipart(
+            botToken,
+            mediaSpec.method,
+            fallbackFields,
+            fileSpec
+          );
+        } else {
+          throw err;
+        }
+      }
+    } else {
+      const payload = {
+        chat_id: peerStr,
+        text: String(text || ''),
+        disable_notification: Boolean(silent)
+      };
+      if (botParseMode) payload.parse_mode = botParseMode;
+      if (numericTopicId && !Number.isNaN(numericTopicId)) {
+        payload.message_thread_id = numericTopicId;
+      }
+
+      try {
+        sent = await this.authEngine.callBotApiJson(botToken, 'sendMessage', payload);
+      } catch (err) {
+        if (botParseMode && extractTelegramErrorCode(err) === 'ENTITY_PARSE_ERROR') {
+          const fallbackPayload = { ...payload };
+          delete fallbackPayload.parse_mode;
+          sent = await this.authEngine.callBotApiJson(botToken, 'sendMessage', fallbackPayload);
+        } else {
+          throw err;
+        }
+      }
+    }
+
+    if (pin && sent && sent.message_id) {
+      try {
+        await this.authEngine.callBotApiJson(botToken, 'pinChatMessage', {
+          chat_id: peerStr,
+          message_id: sent.message_id,
+          disable_notification: Boolean(silent)
+        });
+      } catch (pinErr) {
+        this.configStore.addLog(
+          'warn',
+          'BotAPI',
+          `Сообщение отправлено ботом, но закрепить не удалось: ${pinErr.message}`
+        );
+      }
+    }
+
+    this.configStore.addLog(
+      'info',
+      'BotAPI',
+      `Сообщение${hasMediaFile ? ' с медиафайлом' : ''} отправлено через Bot API в ${peerStr} (ID: ${sent?.message_id})`
+    );
+
+    return {
+      success: true,
+      via: 'bot',
+      messageId: sent?.message_id || Date.now()
     };
   }
 
@@ -213,7 +419,8 @@ class TelegramMessagingAndPostsService {
     silent = false,
     pin = false,
     scheduleDate,
-    mediaPath
+    mediaPath,
+    senderMode
   } = {}) {
     const peerStr = String(targetPeer || this.configStore.settings.defaultChannelId || '').trim();
     if (!peerStr) {
@@ -221,102 +428,75 @@ class TelegramMessagingAndPostsService {
     }
 
     const numericTopicId = topicId ? Number(topicId) : undefined;
-    const isConnected = await this.authEngine.ensureConnected();
+    const mode = normalizeParseMode(parseMode);
+    const effectiveSenderMode = normalizeSenderMode(
+      senderMode || this.configStore.settings.senderMode || 'auto'
+    );
+    const hasBotToken = Boolean(String(this.configStore.settings.botToken || '').trim());
 
-    // 1. Send via MTProto if connected
-    if (isConnected && this.authEngine.client) {
-      const client = this.authEngine.client;
-      const inputPeer = await this.entityResolver.resolvePeer(client, peerStr);
-
-      let scheduleTs = undefined;
+    if (effectiveSenderMode === 'bot') {
       if (scheduleDate) {
-        const parsedTime = new Date(scheduleDate).getTime();
-        if (!Number.isNaN(parsedTime) && parsedTime > Date.now() + 15000) {
-          scheduleTs = Math.floor(parsedTime / 1000);
-        }
+        throw new Error('Отложенная отправка доступна только через личный аккаунт MTProto');
       }
+      return await this._sendViaBot({ peerStr, numericTopicId, text, mode, silent, pin, mediaPath });
+    }
 
-      const sendOptions = {
-        message: String(text || ''),
-        parseMode: parseMode === 'md' ? 'markdown' : 'html',
-        silent: Boolean(silent),
-        schedule: scheduleTs
-      };
+    let mtprotoError = null;
+    try {
+      return await this._sendViaMtproto({
+        peerStr,
+        numericTopicId,
+        text,
+        mode,
+        silent,
+        pin,
+        scheduleDate,
+        mediaPath
+      });
+    } catch (err) {
+      mtprotoError = this._translate(err);
+      this.configStore.addLog(
+        'warn',
+        'Post',
+        `Отправка через личный аккаунт не удалась: ${mtprotoError.message}`
+      );
+    }
 
-      if (numericTopicId && !Number.isNaN(numericTopicId)) {
-        sendOptions.replyTo = numericTopicId;
-      }
-
-      if (mediaPath && String(mediaPath).trim() && fs.existsSync(String(mediaPath).trim())) {
-        sendOptions.file = String(mediaPath).trim();
-      }
-
-      const sentMsg = await client.sendMessage(inputPeer, sendOptions);
-
-      if (pin && sentMsg && sentMsg.id && !scheduleTs) {
-        try {
-          await client.pinMessage(inputPeer, sentMsg.id, { notify: !silent });
-        } catch (pinErr) {
-          this.configStore.addLog(
-            'warn',
-            'Post',
-            `Сообщение отправлено, но закрепить не удалось: ${pinErr.message}`
-          );
-        }
-      }
-
+    // Automatic fallback to Bot API in 'auto' mode (unless message is scheduled)
+    if (effectiveSenderMode === 'auto' && hasBotToken && !scheduleDate) {
       this.configStore.addLog(
         'info',
         'Post',
-        `Сообщение отправлено через MTProto в ${peerStr} (ID: ${sentMsg?.id || 'ok'})`
+        `Переключаемся на резервный канал Bot API для ${peerStr}...`
       );
-
-      return {
-        success: true,
-        via: 'mtproto',
-        messageId: sentMsg?.id || Date.now()
-      };
+      try {
+        const botResult = await this._sendViaBot({
+          peerStr,
+          numericTopicId,
+          text,
+          mode,
+          silent,
+          pin,
+          mediaPath
+        });
+        return {
+          ...botResult,
+          fallbackFrom: 'mtproto',
+          fallbackReason: mtprotoError?.message || ''
+        };
+      } catch (botErr) {
+        const translatedBot = this._translate(botErr);
+        throw new Error(
+          `Не удалось отправить ни через личный аккаунт (${mtprotoError?.message}), ни через бота (${translatedBot.message}).`
+        );
+      }
     }
 
-    // 2. Fallback to Bot API if botToken is configured
-    const botToken = String(this.configStore.settings.botToken || '').trim();
-    if (botToken) {
-      const payload = {
-        chat_id: peerStr,
-        text: String(text || ''),
-        parse_mode: parseMode === 'md' ? 'Markdown' : 'HTML',
-        disable_notification: Boolean(silent)
-      };
-      if (numericTopicId && !Number.isNaN(numericTopicId)) {
-        payload.message_thread_id = numericTopicId;
-      }
-
-      const sent = await this.authEngine.callBotApiJson(botToken, 'sendMessage', payload);
-      if (pin && sent && sent.message_id) {
-        try {
-          await this.authEngine.callBotApiJson(botToken, 'pinChatMessage', {
-            chat_id: peerStr,
-            message_id: sent.message_id,
-            disable_notification: Boolean(silent)
-          });
-        } catch {}
-      }
-
-      this.configStore.addLog(
-        'info',
-        'BotAPI',
-        `Сообщение отправлено через Bot API в ${peerStr} (ID: ${sent?.message_id})`
-      );
-
-      return {
-        success: true,
-        via: 'bot',
-        messageId: sent?.message_id || Date.now()
-      };
-    }
-
-    throw new Error(
-      'Telegram не подключен. Войдите в аккаунт (QR / Телефон / StringSession) или подключите Bot Token.'
+    throw (
+      mtprotoError ||
+      new Error(
+        'Telegram не подключен. Войдите в личный аккаунт (QR / Телефон / StringSession) или подключите Bot Token.'
+      )
     );
   }
 
@@ -327,7 +507,8 @@ class TelegramMessagingAndPostsService {
     payload = {},
     customTemplate,
     pin = false,
-    silent = false
+    silent = false,
+    senderMode
   } = {}) {
     const settings = this.configStore.settings;
     let template = customTemplate;
@@ -351,7 +532,8 @@ class TelegramMessagingAndPostsService {
       text: messageText,
       parseMode: 'html',
       pin,
-      silent
+      silent,
+      senderMode
     });
   }
 
@@ -361,7 +543,6 @@ class TelegramMessagingAndPostsService {
       throw new Error('Укажите канал для поиска постов');
     }
 
-    // Check if direct post URL like t.me/channel/123
     const directMatch = rawPeer.match(/(?:t\.me\/(?:s\/)?|^@?)([a-zA-Z0-9_]+)\/(\d+)$/i);
     const cleanUsername = directMatch
       ? directMatch[1]
@@ -371,9 +552,12 @@ class TelegramMessagingAndPostsService {
           .split('/')[0]
           .trim();
 
-    const isConnected = await this.authEngine.ensureConnected();
+    let isConnected = false;
+    try {
+      isConnected = await this.authEngine.ensureConnected();
+    } catch {}
 
-    // 1. Try MTProto first if connected
+    // 1. MTProto first
     if (isConnected && this.authEngine.client) {
       try {
         const client = this.authEngine.client;
@@ -392,7 +576,7 @@ class TelegramMessagingAndPostsService {
         const messages = await client.getMessages(inputPeer, searchParams);
         const posts = [];
 
-        for (const msg of messages) {
+        for (const msg of messages || []) {
           if (!msg || !msg.id) continue;
           const text = String(msg.message || '').trim();
           const hasMedia = Boolean(msg.media);
@@ -443,26 +627,35 @@ class TelegramMessagingAndPostsService {
       }
     }
 
-    // 2. Public Web Preview fallback (https://t.me/s/<username>) — works without authentication!
+    // 2. Public web preview fallback (uses configured proxy!)
     if (/^[a-zA-Z][a-zA-Z0-9_]{3,}$/.test(cleanUsername)) {
       const searchParam = query ? `?q=${encodeURIComponent(String(query).trim())}` : '';
       const url = `https://t.me/s/${cleanUsername}${searchParam}`;
       this.configStore.addLog('info', 'Public Preview', `Загрузка публичной ленты ${url}...`);
 
-      const html = await fetchHttpsHtml(url);
-      const posts = parsePublicWebPreviewPosts(html, cleanUsername, query, limit);
+      let agent;
+      try {
+        agent = createHttpsAgentForProxy(this.configStore.settings.proxy);
+      } catch {}
 
-      this.configStore.addLog(
-        'info',
-        'Public Preview',
-        `Публичный парсер нашел ${posts.length} постов в @${cleanUsername}`
-      );
+      try {
+        const html = await fetchHttpsHtml(url, agent);
+        const posts = parsePublicWebPreviewPosts(html, cleanUsername, query, limit);
 
-      return {
-        success: true,
-        source: 'public_web',
-        posts
-      };
+        this.configStore.addLog(
+          'info',
+          'Public Preview',
+          `Публичный парсер нашел ${posts.length} постов в @${cleanUsername}`
+        );
+
+        return {
+          success: true,
+          source: 'public_web',
+          posts
+        };
+      } catch (err) {
+        throw this._translate(err);
+      }
     }
 
     throw new Error(
@@ -472,5 +665,6 @@ class TelegramMessagingAndPostsService {
 }
 
 module.exports = {
-  TelegramMessagingAndPostsService
+  TelegramMessagingAndPostsService,
+  normalizeParseMode
 };

@@ -1,11 +1,13 @@
 const { Api } = require('telegram');
 const bigInt = require('big-integer');
+const { createTranslatedError, extractTelegramErrorCode } = require('./telegramErrorTranslator.cjs');
 
 function toBigInt(value) {
   if (value === undefined || value === null || value === '') return bigInt(0);
   if (bigInt.isInstance(value)) return value;
   if (typeof value === 'bigint') return bigInt(value.toString());
   const str = String(value).trim();
+  if (!/^-?\d+$/.test(str)) return bigInt(0);
   try {
     return bigInt(str);
   } catch {
@@ -15,7 +17,7 @@ function toBigInt(value) {
 
 function normalizePeerInput(rawPeer) {
   if (!rawPeer) return '';
-  let str = String(rawPeer).trim();
+  const str = String(rawPeer).trim();
   const tmeMatch = str.match(/(?:https?:\/\/)?(?:www\.)?(?:t\.me|telegram\.me)\/(?:s\/)?([a-zA-Z0-9_+]+)/i);
   if (tmeMatch && tmeMatch[1]) {
     const slug = tmeMatch[1];
@@ -59,6 +61,7 @@ class TelegramEntityResolver {
 
     this.dialogEntities.set(canonicalDialogId, entity);
     this.dialogEntities.set(rawEntityId, entity);
+    this.dialogEntities.set(canonicalDialogId.replace(/^-100/, '').replace(/^-/, ''), entity);
 
     const username = entity.username ? String(entity.username).replace(/^@/, '') : '';
     if (username) {
@@ -93,11 +96,11 @@ class TelegramEntityResolver {
 
   buildInputPeerFromRecord(record) {
     if (!record || !record.id) return null;
-    const idStr = String(record.id);
+    const idStr = String(record.id).trim();
 
     if (record.type === 'channel' || idStr.startsWith('-100')) {
       const cleanChannelId = idStr.replace(/^-100/, '').replace(/^-/, '');
-      if (!record.accessHash) return null;
+      if (!/^\d+$/.test(cleanChannelId) || !record.accessHash) return null;
       return new Api.InputPeerChannel({
         channelId: toBigInt(cleanChannelId),
         accessHash: toBigInt(record.accessHash)
@@ -106,19 +109,38 @@ class TelegramEntityResolver {
 
     if (record.type === 'chat' || (idStr.startsWith('-') && !idStr.startsWith('-100'))) {
       const cleanChatId = idStr.replace(/^-/, '');
+      if (!/^\d+$/.test(cleanChatId)) return null;
       return new Api.InputPeerChat({
         chatId: toBigInt(cleanChatId)
       });
     }
 
     if (record.type === 'user' && record.accessHash) {
+      const cleanUserId = idStr.replace(/^-/, '');
+      if (!/^\d+$/.test(cleanUserId)) return null;
       return new Api.InputPeerUser({
-        userId: toBigInt(idStr.replace(/^-/, '')),
+        userId: toBigInt(cleanUserId),
         accessHash: toBigInt(record.accessHash)
       });
     }
 
     return null;
+  }
+
+  _lookupEntityInMemory(peerStr) {
+    const lower = peerStr.toLowerCase();
+    const strippedAt = lower.replace(/^@/, '');
+    const strippedPrefix = peerStr.replace(/^-100/, '').replace(/^-/, '');
+    const prefixedChannel = /^\d+$/.test(strippedPrefix) ? `-100${strippedPrefix}` : '';
+
+    return (
+      this.dialogEntities.get(peerStr) ||
+      this.dialogEntities.get(lower) ||
+      this.dialogEntities.get(strippedAt) ||
+      this.dialogEntities.get(strippedPrefix) ||
+      (prefixedChannel ? this.dialogEntities.get(prefixedChannel) : null) ||
+      null
+    );
   }
 
   async resolvePeer(client, rawPeer) {
@@ -136,20 +158,14 @@ class TelegramEntityResolver {
     }
 
     // 1. Check in-memory entity cache
-    const directEntity =
-      this.dialogEntities.get(peerStr) ||
-      this.dialogEntities.get(peerStr.toLowerCase()) ||
-      this.dialogEntities.get(peerStr.replace(/^@/, '').toLowerCase());
-
+    const directEntity = this._lookupEntityInMemory(peerStr);
     if (directEntity) {
       try {
         return await client.getInputEntity(directEntity);
-      } catch {
-        // Fall through to manual InputPeer construction
-      }
+      } catch {}
     }
 
-    // 2. Check persistent peerCache (survives restarts without needing getDialogs first)
+    // 2. Check persistent peerCache
     const cachedRecord = this.configStore.getCachedPeerRecord(peerStr);
     if (cachedRecord) {
       const built = this.buildInputPeerFromRecord(cachedRecord);
@@ -173,10 +189,11 @@ class TelegramEntityResolver {
           return await client.getInputEntity(entity);
         }
       } catch (err) {
+        const code = extractTelegramErrorCode(err);
         this.configStore.addLog(
           'warn',
           'Resolver',
-          `Не удалось разрешить @${cleanUsername} через ResolveUsername: ${err.message}`
+          `Не удалось разрешить @${cleanUsername} через ResolveUsername (${code})`
         );
       }
     }
@@ -196,11 +213,7 @@ class TelegramEntityResolver {
       );
       await this.getDialogs(client, 120);
 
-      const warmedEntity =
-        this.dialogEntities.get(peerStr) ||
-        this.dialogEntities.get(peerStr.toLowerCase()) ||
-        this.dialogEntities.get(peerStr.replace(/^-100/, ''));
-
+      const warmedEntity = this._lookupEntityInMemory(peerStr);
       if (warmedEntity) {
         return await client.getInputEntity(warmedEntity);
       }
@@ -222,47 +235,62 @@ class TelegramEntityResolver {
       throw new Error('Telegram MTProto не подключен');
     }
 
-    const dialogs = await client.getDialogs({ limit: Math.min(200, Math.max(20, Number(limit) || 100)) });
-    const result = [];
-
-    for (const d of dialogs) {
-      const entity = d.entity;
-      const dialogId = String(d.id || (entity && entity.id) || '');
-      if (!dialogId) continue;
-
-      if (entity) {
-        this.rememberEntity(dialogId, entity);
-      }
-
-      const isChannel = Boolean(d.isChannel && (!entity || !entity.megagroup));
-      const isGroup = Boolean(d.isGroup || (entity && entity.megagroup));
-      const isUser = Boolean(d.isUser);
-      const isForum = Boolean(entity && entity.forum);
-
-      let dateStr = '';
-      if (d.message && d.message.date) {
-        const msgDate = new Date(d.message.date * 1000);
-        const now = new Date();
-        if (msgDate.toDateString() === now.toDateString()) {
-          dateStr = msgDate.toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' });
-        } else {
-          dateStr = msgDate.toLocaleDateString('ru-RU', { day: '2-digit', month: '2-digit' });
-        }
-      }
-
-      result.push({
-        id: dialogId,
-        title: d.title || d.name || 'Без названия',
-        username: entity && entity.username ? String(entity.username) : '',
-        isChannel,
-        isGroup,
-        isUser,
-        isForum,
-        unreadCount: Number(d.unreadCount || 0),
-        type: isChannel ? 'channel' : isGroup ? 'group' : isUser ? 'user' : 'chat',
-        lastMessage: d.message && d.message.message ? String(d.message.message).slice(0, 140) : '',
-        date: dateStr
+    let dialogs;
+    try {
+      dialogs = await client.getDialogs({
+        limit: Math.min(200, Math.max(20, Number(limit) || 100))
       });
+    } catch (err) {
+      throw createTranslatedError(err, {
+        usingProxy: Boolean(this.configStore.settings.proxy?.enabled)
+      });
+    }
+
+    const result = [];
+    for (const d of dialogs || []) {
+      try {
+        if (!d) continue;
+        const entity = d.entity;
+        const dialogId = String(d.id ?? (entity && entity.id) ?? '').trim();
+        if (!dialogId) continue;
+
+        if (entity) {
+          this.rememberEntity(dialogId, entity);
+        }
+
+        const isChannel = Boolean(d.isChannel && (!entity || !entity.megagroup));
+        const isGroup = Boolean(d.isGroup || (entity && entity.megagroup));
+        const isUser = Boolean(d.isUser);
+        const isForum = Boolean(entity && entity.forum);
+
+        let dateStr = '';
+        const unixDate = Number(d.message?.date || d.date || 0);
+        if (unixDate > 0) {
+          const msgDate = new Date(unixDate * 1000);
+          const now = new Date();
+          if (msgDate.toDateString() === now.toDateString()) {
+            dateStr = msgDate.toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' });
+          } else {
+            dateStr = msgDate.toLocaleDateString('ru-RU', { day: '2-digit', month: '2-digit' });
+          }
+        }
+
+        result.push({
+          id: dialogId,
+          title: d.title || d.name || entity?.title || entity?.username || 'Без названия',
+          username: entity && entity.username ? String(entity.username) : '',
+          isChannel,
+          isGroup,
+          isUser,
+          isForum,
+          unreadCount: Number(d.unreadCount || 0),
+          type: isChannel ? 'channel' : isGroup ? 'group' : isUser ? 'user' : 'chat',
+          lastMessage: d.message && d.message.message ? String(d.message.message).slice(0, 140) : '',
+          date: dateStr
+        });
+      } catch (itemErr) {
+        this.configStore.addLog('warn', 'Dialogs', `Пропущен некорректный диалог: ${itemErr.message}`);
+      }
     }
 
     this.lastDialogsList = result;
@@ -312,16 +340,20 @@ class TelegramEntityResolver {
         topics: mapped
       };
     } catch (err) {
-      const msg = String(err?.errorMessage || err?.message || err);
+      const code = extractTelegramErrorCode(err);
       if (
-        msg.includes('CHANNEL_FORUM_MISSING') ||
-        msg.includes('CHAT_INVALID') ||
-        msg.includes('CHANNEL_INVALID')
+        code === 'CHANNEL_FORUM_MISSING' ||
+        code === 'CHAT_INVALID' ||
+        code === 'CHANNEL_INVALID' ||
+        code === 'PEER_ID_INVALID'
       ) {
         return { success: true, isForum: false, topics: [] };
       }
-      this.configStore.addLog('warn', 'Topics', `Чат ${chatPeer} не использует темы: ${msg}`);
-      return { success: true, isForum: false, topics: [] };
+      const translated = createTranslatedError(err, {
+        usingProxy: Boolean(this.configStore.settings.proxy?.enabled)
+      });
+      this.configStore.addLog('warn', 'Topics', `Ошибка тем для ${chatPeer}: ${translated.message}`);
+      throw translated;
     }
   }
 }

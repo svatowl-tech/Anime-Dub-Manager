@@ -291,7 +291,54 @@ def make_zip(
         raise ValueError(f"CRITICAL: Archive size {size_mb:.2f} MB exceeds GitHub Release 2GB limit!")
 
 
-def build_ai_env(output_dir="out", custom_tag=None, use_cpu_wheels=True, install_dir=None, skip_zip=False, skip_system_deps=False):
+CUDA_VARIANTS = {
+    "default": {
+        "variant": "default",
+        "cuda_version": "12.1",
+        "wheel_tag": "cu121",
+        "index_url": "https://download.pytorch.org/whl/cu121",
+        "torch_pkg": "torch==2.2.2+cu121",
+        "torchaudio_pkg": "torchaudio==2.2.2+cu121",
+        "min_compute_capability": "6.0",
+        "supported_archs": ["sm_50", "sm_60", "sm_61", "sm_70", "sm_75", "sm_80", "sm_86", "sm_90"],
+        "asset_infix": "cuda",
+        "full_asset_infix": "cuda",
+        "min_linux_driver": "530.30",
+        "min_windows_driver": "527.41",
+    },
+    "pascal": {
+        "variant": "pascal",
+        "cuda_version": "11.8",
+        "wheel_tag": "cu118",
+        "index_url": "https://download.pytorch.org/whl/cu118",
+        "torch_pkg": "torch==2.2.2+cu118",
+        "torchaudio_pkg": "torchaudio==2.2.2+cu118",
+        "min_compute_capability": "5.0",
+        "supported_archs": ["sm_50", "sm_60", "sm_61", "sm_70", "sm_75", "sm_80", "sm_86", "sm_90"],
+        "asset_infix": "cuda_pascal",
+        "full_asset_infix": "pascal",
+        "min_linux_driver": "450.80.02",
+        "min_windows_driver": "452.39",
+    },
+}
+
+
+def resolve_cuda_variant(variant_name="default"):
+    normalized = str(variant_name or "default").strip().lower()
+    if normalized in ("pascal", "cu118", "11.8", "legacy", "sm61", "sm_61", "p104", "p104-100"):
+        return CUDA_VARIANTS["pascal"]
+    return CUDA_VARIANTS["default"]
+
+
+def build_ai_env(
+    output_dir="out",
+    custom_tag=None,
+    use_cpu_wheels=True,
+    install_dir=None,
+    skip_zip=False,
+    skip_system_deps=False,
+    cuda_variant="default",
+):
     root_dir = Path(__file__).resolve().parent.parent
     build_temp_dir = root_dir / "build_temp_ai_env"
     env_dir = build_temp_dir / "python_env"
@@ -348,12 +395,20 @@ def build_ai_env(output_dir="out", custom_tag=None, use_cpu_wheels=True, install
         "--no-cache-dir"
     ])
 
-    # Determine CPU wheel versioning
+    # Determine CPU vs CUDA wheel versioning
     is_cpu_build = use_cpu_wheels and (is_win or is_linux)
+    is_cuda_build = (not use_cpu_wheels) and (is_win or is_linux) and (not is_arm64)
+    cuda_spec = resolve_cuda_variant(cuda_variant) if is_cuda_build else None
     # PyTorch CPU index uses +cpu suffixes on Windows/Linux x86_64, whereas Linux aarch64 and macOS use standard version tags
     use_plus_cpu_tag = is_cpu_build and not is_arm64
-    torch_pkg = "torch==2.2.2+cpu" if use_plus_cpu_tag else "torch==2.2.2"
-    torchaudio_pkg = "torchaudio==2.2.2+cpu" if use_plus_cpu_tag else "torchaudio==2.2.2"
+    if is_cuda_build and cuda_spec:
+        torch_pkg = cuda_spec["torch_pkg"]
+        torchaudio_pkg = cuda_spec["torchaudio_pkg"]
+        torch_index_url = cuda_spec["index_url"]
+    else:
+        torch_pkg = "torch==2.2.2+cpu" if use_plus_cpu_tag else "torch==2.2.2"
+        torchaudio_pkg = "torchaudio==2.2.2+cpu" if use_plus_cpu_tag else "torchaudio==2.2.2"
+        torch_index_url = "https://download.pytorch.org/whl/cpu" if is_cpu_build else None
     onnxruntime_pkg = "onnxruntime>=1.16.3,<1.19.0" if is_arm64 else "onnxruntime==1.16.3"
 
     # Create constraints file to prevent transitive upgrades of numpy, packaging, torch, and torchaudio
@@ -376,12 +431,17 @@ def build_ai_env(output_dir="out", custom_tag=None, use_cpu_wheels=True, install
 
     # 4. Install PyTorch & TorchAudio (Strictly version-matched 2.2.2)
     print("\n[STEP 3] Installing strictly matched PyTorch and TorchAudio (2.2.2)...")
-    if is_cpu_build:
-        print("  [OPT] Installing CPU PyTorch wheels directly from PyTorch CPU index...")
+    if is_cpu_build or (is_cuda_build and torch_index_url):
+        label = (
+            f"CUDA ({cuda_spec['variant']} / {cuda_spec['wheel_tag']})"
+            if is_cuda_build and cuda_spec
+            else "CPU"
+        )
+        print(f"  [OPT] Installing {label} PyTorch wheels directly from {torch_index_url}...")
         run_cmd([
             str(venv_python), "-m", "pip", "install", 
             "--no-cache-dir",
-            "--index-url", "https://download.pytorch.org/whl/cpu",
+            "--index-url", torch_index_url,
             "--extra-index-url", "https://pypi.org/simple",
             "-c", str(constraints_file),
             torch_pkg, 
@@ -399,7 +459,11 @@ def build_ai_env(output_dir="out", custom_tag=None, use_cpu_wheels=True, install
 
     # 5. Install DeepFilterNet, Demucs, and audio processing stack with LOCKED NumPy 1.26.4 & Torch 2.2.2
     print("\n[STEP 4] Installing DeepFilterNet3, Demucs v4 & audio packages (Locking NumPy 1.26.4 and Torch 2.2.2)...")
-    extra_index_args = ["--index-url", "https://download.pytorch.org/whl/cpu", "--extra-index-url", "https://pypi.org/simple"] if is_cpu_build else []
+    extra_index_args = (
+        ["--index-url", torch_index_url, "--extra-index-url", "https://pypi.org/simple"]
+        if torch_index_url
+        else []
+    )
 
     # Pre-install llvmlite and numba binary wheels to prevent compiling LLVM from source on macOS Intel (x86_64)
     print("  [PREFER-BINARY] Pre-installing binary wheels for llvmlite 0.42.0 and numba 0.59.1...")
@@ -519,8 +583,8 @@ def build_ai_env(output_dir="out", custom_tag=None, use_cpu_wheels=True, install
     # Re-enforce numpy 1.26.4, torch 2.2.2 and torchaudio 2.2.2 strictly to prevent any transitive override
     print("  [STRICT] Re-enforcing NumPy 1.26.4 and TorchAudio 2.2.2 pinning...")
     run_cmd([str(venv_python), "-m", "pip", "install", "--no-cache-dir", "--force-reinstall", "--no-deps", "numpy==1.26.4"])
-    if is_cpu_build:
-        run_cmd([str(venv_python), "-m", "pip", "install", "--no-cache-dir", "--no-deps", "--index-url", "https://download.pytorch.org/whl/cpu", torch_pkg, torchaudio_pkg])
+    if is_cpu_build or (is_cuda_build and torch_index_url):
+        run_cmd([str(venv_python), "-m", "pip", "install", "--no-cache-dir", "--no-deps", "--index-url", torch_index_url, torch_pkg, torchaudio_pkg])
     else:
         run_cmd([str(venv_python), "-m", "pip", "install", "--no-cache-dir", "--no-deps", torch_pkg, torchaudio_pkg])
 
@@ -1001,6 +1065,17 @@ except Exception as e:
         "demucs": True,
         "inworld_voice_isolator": True,
     }
+    if is_cuda_build and cuda_spec:
+        env_info_payload.update({
+            "cuda": True,
+            "cuda_variant": cuda_spec["variant"],
+            "cuda_version": cuda_spec["cuda_version"],
+            "torch_version": cuda_spec["torch_pkg"].split("==", 1)[1],
+            "torchaudio_version": cuda_spec["torchaudio_pkg"].split("==", 1)[1],
+            "supported_archs": cuda_spec["supported_archs"],
+            "min_compute_capability": cuda_spec["min_compute_capability"],
+            "pascal_compatible": True,
+        })
     version_info_path = build_temp_dir / "env_info.json"
     with open(version_info_path, "w", encoding="utf-8") as f:
         f.write(json.dumps(env_info_payload, indent=2) + "\n")
@@ -1087,15 +1162,27 @@ except Exception as e:
 
     if not skip_zip:
         print("\n[STEP 9b] Archiving AI_env bundle with maximum compression...")
-        primary_zip_name = f"ai_env_{tag}.zip"
-        primary_zip_path = out_dir / primary_zip_name
-        make_zip(str(build_temp_dir), str(primary_zip_path), root_folder_name="ai_env")
+        if is_cuda_build and cuda_spec:
+            primary_zip_name = f"ai_env_{cuda_spec['full_asset_infix']}_{tag}.zip"
+            primary_zip_path = out_dir / primary_zip_name
+            make_zip(
+                str(build_temp_dir),
+                str(primary_zip_path),
+                root_folder_name="ai_env",
+                compresslevel=6,
+                allow_split=True,
+                max_part_bytes=1900 * 1024 * 1024,
+            )
+        else:
+            primary_zip_name = f"ai_env_{tag}.zip"
+            primary_zip_path = out_dir / primary_zip_name
+            make_zip(str(build_temp_dir), str(primary_zip_path), root_folder_name="ai_env")
 
-        # If windows, also produce generic ai_env.zip for backward compatibility
-        if "windows" in tag:
-            compat_zip_path = out_dir / "ai_env.zip"
-            shutil.copyfile(primary_zip_path, compat_zip_path)
-            print(f"  [OK] Created backward-compatible alias: {compat_zip_path}")
+            # If windows, also produce generic ai_env.zip for backward compatibility
+            if "windows" in tag:
+                compat_zip_path = out_dir / "ai_env.zip"
+                shutil.copyfile(primary_zip_path, compat_zip_path)
+                print(f"  [OK] Created backward-compatible alias: {compat_zip_path}")
 
         print("\n[SUCCESS] Portable AI_env build completed successfully!")
         print(f"  Primary Archive: {primary_zip_path}")
@@ -1104,11 +1191,11 @@ except Exception as e:
         print("\n[SUCCESS] Direct AI_env build completed (--skip-zip enabled)!")
 
 
-def build_cuda_addon(output_dir="out", custom_tag=None):
+def build_cuda_addon(output_dir="out", custom_tag=None, cuda_variant="default"):
     """
-    Builds a standalone NVIDIA CUDA 12.1 GPU acceleration addon archive (ai_env_cuda_<tag>.zip).
-    Packages exclusively CUDA-compiled PyTorch 2.2.2+cu121, TorchAudio 2.2.2+cu121 and NVIDIA
-    CUDA runtime shared libraries (~1.2GB) without bloat, fitting comfortably under the 2GB limit.
+    Builds a standalone NVIDIA CUDA GPU acceleration addon archive:
+      - default (cu121): ai_env_cuda_<tag>.zip (PyTorch 2.2.2+cu121, driver >= 530 Linux / 527 Win)
+      - pascal  (cu118): ai_env_cuda_pascal_<tag>.zip (PyTorch 2.2.2+cu118, Pascal sm_60/sm_61 P104-100 & older drivers)
     When extracted onto the base CPU AI_env, it upgrades the environment to full GPU acceleration.
     """
     root_dir = Path(__file__).resolve().parent.parent
@@ -1120,9 +1207,18 @@ def build_cuda_addon(output_dir="out", custom_tag=None):
         print(f"[INFO] CUDA addon is not applicable for {tag} (macOS uses Metal / MPS). Skipping.")
         return
 
+    cuda_spec = resolve_cuda_variant(cuda_variant)
+    variant_key = cuda_spec["variant"]
+    cuda_ver = cuda_spec["cuda_version"]
+    wheel_tag = cuda_spec["wheel_tag"]
+    torch_pkg = cuda_spec["torch_pkg"]
+    torchaudio_pkg = cuda_spec["torchaudio_pkg"]
+    index_url = cuda_spec["index_url"]
+    asset_infix = cuda_spec["asset_infix"]
+
     out_dir = root_dir / output_dir
     out_dir.mkdir(parents=True, exist_ok=True)
-    build_temp_cuda = root_dir / "build_temp_ai_env_cuda"
+    build_temp_cuda = root_dir / f"build_temp_ai_env_{asset_infix}"
     env_dir = build_temp_cuda / "python_env"
     
     if build_temp_cuda.exists():
@@ -1130,7 +1226,7 @@ def build_cuda_addon(output_dir="out", custom_tag=None):
     build_temp_cuda.mkdir(parents=True, exist_ok=True)
 
     print("=" * 60)
-    print(f"[CUDA ADDON] Building standalone CUDA 12.1 acceleration addon for: {tag}")
+    print(f"[CUDA ADDON] Building standalone CUDA {cuda_ver} ({variant_key} / {wheel_tag}) addon for: {tag}")
     print(f"[PATH] Output Directory: {out_dir}")
     print("=" * 60)
 
@@ -1147,8 +1243,8 @@ def build_cuda_addon(output_dir="out", custom_tag=None):
         "--no-cache-dir"
     ])
 
-    # 3. Install CUDA PyTorch 2.2.2 + cu121 and TorchAudio 2.2.2 + cu121
-    print("\n[STEP 3] Installing PyTorch 2.2.2+cu121 & TorchAudio 2.2.2+cu121...")
+    # 3. Install matching CUDA PyTorch & TorchAudio
+    print(f"\n[STEP 3] Installing {torch_pkg} & {torchaudio_pkg} from {index_url}...")
     constraints_file = build_temp_cuda / "constraints.txt"
     constraints_file.write_text(
         "numpy==1.26.4\n"
@@ -1159,15 +1255,23 @@ def build_cuda_addon(output_dir="out", custom_tag=None):
     run_cmd([
         str(venv_python), "-m", "pip", "install",
         "--no-cache-dir",
-        "--index-url", "https://download.pytorch.org/whl/cu121",
+        "--index-url", index_url,
         "--extra-index-url", "https://pypi.org/simple",
         "-c", str(constraints_file),
-        "torch==2.2.2+cu121",
-        "torchaudio==2.2.2+cu121"
+        torch_pkg,
+        torchaudio_pkg
     ])
 
-    # 4. Verify import inside temporary venv
-    verify_cmd = [str(venv_python), "-c", "import torch; import torchaudio; print(f'  [VERIFY OK] CUDA Addon Build: torch {torch.__version__}, torchaudio {torchaudio.__version__}')"]
+    # 4. Verify import and compiled CUDA arch list inside temporary venv
+    verify_cmd = [
+        str(venv_python),
+        "-c",
+        (
+            "import torch; import torchaudio; "
+            "archs = torch.cuda.get_arch_list() if hasattr(torch.cuda, 'get_arch_list') else []; "
+            "print(f'  [VERIFY OK] CUDA Addon Build: torch {torch.__version__}, torchaudio {torchaudio.__version__}, archs={archs}')"
+        ),
+    ]
     run_cmd(verify_cmd)
 
     # 5. Write addon metadata
@@ -1175,10 +1279,17 @@ def build_cuda_addon(output_dir="out", custom_tag=None):
         "platform": tag,
         "addon": "cuda",
         "cuda": True,
-        "cuda_version": "12.1",
-        "torch_version": "2.2.2+cu121",
-        "torchaudio_version": "2.2.2+cu121",
+        "cuda_variant": variant_key,
+        "cuda_version": cuda_ver,
+        "wheel_tag": wheel_tag,
+        "torch_version": torch_pkg.split("==", 1)[1],
+        "torchaudio_version": torchaudio_pkg.split("==", 1)[1],
         "numpy_version": "1.26.4",
+        "min_compute_capability": cuda_spec["min_compute_capability"],
+        "supported_archs": cuda_spec["supported_archs"],
+        "pascal_compatible": True,
+        "min_linux_driver": cuda_spec["min_linux_driver"],
+        "min_windows_driver": cuda_spec["min_windows_driver"],
         "builtAt": datetime.now(timezone.utc).isoformat()
     }
     (build_temp_cuda / "cuda_addon_info.json").write_text(json.dumps(addon_info, indent=2) + "\n", encoding="utf-8")
@@ -1214,9 +1325,9 @@ def build_cuda_addon(output_dir="out", custom_tag=None):
         clear_linux_elf_execstack(build_temp_cuda)
 
     # 6. Archive standalone CUDA addon (automatically split into <1900MB parts if >1900MB)
-    zip_name = f"ai_env_cuda_{tag}.zip"
+    zip_name = f"ai_env_{asset_infix}_{tag}.zip"
     zip_path = out_dir / zip_name
-    print(f"\n[STEP 4] Archiving CUDA Addon package to '{zip_path}'...")
+    print(f"\n[STEP 4] Archiving CUDA Addon package ({variant_key}) to '{zip_path}'...")
     make_zip(
         str(build_temp_cuda),
         str(zip_path),
@@ -1225,7 +1336,7 @@ def build_cuda_addon(output_dir="out", custom_tag=None):
         allow_split=True,
         max_part_bytes=1900 * 1024 * 1024
     )
-    print(f"\n[SUCCESS] CUDA Addon created successfully: {zip_path} (or split .part* files)")
+    print(f"\n[SUCCESS] CUDA Addon ({variant_key} / {wheel_tag}) created successfully: {zip_path} (or split .part* files)")
     shutil.rmtree(build_temp_cuda, ignore_errors=True)
 
 
@@ -1234,7 +1345,14 @@ if __name__ == "__main__":
     parser.add_argument("--out", "--out-dir", dest="out", default="out", help="Output directory for zipped packages")
     parser.add_argument("--tag", default=None, help="Custom platform tag (e.g. windows_x64, macos_arm64, macos_x64, linux_x64, linux_arm64)")
     parser.add_argument("--cuda", action="store_true", help="Build full environment with CUDA wheels")
-    parser.add_argument("--cuda-addon", dest="cuda_addon", action="store_true", help="Build standalone NVIDIA CUDA GPU acceleration addon archive (ai_env_cuda_<tag>.zip)")
+    parser.add_argument("--cuda-addon", dest="cuda_addon", action="store_true", help="Build standalone NVIDIA CUDA GPU acceleration addon archive (ai_env_cuda_<tag>.zip or ai_env_cuda_pascal_<tag>.zip)")
+    parser.add_argument(
+        "--cuda-variant",
+        dest="cuda_variant",
+        default="default",
+        choices=["default", "cu121", "pascal", "cu118"],
+        help="CUDA wheel variant: 'default'/'cu121' (CUDA 12.1) or 'pascal'/'cu118' (CUDA 11.8 for Pascal P104-100 / sm_61 & older drivers)",
+    )
     parser.add_argument("--install-dir", dest="install_dir", default=None, help="Install built AI_env directly to this directory (e.g. /opt/ai_env)")
     parser.add_argument("--skip-zip", dest="skip_zip", action="store_true", help="Skip zip archive creation (useful in Docker builds)")
     parser.add_argument("--skip-system-deps", dest="skip_system_deps", action="store_true", help="Skip apt-get/brew system dependency installation")
@@ -1243,7 +1361,8 @@ if __name__ == "__main__":
     if args.cuda_addon:
         build_cuda_addon(
             output_dir=args.out,
-            custom_tag=args.tag
+            custom_tag=args.tag,
+            cuda_variant=args.cuda_variant,
         )
     else:
         build_ai_env(
@@ -1252,5 +1371,6 @@ if __name__ == "__main__":
             use_cpu_wheels=not args.cuda,
             install_dir=args.install_dir,
             skip_zip=args.skip_zip,
-            skip_system_deps=args.skip_system_deps
+            skip_system_deps=args.skip_system_deps,
+            cuda_variant=args.cuda_variant,
         )

@@ -1,5 +1,11 @@
 const fs = require('fs');
 const path = require('path');
+const {
+  DEFAULT_PROXY_CONFIG,
+  normalizeProxyConfig,
+  normalizeTransportMode,
+  normalizeSenderMode
+} = require('./telegramNetwork.cjs');
 
 const DEFAULT_API_ID = 2040;
 const DEFAULT_API_HASH = 'b18441a1ed607e10a39be2731a544f07';
@@ -16,6 +22,30 @@ const DEFAULT_TEMPLATES = {
   trackReceivedTemplate:
     '🎙️ <b>ДОРОЖКА ПРИНЯТА!</b>\nДабер: {dubber_name}\nСерия: {episode_number}\nСтатус: ✅ Готово к сведению'
 };
+
+function isDefaultCredentials(apiId, apiHash) {
+  return (
+    Number(apiId) === DEFAULT_API_ID &&
+    String(apiHash || '').trim() === DEFAULT_API_HASH
+  );
+}
+
+function redactDetails(value) {
+  if (!value || typeof value !== 'object') return value;
+  const redacted = {};
+  const secretKeyPattern = /(token|hash|password|secret|session)/i;
+  for (const key of Object.getOwnPropertyNames(value)) {
+    const item = value[key];
+    if (secretKeyPattern.test(key) && item) {
+      redacted[key] = '***';
+    } else if (item && typeof item === 'object') {
+      redacted[key] = String(item.message || item);
+    } else {
+      redacted[key] = item;
+    }
+  }
+  return redacted;
+}
 
 class TelegramConfigStore {
   constructor(dataManager, userDataPath) {
@@ -36,6 +66,9 @@ class TelegramConfigStore {
       autoPin: false,
       autoNotify: true,
       parseMode: 'html',
+      transportMode: 'auto', // 'auto' | 'tcp' | 'wss'
+      senderMode: 'auto', // 'auto' | 'mtproto' | 'bot'
+      proxy: { ...DEFAULT_PROXY_CONFIG },
       ...DEFAULT_TEMPLATES,
       peerCache: {}
     };
@@ -50,7 +83,7 @@ class TelegramConfigStore {
       message: String(message || ''),
       details: details
         ? typeof details === 'object'
-          ? JSON.parse(JSON.stringify(details, Object.getOwnPropertyNames(details)))
+          ? redactDetails(details)
           : String(details)
         : null
     };
@@ -62,9 +95,9 @@ class TelegramConfigStore {
 
     const prefix = `[Telegram:${entry.tag}]`;
     if (level === 'error') {
-      console.error(prefix, entry.message, details || '');
+      console.error(prefix, entry.message, entry.details || '');
     } else if (level === 'warn') {
-      console.warn(prefix, entry.message, details || '');
+      console.warn(prefix, entry.message, entry.details || '');
     } else {
       console.log(prefix, entry.message);
     }
@@ -83,6 +116,24 @@ class TelegramConfigStore {
 
   getDirectConfigFilePath() {
     return path.join(this.userDataPath, this.configFileName);
+  }
+
+  async _syncBotTokenToAppConfig(botToken) {
+    if (!this.dataManager || typeof this.dataManager.getData !== 'function' || typeof this.dataManager.saveData !== 'function') {
+      return;
+    }
+    try {
+      const appCfg = (await this.dataManager.getData('config.json').catch(() => ({}))) || {};
+      const cleanToken = String(botToken || '').trim();
+      if (String(appCfg.telegramBotToken || '').trim() !== cleanToken) {
+        await this.dataManager.saveData('config.json', {
+          ...appCfg,
+          telegramBotToken: cleanToken
+        });
+      }
+    } catch (err) {
+      this.addLog('warn', 'Config', `Не удалось синхронизировать токен бота с config.json: ${err.message}`);
+    }
   }
 
   async load() {
@@ -120,14 +171,31 @@ class TelegramConfigStore {
         ...loaded,
         apiId: Number(loaded.apiId) || DEFAULT_API_ID,
         apiHash: String(loaded.apiHash || DEFAULT_API_HASH).trim() || DEFAULT_API_HASH,
+        transportMode: normalizeTransportMode(loaded.transportMode),
+        senderMode: normalizeSenderMode(loaded.senderMode),
+        proxy: normalizeProxyConfig(loaded.proxy),
         peerCache: loaded.peerCache && typeof loaded.peerCache === 'object' ? loaded.peerCache : {}
       };
+    }
+
+    // Inherit bot token from main config.json if not yet set in Telegram config
+    if (!String(this.settings.botToken || '').trim() && this.dataManager && typeof this.dataManager.getData === 'function') {
+      try {
+        const appCfg = await this.dataManager.getData('config.json').catch(() => null);
+        const sharedToken = String(appCfg?.telegramBotToken || process.env.ADM_TELEGRAM_BOT_TOKEN || '').trim();
+        if (sharedToken) {
+          this.settings.botToken = sharedToken;
+          this.addLog('info', 'Config', 'Токен бота подтянут из общих настроек приложения');
+        }
+      } catch {}
     }
 
     return this.settings;
   }
 
   async save(patch = {}) {
+    const botTokenProvided = patch && typeof patch === 'object' && Object.prototype.hasOwnProperty.call(patch, 'botToken');
+
     if (patch && typeof patch === 'object') {
       const nextApiId =
         patch.apiId !== undefined ? Number(patch.apiId) || DEFAULT_API_ID : this.settings.apiId;
@@ -141,6 +209,18 @@ class TelegramConfigStore {
         ...patch,
         apiId: nextApiId,
         apiHash: nextApiHash,
+        transportMode:
+          patch.transportMode !== undefined
+            ? normalizeTransportMode(patch.transportMode)
+            : this.settings.transportMode,
+        senderMode:
+          patch.senderMode !== undefined
+            ? normalizeSenderMode(patch.senderMode)
+            : this.settings.senderMode,
+        proxy:
+          patch.proxy !== undefined
+            ? normalizeProxyConfig({ ...this.settings.proxy, ...patch.proxy })
+            : normalizeProxyConfig(this.settings.proxy),
         peerCache:
           patch.peerCache && typeof patch.peerCache === 'object'
             ? { ...this.settings.peerCache, ...patch.peerCache }
@@ -164,6 +244,10 @@ class TelegramConfigStore {
       this.addLog('warn', 'Config', `Прямая запись конфигурации не удалась: ${err.message}`);
     }
 
+    if (botTokenProvided) {
+      await this._syncBotTokenToAppConfig(this.settings.botToken);
+    }
+
     return this.getPublicSettings();
   }
 
@@ -174,7 +258,11 @@ class TelegramConfigStore {
     }
     this.settings.peerCache[String(key)] = {
       id: String(record.id || key),
-      accessHash: record.accessHash !== undefined && record.accessHash !== null ? String(record.accessHash) : null,
+      rawId: record.rawId !== undefined ? String(record.rawId) : undefined,
+      accessHash:
+        record.accessHash !== undefined && record.accessHash !== null
+          ? String(record.accessHash)
+          : null,
       type: record.type || 'channel',
       title: record.title || '',
       username: record.username || '',
@@ -185,13 +273,18 @@ class TelegramConfigStore {
 
   getCachedPeerRecord(key) {
     if (!key || !this.settings.peerCache) return null;
-    const clean = String(key).trim().replace(/^@/, '').toLowerCase();
-    if (this.settings.peerCache[String(key)]) {
-      return this.settings.peerCache[String(key)];
+    const rawKey = String(key).trim();
+    const clean = rawKey.replace(/^@/, '').toLowerCase();
+    if (this.settings.peerCache[rawKey]) {
+      return this.settings.peerCache[rawKey];
     }
+    const strippedId = rawKey.replace(/^-100/, '').replace(/^-/, '');
     for (const entry of Object.values(this.settings.peerCache)) {
+      const entryId = String(entry.id || '');
+      const entryStripped = entryId.replace(/^-100/, '').replace(/^-/, '');
       if (
-        String(entry.id) === String(key) ||
+        entryId === rawKey ||
+        entryStripped === strippedId ||
         (entry.username && String(entry.username).toLowerCase() === clean)
       ) {
         return entry;
@@ -205,15 +298,25 @@ class TelegramConfigStore {
     const apiHash =
       String(overrideApiHash || this.settings.apiHash || DEFAULT_API_HASH).trim() ||
       DEFAULT_API_HASH;
-    return { apiId, apiHash };
+    return {
+      apiId,
+      apiHash,
+      isDefault: isDefaultCredentials(apiId, apiHash)
+    };
   }
 
   getPublicSettings() {
     const { sessionString, peerCache, ...rest } = this.settings;
+    const apiId = this.settings.apiId || DEFAULT_API_ID;
+    const apiHash = this.settings.apiHash || DEFAULT_API_HASH;
     return {
       ...rest,
-      apiId: this.settings.apiId || DEFAULT_API_ID,
-      apiHash: this.settings.apiHash || DEFAULT_API_HASH,
+      apiId,
+      apiHash,
+      transportMode: normalizeTransportMode(this.settings.transportMode),
+      senderMode: normalizeSenderMode(this.settings.senderMode),
+      proxy: normalizeProxyConfig(this.settings.proxy),
+      isUsingDefaultApi: isDefaultCredentials(apiId, apiHash),
       hasSession: Boolean(sessionString && String(sessionString).trim().length > 10)
     };
   }
@@ -223,5 +326,6 @@ module.exports = {
   TelegramConfigStore,
   DEFAULT_API_ID,
   DEFAULT_API_HASH,
-  DEFAULT_TEMPLATES
+  DEFAULT_TEMPLATES,
+  isDefaultCredentials
 };

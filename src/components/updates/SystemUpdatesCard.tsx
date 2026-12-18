@@ -118,11 +118,21 @@ export function SystemUpdatesCard() {
     }
   };
 
-  const handleInstallCuda = async () => {
+  const handleInstallCuda = async (variant: 'auto' | 'pascal' | 'default' = 'auto') => {
     setBusyAction(true);
     try {
-      await installCudaAddon();
-      toast.success('Аддон аппаратного ускорения NVIDIA CUDA успешно установлен и активирован');
+      const res = await installCudaAddon(variant);
+      if (res?.cudaActive) {
+        toast.success(
+          res?.cudaVariant === 'pascal'
+            ? 'Совместимый аддон NVIDIA CUDA 11.8 (Pascal) установлен и активирован'
+            : 'Аддон аппаратного ускорения NVIDIA CUDA успешно установлен и активирован'
+        );
+      } else if (res?.cudaError) {
+        toast.warning(`Библиотеки CUDA установлены, но GPU вернул ошибку: ${res.cudaError}`);
+      } else {
+        toast.success('Пакет NVIDIA CUDA установлен в AI_env');
+      }
       await loadStatus();
     } catch (err: any) {
       toast.error(err?.message || 'Ошибка установки пакета NVIDIA CUDA');
@@ -373,28 +383,51 @@ export function SystemUpdatesCard() {
           {/* NVIDIA CUDA Hardware Acceleration Card */}
           <div className="p-3.5 rounded-lg bg-neutral-900/90 border border-neutral-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div className="space-y-1 min-w-0">
-              <div className="flex items-center gap-2 text-xs font-semibold text-white">
+              <div className="flex flex-wrap items-center gap-2 text-xs font-semibold text-white">
                 <Zap className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
                 <span>Аппаратное ускорение нейросетей (NVIDIA CUDA)</span>
-                {ai?.cudaActive ? (
+                {ai?.cudaActive && !ai?.cudaNeedsSwitch ? (
                   <span className="px-2 py-0.5 rounded text-[10px] font-semibold bg-emerald-950 text-emerald-400 border border-emerald-800">
-                    Активно
+                    {ai?.cudaVariantInstalled === 'pascal' ? 'Активно · CUDA 11.8 (Pascal)' : 'Активно'}
+                  </span>
+                ) : ai?.cudaNeedsSwitch ? (
+                  <span className="px-2 py-0.5 rounded text-[10px] font-semibold bg-amber-950 text-amber-300 border border-amber-800">
+                    Требуется Pascal (cu118)
                   </span>
                 ) : (
                   <span className="px-2 py-0.5 rounded text-[10px] font-medium bg-neutral-800 text-neutral-400">
-                    {ai?.hasNvidiaGpu ? 'Отдельный аддон' : 'CPU режим'}
+                    {ai?.hasNvidiaGpu
+                      ? (ai?.requiresLegacyCuda ? 'Совместимый аддон cu118' : 'Отдельный аддон')
+                      : 'CPU режим'}
                   </span>
                 )}
               </div>
               <div className="text-xs text-neutral-400">
                 {ai?.hasNvidiaGpu ? (
-                  ai?.cudaActive ? (
+                  ai?.cudaActive && !ai?.cudaNeedsSwitch ? (
                     <span className="text-emerald-400/90">
-                      Обнаружен {ai.gpuName || 'NVIDIA GPU'} · инференс моделей PyTorch выполняется на видеокарте
+                      Обнаружен {ai.gpuName || 'NVIDIA GPU'}
+                      {ai?.architecture && ai.architecture !== 'unknown' && ai.architecture !== 'none'
+                        ? ` (${ai.architecture}${ai.computeCapability ? ` sm_${ai.computeCapability.replace('.', '')}` : ''})`
+                        : ''}
+                      {' · инференс моделей PyTorch выполняется на видеокарте'}
+                    </span>
+                  ) : ai?.cudaNeedsSwitch ? (
+                    <span className="text-amber-300/90">
+                      Обнаружен {ai.gpuName || 'NVIDIA GPU'}
+                      {ai?.computeCapability ? ` (sm_${ai.computeCapability.replace('.', '')})` : ''}
+                      {' · текущая сборка CUDA несовместима с этой картой. Установите совместимый пакет '}
+                      {ai?.cudaAssetLabel || 'CUDA 11.8 (cu118)'}
+                      {ai?.cudaError ? ` · ${ai.cudaError}` : ''}
                     </span>
                   ) : (
                     <span>
-                      Обнаружен {ai.gpuName || 'NVIDIA GPU'} · доступен отдельный пакет с CUDA-библиотеками
+                      Обнаружен {ai.gpuName || 'NVIDIA GPU'}
+                      {ai?.isPascalGpu
+                        ? ` (Pascal${ai.computeCapability ? ` sm_${ai.computeCapability.replace('.', '')}` : ''}) · автоматически выбрана совместимая сборка CUDA 11.8 (cu118)`
+                        : ai?.requiresLegacyCuda
+                        ? ` · автоматически выбрана совместимая сборка CUDA 11.8 (cu118)`
+                        : ' · доступен отдельный пакет с CUDA-библиотеками'}
                       {ai?.cudaAssetSize ? ` (${formatBytesMb(ai.cudaAssetSize)})` : ''}
                     </span>
                   )
@@ -406,16 +439,22 @@ export function SystemUpdatesCard() {
               </div>
             </div>
 
-            {ai?.hasNvidiaGpu && !ai?.cudaActive && ai?.ready && !isWeb && (
+            {ai?.hasNvidiaGpu && (!ai?.cudaActive || ai?.cudaNeedsSwitch) && ai?.ready && (
               <button
                 type="button"
                 disabled={busyAction || envProgress !== null}
-                onClick={() => void handleInstallCuda()}
-                className="min-h-[36px] px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-xs font-semibold text-white inline-flex items-center gap-1.5 whitespace-nowrap transition-colors shrink-0 shadow-sm"
+                onClick={() => void handleInstallCuda(ai?.recommendedCudaVariant || 'auto')}
+                className={`min-h-[36px] px-3.5 py-1.5 rounded-lg disabled:opacity-50 text-xs font-semibold text-white inline-flex items-center gap-1.5 whitespace-nowrap transition-colors shrink-0 shadow-sm ${
+                  ai?.cudaNeedsSwitch ? 'bg-amber-600 hover:bg-amber-500' : 'bg-emerald-600 hover:bg-emerald-500'
+                }`}
               >
                 <Download className="w-3.5 h-3.5" />
                 <span>
-                  Подключить CUDA
+                  {ai?.cudaNeedsSwitch
+                    ? 'Переключить на CUDA 11.8 (Pascal)'
+                    : ai?.requiresLegacyCuda
+                    ? 'Подключить CUDA 11.8 (Pascal)'
+                    : 'Подключить CUDA'}
                   {ai?.cudaAssetSize ? ` (${formatBytesMb(ai.cudaAssetSize)})` : ''}
                 </span>
               </button>

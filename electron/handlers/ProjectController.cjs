@@ -147,6 +147,15 @@ function registerProjectHandlers(getData, saveData, mainWindow) {
             }
           }
         } catch (_) {}
+
+        try {
+          const config = await getData('config.json');
+          const baseDir = config?.baseDir || require('electron').app.getPath('userData');
+          const ProjectScanner = require('../lib/ProjectScanner.cjs');
+          await ProjectScanner.saveProjectJsonOnDisk(baseDir, dataToSave);
+        } catch (e) {
+          console.error('[save-project] Error saving project.json on disk:', e.message);
+        }
       }
 
       return items;
@@ -303,14 +312,19 @@ function registerProjectHandlers(getData, saveData, mainWindow) {
     return await getProjectsInFlight;
   }));
 
-  // Dedicated scan-projects handler
-  ipcMain.handle('scan-projects', wrapIpcHandler(async () => {
+  // Dedicated scan-projects handler (non-destructive newest-wins revalidation & recovery)
+  ipcMain.handle('scan-projects', wrapIpcHandler(async (event, options = {}) => {
     const ProjectScanner = require('../lib/ProjectScanner.cjs');
     const config = await getData('config.json');
     const userDataPath = require('electron').app.getPath('userData');
     const baseDir = config?.baseDir || userDataPath;
-    await ProjectScanner.scanAndRecoverAllProjects(getData, saveData, userDataPath, baseDir);
-    return true;
+    const scanOpts = {
+      targetDir: options && typeof options.targetDir === 'string' && options.targetDir.trim()
+        ? options.targetDir.trim()
+        : undefined,
+      ignoreTombstones: Boolean(options && options.ignoreTombstones),
+    };
+    return await ProjectScanner.scanAndRecoverAllProjects(getData, saveData, userDataPath, baseDir, scanOpts);
   }));
 
   // Custom get-project handler by ID with O(1) indexing

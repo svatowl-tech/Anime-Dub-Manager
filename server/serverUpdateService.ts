@@ -86,6 +86,27 @@ export interface ServerUpdateStatus {
     remoteHash: string | null;
     updateAvailable: boolean;
     needsInstall: boolean;
+    hasNvidiaGpu?: boolean;
+    gpuName?: string | null;
+    gpus?: Array<{ name: string; index: string; memoryMb?: number | null; computeCapability?: string | null; driverVersion?: string | null; architecture?: string; isPascalGpu?: boolean }>;
+    architecture?: string;
+    computeCapability?: string | null;
+    driverVersion?: string | null;
+    isPascalGpu?: boolean;
+    requiresLegacyCuda?: boolean;
+    recommendedCudaVariant?: 'pascal' | 'default';
+    cudaActive?: boolean;
+    cudaCompatible?: boolean;
+    cudaError?: string | null;
+    cudaInstalled?: boolean;
+    cudaVariant?: 'pascal' | 'default';
+    cudaVariantInstalled?: string | null;
+    cudaNeedsSwitch?: boolean;
+    cudaVersionTarget?: string | null;
+    cudaWheelTag?: string | null;
+    cudaAssetLabel?: string | null;
+    cudaAddonAvailable?: boolean;
+    cudaAssetSize?: number | null;
   };
 }
 
@@ -266,22 +287,48 @@ export class ServerUpdateService {
     }
   }
 
+  private mapAiEnvStatus(ai: any, overrides: Partial<ServerUpdateStatus['aiEnv']> = {}): ServerUpdateStatus['aiEnv'] {
+    return {
+      ready: Boolean(ai.ready),
+      installed: Boolean(ai.installed),
+      platformTag: ai.platformTag,
+      activeDir: ai.activeDir,
+      installedHash: ai.installedHash,
+      expectedHash: ai.expectedHash,
+      remoteHash: ai.remoteHash || this.liveStatus.aiEnv.remoteHash,
+      updateAvailable: Boolean(ai.updateAvailable),
+      needsInstall: Boolean(ai.needsInstall),
+      hasNvidiaGpu: Boolean(ai.hasNvidiaGpu),
+      gpuName: ai.gpuName || null,
+      gpus: Array.isArray(ai.gpus) ? ai.gpus : [],
+      architecture: ai.architecture || 'none',
+      computeCapability: ai.computeCapability || null,
+      driverVersion: ai.driverVersion || null,
+      isPascalGpu: Boolean(ai.isPascalGpu),
+      requiresLegacyCuda: Boolean(ai.requiresLegacyCuda),
+      recommendedCudaVariant: ai.recommendedCudaVariant === 'pascal' ? 'pascal' : 'default',
+      cudaActive: Boolean(ai.cudaActive),
+      cudaCompatible: Boolean(ai.cudaCompatible),
+      cudaError: ai.cudaError || null,
+      cudaInstalled: Boolean(ai.cudaInstalled),
+      cudaVariant: ai.cudaVariant === 'pascal' ? 'pascal' : 'default',
+      cudaVariantInstalled: ai.cudaVariantInstalled || null,
+      cudaNeedsSwitch: Boolean(ai.cudaNeedsSwitch),
+      cudaVersionTarget: ai.cudaVersionTarget || null,
+      cudaWheelTag: ai.cudaWheelTag || null,
+      cudaAssetLabel: ai.cudaAssetLabel || null,
+      cudaAddonAvailable: Boolean(ai.cudaAddonAvailable),
+      cudaAssetSize: ai.cudaAssetSize || null,
+      ...overrides,
+    };
+  }
+
   async getStatus(refreshAiEnv = true): Promise<ServerUpdateStatus> {
     if (refreshAiEnv) {
       try {
         const EnvironmentManager = require('../electron/services/EnvironmentManager.cjs');
         const ai = await EnvironmentManager.getAiEnvStatus(false);
-        this.liveStatus.aiEnv = {
-          ready: Boolean(ai.ready),
-          installed: Boolean(ai.installed),
-          platformTag: ai.platformTag,
-          activeDir: ai.activeDir,
-          installedHash: ai.installedHash,
-          expectedHash: ai.expectedHash,
-          remoteHash: ai.remoteHash || this.liveStatus.aiEnv.remoteHash,
-          updateAvailable: Boolean(ai.updateAvailable),
-          needsInstall: Boolean(ai.needsInstall),
-        };
+        this.liveStatus.aiEnv = this.mapAiEnvStatus(ai);
         this.liveStatus.aiEnvNeedsInstall = Boolean(ai.needsInstall);
       } catch {}
     }
@@ -411,17 +458,11 @@ export class ServerUpdateService {
         error: null,
         pendingInboxItemId: pendingInboxId,
         aiEnv: aiStatus
-          ? {
-              ready: Boolean(aiStatus.ready),
-              installed: Boolean(aiStatus.installed),
-              platformTag: aiStatus.platformTag,
-              activeDir: aiStatus.activeDir,
-              installedHash: aiStatus.installedHash,
-              expectedHash: aiStatus.expectedHash,
+          ? this.mapAiEnvStatus(aiStatus, {
               remoteHash: targetAiHash,
               updateAvailable: aiEnvChanged,
               needsInstall: aiEnvNeedsInstall,
-            }
+            })
           : this.liveStatus.aiEnv,
       });
     } catch (err: any) {
@@ -671,6 +712,22 @@ export class ServerUpdateService {
           expectedSha256,
         });
         swappedAiEnv = true;
+
+        if (aiStatus.hasNvidiaGpu && (aiStatus.cudaInstalled || aiStatus.requiresLegacyCuda)) {
+          this.emitStatus({
+            status: 'downloading',
+            downloadPercent: 0,
+            stageMessage: aiStatus.requiresLegacyCuda
+              ? 'Установка совместимого аддона NVIDIA CUDA 11.8 (Pascal)...'
+              : 'Восстановление аддона NVIDIA CUDA...',
+          });
+          await EnvironmentManager.downloadAndInstallCudaAddon(mockWindow, {
+            targetDir: aiTargetDir,
+            variant: aiStatus.recommendedCudaVariant || 'auto',
+          }).catch((cudaErr: any) => {
+            console.warn('[ServerUpdate] Post-update CUDA addon overlay failed:', cudaErr?.message || cudaErr);
+          });
+        }
       }
 
       const pendingPayload = {
@@ -745,6 +802,62 @@ export class ServerUpdateService {
     }, 600);
 
     return status;
+  }
+
+  async installCudaAddon(options: { variant?: 'auto' | 'pascal' | 'default' } = {}): Promise<{
+    success: boolean;
+    cudaActive: boolean;
+    cudaVariant?: string;
+    cudaError?: string | null;
+    status: ServerUpdateStatus;
+  }> {
+    if (!this.config.isServerMode) {
+      throw new Error('Установка серверного CUDA-аддона доступна только в серверном режиме');
+    }
+    const EnvironmentManager = require('../electron/services/EnvironmentManager.cjs');
+    const mockWindow = {
+      webContents: {
+        send: (channel: string, payload: any) => {
+          this.broadcast(channel, payload);
+          if (channel === 'env-download-progress' && payload) {
+            this.emitStatus({
+              status:
+                payload.status === 'ready'
+                  ? 'idle'
+                  : payload.status === 'error'
+                  ? 'error'
+                  : payload.status === 'extracting' || payload.status === 'verifying'
+                  ? 'installing'
+                  : 'downloading',
+              downloadPercent: Number(payload.percent || 0),
+              stageMessage: payload.message || 'Установка пакета NVIDIA CUDA...',
+              error: payload.status === 'error' ? (payload.message || 'Ошибка установки CUDA') : null,
+            });
+          }
+        },
+      },
+    };
+
+    const result = await EnvironmentManager.downloadAndInstallCudaAddon(mockWindow, {
+      variant: options.variant || 'auto',
+    });
+
+    const nextStatus = await this.getStatus(true);
+    this.emitStatus({
+      status: 'idle',
+      stageMessage: null,
+      downloadPercent: 0,
+      aiEnv: nextStatus.aiEnv,
+      error: null,
+    });
+
+    return {
+      success: Boolean(result?.success),
+      cudaActive: Boolean(result?.cudaActive),
+      cudaVariant: result?.cudaVariant,
+      cudaError: result?.cudaError || null,
+      status: await this.getStatus(false),
+    };
   }
 
   private async downloadFileWithProgress(

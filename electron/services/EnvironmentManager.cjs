@@ -1226,14 +1226,175 @@ amp = _Amp()
     return this._manifestCache;
   }
 
+  _parseVersionNumber(verStr) {
+    if (!verStr) return null;
+    const match = String(verStr).trim().match(/(\d+)(?:\.(\d+))?/);
+    if (!match) return null;
+    return parseFloat(`${match[1]}.${match[2] || '0'}`);
+  }
+
+  _classifyGpu(gpu) {
+    const name = String(gpu?.name || '');
+    const upper = name.toUpperCase();
+    let computeCap = gpu?.computeCapability || null;
+    const parsedCap = this._parseVersionNumber(computeCap);
+    const parsedDriver = this._parseVersionNumber(gpu?.driverVersion);
+
+    // Deterministic model-name fallback for mining/headless/legacy GPUs where compute_cap may be absent
+    const isExplicitPascal =
+      /\bP10[246](?:-\d+)?\b/.test(upper) ||
+      /\bGP10\d\b/.test(upper) ||
+      /\bGTX\s*10(?:50|60|70|80)(?:\s*TI)?\b/.test(upper) ||
+      /\bGT\s*10(?:10|30)\b/.test(upper) ||
+      /\bTITAN\s*(?:X\s*\(PASCAL\)|XP)\b/.test(upper) ||
+      /\bTESLA\s*P(?:4|40|100|6)\b/.test(upper) ||
+      /\bQUADRO\s*(?:P\d+|GP100)\b/.test(upper) ||
+      /\bMX(?:1[135]0|2[35]0|3[35]0)\b/.test(upper);
+
+    const isExplicitMaxwell =
+      /\bGTX\s*(?:9\d{2}|750(?:\s*TI)?|745)\b/.test(upper) ||
+      /\bTESLA\s*M(?:4|40|6|60)\b/.test(upper) ||
+      /\bQUADRO\s*M\d+\b/.test(upper) ||
+      (/\bTITAN\s*X\b/.test(upper) && !isExplicitPascal);
+
+    let architecture = 'unknown';
+    if (parsedCap !== null) {
+      if (parsedCap >= 9.0) architecture = 'hopper';
+      else if (parsedCap >= 8.9) architecture = 'ada';
+      else if (parsedCap >= 8.0) architecture = 'ampere';
+      else if (parsedCap >= 7.5) architecture = 'turing';
+      else if (parsedCap >= 7.0) architecture = 'volta';
+      else if (parsedCap >= 6.0) architecture = 'pascal';
+      else if (parsedCap >= 5.0) architecture = 'maxwell';
+      else architecture = 'legacy';
+    } else if (isExplicitPascal) {
+      architecture = 'pascal';
+      computeCap = /\bP100\b/.test(upper) ? '6.0' : '6.1';
+    } else if (isExplicitMaxwell) {
+      architecture = 'maxwell';
+      computeCap = '5.2';
+    }
+
+    const isPascalGpu = architecture === 'pascal' || isExplicitPascal;
+    const isLegacyArch =
+      isPascalGpu ||
+      architecture === 'maxwell' ||
+      architecture === 'legacy' ||
+      (parsedCap !== null && parsedCap < 7.0);
+
+    const isLegacyDriver =
+      parsedDriver !== null &&
+      (process.platform === 'linux' ? parsedDriver < 525 : parsedDriver < 527);
+
+    const requiresLegacyCuda = Boolean(isLegacyArch || isLegacyDriver);
+    return {
+      ...gpu,
+      computeCapability: computeCap,
+      driverVersion: gpu?.driverVersion || null,
+      architecture,
+      isPascalGpu,
+      requiresLegacyCuda,
+      recommendedCudaVariant: requiresLegacyCuda ? 'pascal' : 'default',
+    };
+  }
+
+  _buildGpuSummary(rawGpus) {
+    const gpus = (Array.isArray(rawGpus) ? rawGpus : []).map((g) => this._classifyGpu(g));
+    if (gpus.length === 0) {
+      return {
+        hasNvidia: false,
+        gpuName: null,
+        gpus: [],
+        architecture: 'none',
+        computeCapability: null,
+        driverVersion: null,
+        isPascalGpu: false,
+        requiresLegacyCuda: false,
+        recommendedCudaVariant: 'default',
+      };
+    }
+
+    // If any GPU in a multi-GPU rig requires Pascal/legacy CUDA (cu118), pick the compatible variant for the whole runtime
+    const primary = gpus.find((g) => g.isPascalGpu) || gpus.find((g) => g.requiresLegacyCuda) || gpus[0];
+    const anyPascal = gpus.some((g) => g.isPascalGpu);
+    const anyLegacy = gpus.some((g) => g.requiresLegacyCuda);
+
+    return {
+      hasNvidia: true,
+      gpuName: primary.name,
+      gpus,
+      architecture: primary.architecture,
+      computeCapability: primary.computeCapability,
+      driverVersion: primary.driverVersion,
+      isPascalGpu: anyPascal,
+      requiresLegacyCuda: anyLegacy,
+      recommendedCudaVariant: anyLegacy ? 'pascal' : 'default',
+    };
+  }
+
+  _resolveCudaAddonAsset(remoteManifest, platformTag, requestedVariant = 'default') {
+    const isSupportedPlatform = platformTag.includes('linux_x64') || platformTag.includes('windows_x64');
+    if (!isSupportedPlatform) {
+      return {
+        variant: 'default',
+        cudaVersion: null,
+        wheelTag: null,
+        asset: null,
+        assetUrl: null,
+        assetSize: null,
+        sha256: null,
+        multipart: false,
+        parts: null,
+        label: null,
+      };
+    }
+
+    const usePascal = requestedVariant === 'pascal';
+    const pascalAsset =
+      remoteManifest?.cudaPascalAssets?.[platformTag] ||
+      remoteManifest?.cudaVariants?.pascal?.[platformTag] ||
+      null;
+    const defaultAsset =
+      remoteManifest?.cudaAssets?.[platformTag] ||
+      remoteManifest?.cudaVariants?.default?.[platformTag] ||
+      null;
+
+    // If Pascal is requested, prefer the cu118 Pascal asset (never silently downgrade to incompatible URL when manifest exists)
+    const chosenAsset = usePascal ? (pascalAsset || null) : (defaultAsset || null);
+    const fallbackUrl = usePascal
+      ? `https://github.com/svatowl-tech/Anime-Dub-Manager/releases/download/ai-env-runtime/ai_env_cuda_pascal_${platformTag}.zip`
+      : `https://github.com/svatowl-tech/Anime-Dub-Manager/releases/download/ai-env-runtime/ai_env_cuda_${platformTag}.zip`;
+
+    const parts = Array.isArray(chosenAsset?.parts) && chosenAsset.parts.length > 0
+      ? chosenAsset.parts
+      : null;
+    const assetUrl = chosenAsset?.url || parts?.[0]?.url || fallbackUrl;
+    const assetSize =
+      chosenAsset?.size ||
+      (parts ? parts.reduce((sum, p) => sum + (Number(p.size) || 0), 0) : null);
+
+    return {
+      variant: usePascal ? 'pascal' : 'default',
+      cudaVersion: chosenAsset?.cudaVersion || (usePascal ? '11.8' : '12.1'),
+      wheelTag: chosenAsset?.wheelTag || (usePascal ? 'cu118' : 'cu121'),
+      asset: chosenAsset,
+      assetUrl,
+      assetSize,
+      sha256: chosenAsset?.sha256 || null,
+      multipart: Boolean(chosenAsset?.multipart || parts),
+      parts,
+      label: usePascal ? 'CUDA 11.8 (Pascal / P104-100 / sm_61)' : 'CUDA 12.1',
+    };
+  }
+
   /**
-   * Определяет наличие дискретной видеокарты NVIDIA в системе (Windows / Linux).
+   * Определяет наличие дискретной видеокарты NVIDIA, архитектуру (включая Pascal / P104-100) и версию драйвера.
    */
   detectNvidiaGpu() {
     const isWin = process.platform === 'win32';
     const isLinux = process.platform === 'linux';
     if (!isWin && !isLinux) {
-      return { hasNvidia: false, gpuName: null, gpus: [] };
+      return this._buildGpuSummary([]);
     }
 
     const { spawnSync } = require('child_process');
@@ -1245,69 +1406,128 @@ amp = _Amp()
         ]
       : ['nvidia-smi', '/usr/bin/nvidia-smi', '/usr/local/bin/nvidia-smi'];
 
+    const queryAttempts = [
+      { args: ['--query-gpu=name,index,memory.total,compute_cap,driver_version', '--format=csv,noheader,nounits'], extended: true },
+      { args: ['--query-gpu=name,index,memory.total', '--format=csv,noheader,nounits'], extended: false },
+    ];
+
     for (const bin of candidates) {
-      try {
-        const res = spawnSync(bin, ['--query-gpu=name,index,memory.total', '--format=csv,noheader,nounits'], {
-          timeout: 3000,
-          encoding: 'utf8',
-          windowsHide: true,
-          stdio: ['ignore', 'pipe', 'ignore']
-        });
-        if (res.status === 0 && res.stdout) {
-          const lines = res.stdout.trim().split(/\r?\n/).map(l => l.trim()).filter(Boolean);
-          const gpus = lines.map(line => {
-            const parts = line.split(',').map(s => s.trim());
-            return {
-              name: parts[0] || 'NVIDIA GPU',
-              index: parts[1] || '0',
-              memoryMb: parseInt(parts[2], 10) || null
-            };
+      for (const attempt of queryAttempts) {
+        try {
+          const res = spawnSync(bin, attempt.args, {
+            timeout: 3000,
+            encoding: 'utf8',
+            windowsHide: true,
+            stdio: ['ignore', 'pipe', 'ignore']
           });
-          if (gpus.length > 0) {
-            return {
-              hasNvidia: true,
-              gpuName: gpus[0].name,
-              gpus
-            };
+          if (res.status === 0 && res.stdout) {
+            const lines = res.stdout.trim().split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+            const rawGpus = lines.map(line => {
+              const parts = line.split(',').map(s => s.trim());
+              return {
+                name: parts[0] || 'NVIDIA GPU',
+                index: parts[1] || '0',
+                memoryMb: parseInt(parts[2], 10) || null,
+                computeCapability: attempt.extended ? (parts[3] || null) : null,
+                driverVersion: attempt.extended ? (parts[4] || null) : null,
+              };
+            });
+            if (rawGpus.length > 0) {
+              return this._buildGpuSummary(rawGpus);
+            }
           }
-        }
-      } catch {}
+        } catch {}
+      }
     }
-    return { hasNvidia: false, gpuName: null, gpus: [] };
+    return this._buildGpuSummary([]);
   }
 
   /**
-   * Проверяет, активно ли аппаратное ускорение CUDA в текущем Python окружении.
+   * Проверяет реальную работоспособность и совместимость CUDA (включая тестовый запуск ядра на GPU).
    */
-  isCudaActive(targetDir = null) {
+  probeCudaRuntime(targetDir = null) {
     const dir = targetDir || this.getActiveAiEnvDir();
     const py = this._resolvePythonInDir(dir);
     if (!py || !this._isPythonExecutableWorking(py)) {
-      return false;
+      return {
+        available: false,
+        compatible: false,
+        error: null,
+        torchVersion: null,
+        cudaVersion: null,
+        capability: null,
+        archList: [],
+      };
     }
+
+    const probeCode = [
+      'import json',
+      'res = {"available": False, "compatible": False, "error": None, "torchVersion": None, "cudaVersion": None, "capability": None, "archList": []}',
+      'try:',
+      '    import torch',
+      '    res["torchVersion"] = getattr(torch, "__version__", None)',
+      '    res["cudaVersion"] = getattr(getattr(torch, "version", None), "cuda", None)',
+      '    if hasattr(torch, "cuda") and torch.cuda is not None:',
+      '        try:',
+      '            res["archList"] = list(torch.cuda.get_arch_list())',
+      '        except Exception:',
+      '            res["archList"] = []',
+      '        avail = bool(torch.cuda.is_available())',
+      '        res["available"] = avail',
+      '        if avail:',
+      '            cap = torch.cuda.get_device_capability(0)',
+      '            res["capability"] = f"{cap[0]}.{cap[1]}"',
+      '            t = torch.zeros(1, device="cuda")',
+      '            _ = float(t.item())',
+      '            res["compatible"] = True',
+      'except Exception as e:',
+      '    res["compatible"] = False',
+      '    res["error"] = str(e)[:400]',
+      'print("CUDA_PROBE_JSON:" + json.dumps(res))',
+    ].join('\n');
+
     try {
       const { spawnSync } = require('child_process');
       const env = this._buildCleanPythonEnv(py, process.env);
-      const test = spawnSync(
-        py,
-        ['-c', 'import torch; print("CUDA_AVAIL:" + str(bool(getattr(torch, "cuda", None) and torch.cuda.is_available())))'],
-        {
-          timeout: 20000,
-          encoding: 'utf8',
-          windowsHide: true,
-          stdio: ['ignore', 'pipe', 'pipe'],
-          env,
+      const test = spawnSync(py, ['-c', probeCode], {
+        timeout: 25000,
+        encoding: 'utf8',
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env,
+      });
+      if (test.stdout) {
+        const line = test.stdout.split(/\r?\n/).find((l) => l.startsWith('CUDA_PROBE_JSON:'));
+        if (line) {
+          const parsed = JSON.parse(line.slice('CUDA_PROBE_JSON:'.length));
+          if (parsed && typeof parsed === 'object') {
+            return parsed;
+          }
         }
-      );
-      if (test.status === 0 && test.stdout) {
-        return test.stdout.includes('CUDA_AVAIL:True');
       }
       if (test.stderr) {
         log.warn('[EnvironmentManager] CUDA probe stderr:', String(test.stderr).trim().slice(-400));
       }
     } catch {}
+
     const info = this.readEnvInfo(dir);
-    return Boolean(info?.cuda);
+    return {
+      available: Boolean(info?.cuda),
+      compatible: Boolean(info?.cuda),
+      error: null,
+      torchVersion: info?.torch_version || null,
+      cudaVersion: info?.cuda_version || null,
+      capability: null,
+      archList: Array.isArray(info?.supported_archs) ? info.supported_archs : [],
+    };
+  }
+
+  /**
+   * Проверяет, активно ли и совместимо ли аппаратное ускорение CUDA в текущем Python окружении.
+   */
+  isCudaActive(targetDir = null) {
+    const probe = this.probeCudaRuntime(targetDir);
+    return Boolean(probe.available && probe.compatible);
   }
 
   /**
@@ -1352,23 +1572,39 @@ amp = _Amp()
     const remoteHash = remoteManifest?.aiEnvDepsHash || null;
     const targetHash = remoteHash || expectedHash;
 
-    // CUDA Addon manifest data (single or multi-part <2GB chunks)
-    const remoteCudaAsset = remoteManifest?.cudaAssets?.[platformTag] || null;
-    const fallbackCudaUrl = `https://github.com/svatowl-tech/Anime-Dub-Manager/releases/download/ai-env-runtime/ai_env_cuda_${platformTag}.zip`;
-    const cudaParts = Array.isArray(remoteCudaAsset?.parts) && remoteCudaAsset.parts.length > 0
-      ? remoteCudaAsset.parts
-      : null;
-    const cudaAssetUrl =
-      remoteCudaAsset?.url ||
-      cudaParts?.[0]?.url ||
-      (platformTag.includes('linux_x64') || platformTag.includes('windows_x64') ? fallbackCudaUrl : null);
-    const cudaAssetSize =
-      remoteCudaAsset?.size ||
-      (cudaParts ? cudaParts.reduce((sum, p) => sum + (Number(p.size) || 0), 0) : null);
-
     const gpuInfo = this.detectNvidiaGpu();
-    const cudaInstalled = Boolean(installedInfo?.cuda || fs.existsSync(path.join(activeDir, 'cuda_addon_info.json')));
-    const cudaActive = ready ? this.isCudaActive(activeDir) : false;
+    const recommendedCudaVariant = gpuInfo.recommendedCudaVariant || 'default';
+    const selectedCuda = this._resolveCudaAddonAsset(remoteManifest, platformTag, recommendedCudaVariant);
+
+    const addonInfoPath = path.join(activeDir, 'cuda_addon_info.json');
+    let addonInfo = null;
+    try {
+      if (fs.existsSync(addonInfoPath)) {
+        addonInfo = JSON.parse(fs.readFileSync(addonInfoPath, 'utf8'));
+      }
+    } catch {}
+
+    const cudaInstalled = Boolean(installedInfo?.cuda || addonInfo);
+    const cudaVariantInstalled =
+      addonInfo?.cuda_variant ||
+      installedInfo?.cuda_variant ||
+      (cudaInstalled
+        ? (String(addonInfo?.cuda_version || installedInfo?.cuda_version || '').startsWith('11.8') ? 'pascal' : 'default')
+        : null);
+
+    const cudaProbe = ready
+      ? this.probeCudaRuntime(activeDir)
+      : { available: false, compatible: false, error: null, torchVersion: null, cudaVersion: null, capability: null, archList: [] };
+
+    const cudaActive = Boolean(cudaProbe.available && cudaProbe.compatible);
+    const cudaNeedsSwitch = Boolean(
+      gpuInfo.hasNvidia &&
+      cudaInstalled &&
+      (
+        (!cudaProbe.compatible && Boolean(cudaProbe.error)) ||
+        (gpuInfo.requiresLegacyCuda && cudaVariantInstalled !== 'pascal')
+      )
+    );
 
     const hashMismatch = Boolean(ready && targetHash && installedHash && installedHash !== targetHash);
     const updateAvailable = Boolean(
@@ -1394,23 +1630,39 @@ amp = _Amp()
       needsInstall: !ready,
       updateAvailable,
       hashMismatch,
-      // CUDA Addon properties
+      // GPU Architecture & Pascal detection
       hasNvidiaGpu: gpuInfo.hasNvidia,
       gpuName: gpuInfo.gpuName,
       gpus: gpuInfo.gpus,
+      architecture: gpuInfo.architecture,
+      computeCapability: gpuInfo.computeCapability || cudaProbe.capability || null,
+      driverVersion: gpuInfo.driverVersion,
+      isPascalGpu: gpuInfo.isPascalGpu,
+      requiresLegacyCuda: gpuInfo.requiresLegacyCuda,
+      recommendedCudaVariant,
+      // CUDA Addon properties (auto-selected for Pascal/legacy GPUs)
       cudaActive,
+      cudaCompatible: cudaProbe.compatible,
+      cudaError: cudaProbe.error || null,
       cudaInstalled,
-      cudaAddonAvailable: Boolean(cudaAssetUrl),
-      cudaAssetUrl,
-      cudaAssetSize,
-      cudaSha256: remoteCudaAsset?.sha256 || null,
-      cudaMultipart: Boolean(remoteCudaAsset?.multipart || cudaParts),
-      cudaParts,
+      cudaVariant: selectedCuda.variant,
+      cudaVariantInstalled,
+      cudaNeedsSwitch,
+      cudaVersionTarget: selectedCuda.cudaVersion,
+      cudaWheelTag: selectedCuda.wheelTag,
+      cudaAssetLabel: selectedCuda.label,
+      cudaAddonAvailable: Boolean(selectedCuda.assetUrl),
+      cudaAssetUrl: selectedCuda.assetUrl,
+      cudaAssetSize: selectedCuda.assetSize,
+      cudaSha256: selectedCuda.sha256,
+      cudaMultipart: selectedCuda.multipart,
+      cudaParts: selectedCuda.parts,
     };
   }
 
   /**
    * Скачивает и активирует отдельный аддон NVIDIA CUDA ускорения (целиком или по частям .part1, .part2...).
+   * Автоматически выбирает сборку CUDA 11.8 (cu118) при обнаружении карт Pascal (P104-100 / sm_61) или старых драйверов.
    * Автоматически устанавливает базовый AI_env, если он еще не установлен.
    */
   async downloadAndInstallCudaAddon(window, options = {}) {
@@ -1432,18 +1684,49 @@ amp = _Amp()
         currentStatus = await this.getAiEnvStatus(true);
       }
 
-      const targetDir = currentStatus.activeDir || this.getTargetDir();
+      // Auto-select compatible variant (pascal / cu118 for P104-100, sm_61, Maxwell, or legacy drivers)
+      const requestedVariantRaw = String(options.variant || 'auto').toLowerCase();
+      const targetVariant =
+        requestedVariantRaw === 'pascal' || requestedVariantRaw === 'cu118'
+          ? 'pascal'
+          : requestedVariantRaw === 'default' || requestedVariantRaw === 'cu121'
+          ? 'default'
+          : (currentStatus.recommendedCudaVariant || 'default');
+
+      const manifest = await this.fetchLatestAiEnvManifest(false);
+      const selectedCuda = this._resolveCudaAddonAsset(manifest, platformTag, targetVariant);
+
+      // In Umbrel/Docker server mode, persist CUDA overlay inside ADM_DATA_DIR/ai_env instead of ephemeral /opt/ai_env
+      let targetDir = options.targetDir || currentStatus.activeDir || this.getTargetDir();
+      if (
+        !options.targetDir &&
+        process.env.ADM_SERVER_MODE === 'true' &&
+        process.env.ADM_DATA_DIR &&
+        path.resolve(targetDir) === path.resolve('/opt/ai_env')
+      ) {
+        const persistentDir = path.join(process.env.ADM_DATA_DIR, 'ai_env');
+        if (!this._resolvePythonInDir(persistentDir) && fs.existsSync('/opt/ai_env')) {
+          this._sendProgress(window, {
+            status: 'extracting',
+            percent: 0,
+            message: 'Копирование базовой среды AI_env в постоянное хранилище /data/ai_env...',
+          });
+          await fsPromises.mkdir(process.env.ADM_DATA_DIR, { recursive: true });
+          await fsPromises.cp('/opt/ai_env', persistentDir, { recursive: true });
+        }
+        targetDir = persistentDir;
+      }
+
       const targetParent = path.dirname(targetDir);
       const stagingDir = path.join(targetParent, `_ai_env_cuda_staging_${Date.now()}`);
 
       const userDataPath =
         process.env.ADM_DATA_DIR ||
         (typeof app !== 'undefined' && app.getPath ? app.getPath('userData') : process.cwd());
-      const zipPath = path.join(userDataPath, 'ai_env_cuda_temp.zip');
+      const zipPath = path.join(userDataPath, `ai_env_cuda_${targetVariant}_temp.zip`);
 
-      const fallbackBaseUrl = `https://github.com/svatowl-tech/Anime-Dub-Manager/releases/download/ai-env-runtime/ai_env_cuda_${platformTag}.zip`;
-      const cudaUrl = options.customUrl || currentStatus.cudaAssetUrl || fallbackBaseUrl;
-      const expectedSha256 = options.expectedSha256 || currentStatus.cudaSha256 || null;
+      const cudaUrl = options.customUrl || selectedCuda.assetUrl;
+      const expectedSha256 = options.expectedSha256 || selectedCuda.sha256 || null;
 
       let axios;
       let extract;
@@ -1513,7 +1796,7 @@ amp = _Amp()
         this._sendProgress(window, {
           status: 'downloading',
           percent: 0,
-          message: 'Подключение к серверу загрузки NVIDIA CUDA...'
+          message: `Подключение к серверу загрузки ${selectedCuda.label || 'NVIDIA CUDA'}...`
         });
 
         await fsPromises.mkdir(userDataPath, { recursive: true });
@@ -1523,15 +1806,15 @@ amp = _Amp()
           await fsPromises.rm(zipPath, { force: true });
         }
 
-        let partsToDownload = !options.customUrl && Array.isArray(currentStatus.cudaParts) && currentStatus.cudaParts.length > 0
-          ? currentStatus.cudaParts
-          : [{ url: cudaUrl, size: currentStatus.cudaAssetSize || 0, name: path.basename(cudaUrl) }];
+        let partsToDownload = !options.customUrl && Array.isArray(selectedCuda.parts) && selectedCuda.parts.length > 0
+          ? selectedCuda.parts
+          : [{ url: cudaUrl, size: selectedCuda.assetSize || 0, name: path.basename(cudaUrl) }];
 
         const totalExpectedBytes =
-          Number(currentStatus.cudaAssetSize) ||
+          Number(selectedCuda.assetSize) ||
           partsToDownload.reduce((sum, p) => sum + (Number(p.size) || 0), 0);
 
-        log.info(`[EnvironmentManager] Скачивание CUDA Addon (${partsToDownload.length} ч.) в ${zipPath}`);
+        log.info(`[EnvironmentManager] Скачивание CUDA Addon [${targetVariant} / ${selectedCuda.wheelTag}] (${partsToDownload.length} ч.) в ${zipPath}`);
 
         let cumulativeDownloaded = 0;
         try {
@@ -1621,12 +1904,20 @@ amp = _Amp()
             ...preservedInfo,
             cuda: true,
             cudaInstalledAt: new Date().toISOString(),
-            cuda_version: addonMeta.cuda_version || preservedInfo.cuda_version || '12.1',
+            cuda_variant: addonMeta.cuda_variant || targetVariant,
+            cuda_version: addonMeta.cuda_version || selectedCuda.cudaVersion || preservedInfo.cuda_version || '12.1',
+            wheel_tag: addonMeta.wheel_tag || selectedCuda.wheelTag || (targetVariant === 'pascal' ? 'cu118' : 'cu121'),
             torch_version: addonMeta.torch_version || preservedInfo.torch_version,
             torchaudio_version: addonMeta.torchaudio_version || preservedInfo.torchaudio_version,
+            pascal_compatible: true,
           };
           fs.writeFileSync(infoPath, JSON.stringify(mergedInfo, null, 2) + '\n', 'utf8');
         } catch {}
+
+        // Switch active dir immediately if persisted to /data/ai_env
+        if (process.env.ADM_SERVER_MODE === 'true' && targetDir !== currentStatus.activeDir) {
+          process.env.ADM_AI_ENV_DIR = targetDir;
+        }
 
         // Ремонт pyvenv.cfg и проверка целостности
         const installedPy = this._resolvePythonInDir(targetDir);
@@ -1649,22 +1940,27 @@ amp = _Amp()
           );
         }
 
-        // Проверка работы CUDA через Python
+        // Проверка работы и совместимости CUDA-ядер через Python
         this._sendProgress(window, { status: 'verifying', percent: 90, message: 'Тестирование видеокарты NVIDIA в Python...' });
-        const cudaOk = this.isCudaActive(targetDir);
-        log.info(`[EnvironmentManager] Результат проверки CUDA после установки: ${cudaOk}`);
+        const cudaProbe = this.probeCudaRuntime(targetDir);
+        const cudaOk = Boolean(cudaProbe.available && cudaProbe.compatible);
+        log.info(`[EnvironmentManager] Результат проверки CUDA [${targetVariant}] после установки:`, cudaProbe);
 
         this._sendProgress(window, {
           status: 'ready',
           percent: 100,
           message: cudaOk
-            ? 'Ускорение NVIDIA CUDA успешно подключено!'
-            : 'Библиотеки CUDA установлены в AI_env (режим ожидания инициализации GPU).'
+            ? `Ускорение ${selectedCuda.label || 'NVIDIA CUDA'} успешно подключено!`
+            : cudaProbe.error
+              ? `Библиотеки CUDA установлены, но тест GPU вернул ошибку: ${cudaProbe.error}`
+              : 'Библиотеки CUDA установлены в AI_env (режим ожидания инициализации GPU).'
         });
 
         return {
           success: true,
           cudaActive: cudaOk,
+          cudaVariant: targetVariant,
+          cudaError: cudaProbe.error || null,
           status: await this.getAiEnvStatus(false)
         };
       } finally {

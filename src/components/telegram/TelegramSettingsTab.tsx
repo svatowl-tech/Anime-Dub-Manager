@@ -1,15 +1,13 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { 
-  Settings, 
-  Key, 
-  Smartphone, 
-  Hash, 
-  Save, 
-  LogOut, 
-  CheckCircle2, 
-  RefreshCw, 
-  Sparkles, 
-  ShieldCheck, 
+import {
+  Settings,
+  Key,
+  Smartphone,
+  Save,
+  LogOut,
+  CheckCircle2,
+  RefreshCw,
+  Sparkles,
   AlertTriangle,
   Bot,
   LogIn,
@@ -21,12 +19,22 @@ import {
   Radio,
   Zap,
   ChevronDown,
-  ChevronUp
+  ChevronUp,
+  Globe,
+  Wifi
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { safeCopyToClipboard } from '../../lib/clipboard';
 import { ipcSafe } from '../../lib/ipcSafe';
-import { TelegramMTProtoSettings, TelegramMTProtoStatus } from '../../types';
+import {
+  TelegramMTProtoSettings,
+  TelegramMTProtoStatus,
+  TelegramNetworkProbeResult,
+  TelegramProxyConfig,
+  TelegramProxyType,
+  TelegramSenderMode,
+  TelegramTransportMode
+} from '../../types';
 
 interface TelegramLogEntry {
   timestamp: string;
@@ -43,6 +51,16 @@ interface TelegramSettingsTabProps {
   onOpenAuth?: () => void;
 }
 
+const DEFAULT_PROXY: TelegramProxyConfig = {
+  enabled: false,
+  type: 'none',
+  host: '',
+  port: 1080,
+  username: '',
+  password: '',
+  secret: ''
+};
+
 export const TelegramSettingsTab: React.FC<TelegramSettingsTabProps> = ({
   status,
   onRefreshStatus,
@@ -54,6 +72,16 @@ export const TelegramSettingsTab: React.FC<TelegramSettingsTabProps> = ({
   const [apiHash, setApiHash] = useState<string>(currentSettings.apiHash || '');
   const [botToken, setBotToken] = useState<string>(currentSettings.botToken || '');
   const [defaultChannelId, setDefaultChannelId] = useState<string>(currentSettings.defaultChannelId || '');
+  const [transportMode, setTransportMode] = useState<TelegramTransportMode>(
+    currentSettings.transportMode || 'auto'
+  );
+  const [senderMode, setSenderMode] = useState<TelegramSenderMode>(
+    currentSettings.senderMode || 'auto'
+  );
+  const [proxy, setProxy] = useState<TelegramProxyConfig>({
+    ...DEFAULT_PROXY,
+    ...(currentSettings.proxy || {})
+  });
   const [headerTemplate, setHeaderTemplate] = useState<string>(
     currentSettings.headerTemplate || '✨ <b>{title_ru}</b> [{episode_number} СЕРИЯ]'
   );
@@ -61,19 +89,25 @@ export const TelegramSettingsTab: React.FC<TelegramSettingsTabProps> = ({
     currentSettings.footerTemplate || '📌 Смотреть: {site_link}\n💬 Обсуждение: {tg_group}'
   );
   const [startNoticeTemplate, setStartNoticeTemplate] = useState<string>(
-    currentSettings.startNoticeTemplate || '🎬 <b>СТАРТ РАБОТЫ НАД СЕРИЕЙ!</b>\n📌 <b>{project_title}</b> — Серия {episode_number}\n\n👥 <b>Состав команды:</b>\n{dubbers_list}\n\n📅 <b>ДЕДЛАЙН:</b> {deadline}\n🔗 <b>Материалы:</b> {source_link}'
+    currentSettings.startNoticeTemplate ||
+      '🎬 <b>СТАРТ РАБОТЫ НАД СЕРИЕЙ!</b>\n📌 <b>{project_title}</b> — Серия {episode_number}\n\n👥 <b>Состав команды:</b>\n{dubbers_list}\n\n📅 <b>ДЕДЛАЙН:</b> {deadline}\n🔗 <b>Материалы:</b> {source_link}'
   );
   const [reminderTemplate, setReminderTemplate] = useState<string>(
-    currentSettings.reminderTemplate || '⏰ <b>НАПОМИНАНИЕ О ДЕДЛАЙНЕ!</b>\nРелиз: <b>{project_title}</b> (Серия {episode_number})\n\nКоллеги, ожидаем ваши дорожки:\n{pending_dubbers}\n\nПросьба дописать как можно скорее! 🙏'
+    currentSettings.reminderTemplate ||
+      '⏰ <b>НАПОМИНАНИЕ О ДЕДЛАЙНЕ!</b>\nРелиз: <b>{project_title}</b> (Серия {episode_number})\n\nКоллеги, ожидаем ваши дорожки:\n{pending_dubbers}\n\nПросьба дописать как можно скорее! 🙏'
   );
   const [fixNoticeTemplate, setFixNoticeTemplate] = useState<string>(
-    currentSettings.fixNoticeTemplate || '⚠️ <b>СПИСОК ФИКСОВ / ПРАВОК</b>\nКому: {dubber_mention}\nПроект: <b>{project_title}</b> (Серия {episode_number})\n\n{fixes_list}'
+    currentSettings.fixNoticeTemplate ||
+      '⚠️ <b>СПИСОК ФИКСОВ / ПРАВОК</b>\nКому: {dubber_mention}\nПроект: <b>{project_title}</b> (Серия {episode_number})\n\n{fixes_list}'
   );
   const [trackReceivedTemplate, setTrackReceivedTemplate] = useState<string>(
-    currentSettings.trackReceivedTemplate || '🎙️ <b>ДОРОЖКА ПРИНЯТА!</b>\nДабер: {dubber_name}\nСерия: {episode_number}\nСтатус: ✅ Готово к сведению'
+    currentSettings.trackReceivedTemplate ||
+      '🎙️ <b>ДОРОЖКА ПРИНЯТА!</b>\nДабер: {dubber_name}\nСерия: {episode_number}\nСтатус: ✅ Готово к сведению'
   );
+
   const [isSaving, setIsSaving] = useState<boolean>(false);
   const [isLoggingOut, setIsLoggingOut] = useState<boolean>(false);
+  const [confirmLogout, setConfirmLogout] = useState<boolean>(false);
   const [isTestingBot, setIsTestingBot] = useState<boolean>(false);
   const [botVerified, setBotVerified] = useState<string>(
     status?.botMe?.username ? `@${status.botMe.username}` : ''
@@ -87,12 +121,39 @@ export const TelegramSettingsTab: React.FC<TelegramSettingsTabProps> = ({
   const [logFilter, setLogFilter] = useState<'all' | 'error' | 'auth' | 'qr' | 'search'>('all');
   const [isTestingConnection, setIsTestingConnection] = useState<boolean>(false);
   const [connectionTestResult, setConnectionTestResult] = useState<any>(null);
+  const [isTestingNetwork, setIsTestingNetwork] = useState<boolean>(false);
+  const [networkTestResult, setNetworkTestResult] = useState<TelegramNetworkProbeResult | null>(null);
   const [isLogsExpanded, setIsLogsExpanded] = useState<boolean>(true);
   const logsEndRef = useRef<HTMLDivElement>(null);
   const lastLogsSignatureRef = useRef<string>('');
+  const hydratedRef = useRef<boolean>(false);
+
+  // Sync local form state when status.settings arrives asynchronously
+  useEffect(() => {
+    const s = status?.settings;
+    if (!s) return;
+    if (!hydratedRef.current || status?.botMe?.username) {
+      if (s.apiId !== undefined) setApiId(String(s.apiId || ''));
+      if (s.apiHash !== undefined) setApiHash(s.apiHash || '');
+      if (s.botToken !== undefined) setBotToken(s.botToken || '');
+      if (s.defaultChannelId !== undefined) setDefaultChannelId(s.defaultChannelId || '');
+      if (s.transportMode) setTransportMode(s.transportMode);
+      if (s.senderMode) setSenderMode(s.senderMode);
+      if (s.proxy) setProxy({ ...DEFAULT_PROXY, ...s.proxy });
+      if (s.headerTemplate) setHeaderTemplate(s.headerTemplate);
+      if (s.footerTemplate) setFooterTemplate(s.footerTemplate);
+      if (s.startNoticeTemplate) setStartNoticeTemplate(s.startNoticeTemplate);
+      if (s.reminderTemplate) setReminderTemplate(s.reminderTemplate);
+      if (s.fixNoticeTemplate) setFixNoticeTemplate(s.fixNoticeTemplate);
+      if (s.trackReceivedTemplate) setTrackReceivedTemplate(s.trackReceivedTemplate);
+      hydratedRef.current = true;
+    }
+    setBotVerified(status?.botMe?.username ? `@${status.botMe.username}` : '');
+  }, [status?.settings, status?.botMe?.username]);
 
   const fetchLogs = async () => {
     if (typeof document !== 'undefined' && document.hidden) return;
+    setIsLoadingLogs(true);
     try {
       const res = await ipcSafe.invoke('telegram-mtproto-get-logs', { limit: 100 });
       if (Array.isArray(res)) {
@@ -105,6 +166,8 @@ export const TelegramSettingsTab: React.FC<TelegramSettingsTabProps> = ({
       }
     } catch (e) {
       console.warn('Could not fetch MTProto logs:', e);
+    } finally {
+      setIsLoadingLogs(false);
     }
   };
 
@@ -124,16 +187,51 @@ export const TelegramSettingsTab: React.FC<TelegramSettingsTabProps> = ({
     try {
       await ipcSafe.invoke('telegram-mtproto-clear-logs');
       setLogs([]);
-      toast.success('Журнал логов MTProto очищен');
-    } catch (err: any) {
+      lastLogsSignatureRef.current = '';
+      toast.success('Журнал логов Telegram очищен');
+    } catch {
       toast.error('Не удалось очистить логи');
     }
   };
 
   const handleCopyLogs = async () => {
-    const text = logs.map(l => `[${l.time}] [${l.level.toUpperCase()}] [${l.tag}] ${l.message} ${l.details ? JSON.stringify(l.details) : ''}`).join('\n');
+    const text = logs
+      .map(
+        (l) =>
+          `[${l.time}] [${l.level.toUpperCase()}] [${l.tag}] ${l.message} ${
+            l.details ? JSON.stringify(l.details) : ''
+          }`
+      )
+      .join('\n');
     await safeCopyToClipboard(text);
     toast.success('Журнал процессов скопирован в буфер обмена');
+  };
+
+  const handleTestNetwork = async () => {
+    setIsTestingNetwork(true);
+    setNetworkTestResult(null);
+    const effectiveProxy: TelegramProxyConfig = {
+      ...proxy,
+      enabled: proxy.type !== 'none' && Boolean(proxy.host.trim())
+    };
+    try {
+      const res = await ipcSafe.invoke('telegram-mtproto-test-network', {
+        transportMode,
+        proxy: effectiveProxy,
+        botToken: botToken.trim()
+      });
+      setNetworkTestResult(res);
+      if (res?.mtprotoTcp?.ok || res?.mtprotoWss?.ok) {
+        toast.success(res.summary || 'Связь с Telegram доступна');
+      } else {
+        toast.warning(res?.summary || 'Проблемы со связью с серверами Telegram');
+      }
+      await fetchLogs();
+    } catch (err: any) {
+      toast.error(err.message || 'Ошибка диагностики сети');
+    } finally {
+      setIsTestingNetwork(false);
+    }
   };
 
   const handleTestConnection = async () => {
@@ -143,7 +241,9 @@ export const TelegramSettingsTab: React.FC<TelegramSettingsTabProps> = ({
       const res = await ipcSafe.invoke('telegram-mtproto-test-connection');
       setConnectionTestResult(res);
       if (res && res.success && res.connected) {
-        toast.success(`Связь с Telegram установлена! Пинг: ${res.latencyMs}мс (DC ${res.dcId || '2/4'})`);
+        toast.success(
+          `Связь с Telegram установлена! Пинг: ${res.latencyMs}мс (DC ${res.dcId || '2/4'})`
+        );
         await onRefreshStatus();
       } else {
         toast.error(`Проверка связи: ${res?.error || 'Нет соединения'}`);
@@ -165,7 +265,9 @@ export const TelegramSettingsTab: React.FC<TelegramSettingsTabProps> = ({
 
     setIsTestingBot(true);
     try {
-      const res = await ipcSafe.invoke('telegram-bot-test-connection', { botToken: botToken.trim() });
+      const res = await ipcSafe.invoke('telegram-bot-test-connection', {
+        botToken: botToken.trim()
+      });
       if (res && res.success && res.bot) {
         setBotVerified(`@${res.bot.username}`);
         toast.success(`Бот успешно авторизован: @${res.bot.username} (${res.bot.firstName})`);
@@ -191,11 +293,18 @@ export const TelegramSettingsTab: React.FC<TelegramSettingsTabProps> = ({
     e.preventDefault();
     setIsSaving(true);
     try {
+      const effectiveProxy: TelegramProxyConfig = {
+        ...proxy,
+        enabled: proxy.type !== 'none' && Boolean(proxy.host.trim())
+      };
       await ipcSafe.invoke('telegram-mtproto-save-settings', {
         apiId: apiId ? Number(apiId) : undefined,
         apiHash: apiHash.trim(),
         botToken: botToken.trim(),
         defaultChannelId: defaultChannelId.trim(),
+        transportMode,
+        senderMode,
+        proxy: effectiveProxy,
         headerTemplate,
         footerTemplate,
         startNoticeTemplate,
@@ -213,10 +322,10 @@ export const TelegramSettingsTab: React.FC<TelegramSettingsTabProps> = ({
   };
 
   const handleLogout = async () => {
-    if (!confirm('Вы действительно хотите выйти из текущего аккаунта Telegram MTProto?')) return;
     setIsLoggingOut(true);
     try {
       await ipcSafe.invoke('telegram-mtproto-logout');
+      setConfirmLogout(false);
       await onRefreshStatus();
       toast.success('Сессия Telegram успешно завершена');
     } catch (err: any) {
@@ -227,13 +336,19 @@ export const TelegramSettingsTab: React.FC<TelegramSettingsTabProps> = ({
   };
 
   const isConnected = status?.status === 'connected';
+  const isUsingDefaultApi = apiId.trim() === '2040' || (!apiId.trim() && status?.settings?.isUsingDefaultApi);
 
-  const filteredLogs = logs.filter(l => {
+  const filteredLogs = logs.filter((l) => {
     if (logFilter === 'all') return true;
     if (logFilter === 'error') return l.level === 'error' || l.level === 'warn';
-    if (logFilter === 'auth') return l.tag.toLowerCase().includes('auth');
+    if (logFilter === 'auth') return l.tag.toLowerCase().includes('auth') || l.tag.toLowerCase().includes('network') || l.tag.toLowerCase().includes('transport');
     if (logFilter === 'qr') return l.tag.toLowerCase().includes('qr');
-    if (logFilter === 'search') return l.tag.toLowerCase().includes('search') || l.tag.toLowerCase().includes('public') || l.tag.toLowerCase().includes('preview');
+    if (logFilter === 'search')
+      return (
+        l.tag.toLowerCase().includes('search') ||
+        l.tag.toLowerCase().includes('public') ||
+        l.tag.toLowerCase().includes('preview')
+      );
     return true;
   });
 
@@ -249,13 +364,15 @@ export const TelegramSettingsTab: React.FC<TelegramSettingsTabProps> = ({
               </div>
               <div>
                 <div className="text-xs font-bold text-white flex items-center gap-2">
-                  <span>{status?.me?.firstName} {status?.me?.lastName}</span>
+                  <span>
+                    {status?.me?.firstName} {status?.me?.lastName}
+                  </span>
                   <span className="text-emerald-400 font-mono text-[11px]">
                     {status?.me?.username ? `@${status.me.username}` : ''}
                   </span>
                 </div>
-                <div className="text-[11px] text-emerald-300 mt-0.5">
-                  MTProto сессия активна • {status?.me?.phone || ''}
+                <div className="text-[11px] text-emerald-300 mt-0.5 font-mono">
+                  MTProto активен ({String(status?.transport || transportMode).toUpperCase()}) • {status?.me?.phone || ''}
                 </div>
               </div>
             </div>
@@ -295,15 +412,35 @@ export const TelegramSettingsTab: React.FC<TelegramSettingsTabProps> = ({
                 Проверить связь
               </button>
 
-              <button
-                type="button"
-                onClick={handleLogout}
-                disabled={isLoggingOut}
-                className="px-3.5 py-2 bg-red-950 hover:bg-red-900 text-red-300 hover:text-red-100 rounded-xl text-xs font-semibold border border-red-800/60 transition flex items-center gap-1.5 cursor-pointer"
-              >
-                <LogOut className="w-3.5 h-3.5" />
-                Выйти
-              </button>
+              {!confirmLogout ? (
+                <button
+                  type="button"
+                  onClick={() => setConfirmLogout(true)}
+                  disabled={isLoggingOut}
+                  className="px-3.5 py-2 bg-red-950 hover:bg-red-900 text-red-300 hover:text-red-100 rounded-xl text-xs font-semibold border border-red-800/60 transition flex items-center gap-1.5 cursor-pointer"
+                >
+                  <LogOut className="w-3.5 h-3.5" />
+                  Выйти
+                </button>
+              ) : (
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={handleLogout}
+                    disabled={isLoggingOut}
+                    className="px-3 py-2 bg-red-600 hover:bg-red-500 text-white rounded-xl text-xs font-bold transition cursor-pointer"
+                  >
+                    {isLoggingOut ? 'Выход...' : 'Подтвердить'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmLogout(false)}
+                    className="px-2.5 py-2 bg-neutral-800 hover:bg-neutral-700 text-neutral-300 rounded-xl text-xs cursor-pointer"
+                  >
+                    Отмена
+                  </button>
+                </div>
+              )}
             </div>
           </div>
         ) : (
@@ -314,11 +451,11 @@ export const TelegramSettingsTab: React.FC<TelegramSettingsTabProps> = ({
               </div>
               <div>
                 <div className="text-xs font-bold text-white flex items-center gap-2">
-                  <span>MTProto клиент не авторизован</span>
+                  <span>Личный аккаунт MTProto не авторизован</span>
                   <span className="text-amber-400 text-[11px]">Offline</span>
                 </div>
                 <div className="text-[11px] text-neutral-400 mt-0.5">
-                  Авторизуйтесь по QR-коду или проверьте журнал процессов для выявления причин
+                  Настройте прокси/WSS ниже, проверьте связь и выполните вход по QR или номеру
                 </div>
               </div>
             </div>
@@ -326,16 +463,16 @@ export const TelegramSettingsTab: React.FC<TelegramSettingsTabProps> = ({
             <div className="flex items-center gap-2 w-full sm:w-auto">
               <button
                 type="button"
-                onClick={handleTestConnection}
-                disabled={isTestingConnection}
+                onClick={handleTestNetwork}
+                disabled={isTestingNetwork}
                 className="px-3 py-2 bg-neutral-800 hover:bg-neutral-700 text-neutral-300 rounded-xl text-xs font-semibold border border-neutral-700 transition flex items-center gap-1.5 cursor-pointer"
               >
-                {isTestingConnection ? (
+                {isTestingNetwork ? (
                   <RefreshCw className="w-3.5 h-3.5 animate-spin text-sky-400" />
                 ) : (
-                  <Radio className="w-3.5 h-3.5 text-amber-400" />
+                  <Wifi className="w-3.5 h-3.5 text-amber-400" />
                 )}
-                Тест связи
+                Тест сети
               </button>
 
               {onOpenAuth && (
@@ -354,7 +491,13 @@ export const TelegramSettingsTab: React.FC<TelegramSettingsTabProps> = ({
 
         {/* Real-time Connection Diagnostics Result Card */}
         {connectionTestResult && (
-          <div className={`p-4 rounded-2xl border text-xs ${connectionTestResult.connected ? 'bg-emerald-950/30 border-emerald-800/60 text-emerald-200' : 'bg-red-950/30 border-red-800/60 text-red-200'}`}>
+          <div
+            className={`p-4 rounded-2xl border text-xs ${
+              connectionTestResult.connected
+                ? 'bg-emerald-950/30 border-emerald-800/60 text-emerald-200'
+                : 'bg-red-950/30 border-red-800/60 text-red-200'
+            }`}
+          >
             <div className="flex items-center justify-between font-bold mb-1.5">
               <div className="flex items-center gap-2">
                 <Zap className="w-4 h-4" />
@@ -363,125 +506,236 @@ export const TelegramSettingsTab: React.FC<TelegramSettingsTabProps> = ({
               <span className="font-mono text-[11px]">{connectionTestResult.latencyMs} мс</span>
             </div>
             <div className="space-y-1 text-[11px] opacity-90 font-mono">
-              <div>Статус: {connectionTestResult.connected ? '✅ Подключено и авторизовано' : '❌ Нет авторизованного соединения'}</div>
+              <div>
+                Статус:{' '}
+                {connectionTestResult.connected
+                  ? 'Подключено и авторизовано'
+                  : 'Нет авторизованного соединения'}
+              </div>
               {connectionTestResult.dcId && <div>Дата-центр: DC {connectionTestResult.dcId}</div>}
-              {connectionTestResult.me && <div>Аккаунт: @{connectionTestResult.me.username || connectionTestResult.me.id} ({connectionTestResult.me.firstName})</div>}
-              {connectionTestResult.error && <div className="text-red-300 mt-1">Ошибка: {connectionTestResult.error}</div>}
+              {connectionTestResult.transport && (
+                <div>Транспорт: {String(connectionTestResult.transport).toUpperCase()}</div>
+              )}
+              {connectionTestResult.me && (
+                <div>
+                  Аккаунт: @{connectionTestResult.me.username || connectionTestResult.me.id} (
+                  {connectionTestResult.me.firstName})
+                </div>
+              )}
+              {connectionTestResult.error && (
+                <div className="text-red-300 mt-1">Ошибка: {connectionTestResult.error}</div>
+              )}
             </div>
           </div>
         )}
 
-        {/* Diagnostic Logs Viewer (Журнал процессов MTProto) */}
-        <div className="bg-neutral-900 border border-neutral-800 rounded-2xl overflow-hidden">
-          <div className="p-4 border-b border-neutral-800 flex items-center justify-between">
-            <button
-              type="button"
-              onClick={() => setIsLogsExpanded(!isLogsExpanded)}
-              className="flex items-center gap-2 text-xs font-bold uppercase text-neutral-300 hover:text-white cursor-pointer"
-            >
-              <Terminal className="w-4 h-4 text-sky-400" />
-              <span>Журнал процессов и логи MTProto ({logs.length})</span>
-              {isLogsExpanded ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
-            </button>
-
-            <div className="flex items-center gap-2">
+        <form onSubmit={handleSave} className="space-y-6">
+          {/* Section: Network, Transport & Proxy */}
+          <div className="bg-neutral-900 border border-neutral-800 rounded-2xl p-5 space-y-4">
+            <div className="flex items-center justify-between flex-wrap gap-2">
+              <h3 className="text-xs font-bold uppercase text-neutral-400 tracking-wider flex items-center gap-2">
+                <Globe className="w-4 h-4 text-sky-400" />
+                Сеть, транспорт и прокси
+              </h3>
               <button
                 type="button"
-                onClick={() => setAutoRefreshLogs(!autoRefreshLogs)}
-                className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition flex items-center gap-1 cursor-pointer ${autoRefreshLogs ? 'bg-sky-500/20 text-sky-300 border-sky-500/40' : 'bg-neutral-800 text-neutral-400 border-neutral-700'}`}
+                onClick={handleTestNetwork}
+                disabled={isTestingNetwork}
+                className="px-3 py-1.5 bg-neutral-800 hover:bg-neutral-700 text-sky-300 rounded-xl text-xs font-semibold border border-neutral-700 transition flex items-center gap-1.5 cursor-pointer"
               >
-                <Activity className={`w-3 h-3 ${autoRefreshLogs ? 'animate-pulse text-sky-400' : ''}`} />
-                {autoRefreshLogs ? 'Авто (2с)' : 'Пауза'}
-              </button>
-
-              <button
-                type="button"
-                onClick={fetchLogs}
-                disabled={isLoadingLogs}
-                className="p-1.5 hover:bg-neutral-800 text-neutral-400 hover:text-white rounded-lg transition cursor-pointer"
-                title="Обновить журнал"
-              >
-                <RefreshCw className="w-3.5 h-3.5" />
-              </button>
-
-              <button
-                type="button"
-                onClick={handleCopyLogs}
-                className="p-1.5 hover:bg-neutral-800 text-neutral-400 hover:text-white rounded-lg transition cursor-pointer"
-                title="Скопировать логи"
-              >
-                <Copy className="w-3.5 h-3.5" />
-              </button>
-
-              <button
-                type="button"
-                onClick={handleClearLogs}
-                className="p-1.5 hover:bg-neutral-800 text-neutral-400 hover:text-red-400 rounded-lg transition cursor-pointer"
-                title="Очистить логи"
-              >
-                <Trash2 className="w-3.5 h-3.5" />
+                {isTestingNetwork ? (
+                  <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Wifi className="w-3.5 h-3.5" />
+                )}
+                Проверить сеть
               </button>
             </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div>
+                <label className="block text-xs font-semibold text-neutral-300 mb-1.5">
+                  Приоритет отправки
+                </label>
+                <select
+                  value={senderMode}
+                  onChange={(e) => setSenderMode(e.target.value as TelegramSenderMode)}
+                  className="w-full bg-neutral-950 border border-neutral-800 rounded-xl px-3 py-2 text-xs text-white focus:border-sky-500 outline-none"
+                >
+                  <option value="auto">Личный аккаунт → резерв Бот</option>
+                  <option value="mtproto">Только личный аккаунт</option>
+                  <option value="bot">Только Bot API</option>
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-neutral-300 mb-1.5">
+                  Транспорт MTProto
+                </label>
+                <select
+                  value={transportMode}
+                  onChange={(e) => setTransportMode(e.target.value as TelegramTransportMode)}
+                  className="w-full bg-neutral-950 border border-neutral-800 rounded-xl px-3 py-2 text-xs text-white focus:border-sky-500 outline-none"
+                >
+                  <option value="auto">Авто (TCP → резерв WSS)</option>
+                  <option value="tcp">Только TCP MTProto</option>
+                  <option value="wss">Только WSS (порт 443)</option>
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-neutral-300 mb-1.5">
+                  Тип прокси
+                </label>
+                <select
+                  value={proxy.type}
+                  onChange={(e) => {
+                    const nextType = e.target.value as TelegramProxyType;
+                    setProxy((prev) => ({
+                      ...prev,
+                      type: nextType,
+                      enabled: nextType !== 'none' && Boolean(prev.host.trim()),
+                      port: nextType === 'http' ? 8080 : nextType === 'mtproxy' ? 443 : 1080
+                    }));
+                  }}
+                  className="w-full bg-neutral-950 border border-neutral-800 rounded-xl px-3 py-2 text-xs text-white focus:border-sky-500 outline-none"
+                >
+                  <option value="none">Без прокси (напрямую)</option>
+                  <option value="socks5">SOCKS5 прокси</option>
+                  <option value="http">HTTP CONNECT прокси</option>
+                  <option value="mtproxy">MTProxy (секрет)</option>
+                </select>
+              </div>
+            </div>
+
+            {proxy.type !== 'none' && (
+              <div className="grid grid-cols-1 sm:grid-cols-4 gap-3 pt-1">
+                <div className="sm:col-span-3">
+                  <label className="block text-[11px] font-semibold text-neutral-400 mb-1">
+                    Хост / IP адрес прокси
+                  </label>
+                  <input
+                    type="text"
+                    value={proxy.host}
+                    onChange={(e) => setProxy((p) => ({ ...p, host: e.target.value }))}
+                    placeholder="127.0.0.1 или proxy.example.com"
+                    className="w-full bg-neutral-950 border border-neutral-800 rounded-xl px-3 py-2 text-xs text-white font-mono focus:border-sky-500 outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-semibold text-neutral-400 mb-1">
+                    Порт
+                  </label>
+                  <input
+                    type="number"
+                    value={proxy.port || ''}
+                    onChange={(e) => setProxy((p) => ({ ...p, port: Number(e.target.value) || 0 }))}
+                    placeholder="1080"
+                    className="w-full bg-neutral-950 border border-neutral-800 rounded-xl px-3 py-2 text-xs text-white font-mono focus:border-sky-500 outline-none"
+                  />
+                </div>
+
+                {proxy.type === 'mtproxy' ? (
+                  <div className="sm:col-span-4">
+                    <label className="block text-[11px] font-semibold text-neutral-400 mb-1">
+                      Секрет MTProxy (hex / base64)
+                    </label>
+                    <input
+                      type="text"
+                      value={proxy.secret || ''}
+                      onChange={(e) => setProxy((p) => ({ ...p, secret: e.target.value }))}
+                      placeholder="ee..."
+                      className="w-full bg-neutral-950 border border-neutral-800 rounded-xl px-3 py-2 text-xs text-white font-mono focus:border-sky-500 outline-none"
+                    />
+                  </div>
+                ) : (
+                  <>
+                    <div className="sm:col-span-2">
+                      <label className="block text-[11px] font-semibold text-neutral-400 mb-1">
+                        Логин (опционально)
+                      </label>
+                      <input
+                        type="text"
+                        value={proxy.username || ''}
+                        onChange={(e) => setProxy((p) => ({ ...p, username: e.target.value }))}
+                        placeholder="user"
+                        className="w-full bg-neutral-950 border border-neutral-800 rounded-xl px-3 py-2 text-xs text-white font-mono focus:border-sky-500 outline-none"
+                      />
+                    </div>
+                    <div className="sm:col-span-2">
+                      <label className="block text-[11px] font-semibold text-neutral-400 mb-1">
+                        Пароль (опционально)
+                      </label>
+                      <input
+                        type="password"
+                        value={proxy.password || ''}
+                        onChange={(e) => setProxy((p) => ({ ...p, password: e.target.value }))}
+                        placeholder="password"
+                        className="w-full bg-neutral-950 border border-neutral-800 rounded-xl px-3 py-2 text-xs text-white font-mono focus:border-sky-500 outline-none"
+                      />
+                    </div>
+                  </>
+                )}
+              </div>
+            )}
+
+            {networkTestResult && (
+              <div className="p-3.5 bg-neutral-950 border border-neutral-800 rounded-xl space-y-2 text-xs">
+                <div className="flex flex-wrap gap-4 font-mono text-[11px]">
+                  <span
+                    className={
+                      networkTestResult.mtprotoTcp?.ok ? 'text-emerald-400' : 'text-red-400'
+                    }
+                  >
+                    MTProto TCP:{' '}
+                    {networkTestResult.mtprotoTcp?.ok
+                      ? `OK (${networkTestResult.mtprotoTcp.latencyMs}мс)`
+                      : networkTestResult.mtprotoTcp?.error || 'Недоступен'}
+                  </span>
+                  {networkTestResult.mtprotoWss && (
+                    <span
+                      className={
+                        networkTestResult.mtprotoWss.ok ? 'text-emerald-400' : 'text-red-400'
+                      }
+                    >
+                      WSS (443):{' '}
+                      {networkTestResult.mtprotoWss.ok
+                        ? `OK (${networkTestResult.mtprotoWss.latencyMs}мс)`
+                        : networkTestResult.mtprotoWss.error || 'Недоступен'}
+                    </span>
+                  )}
+                  <span
+                    className={networkTestResult.botApi?.ok ? 'text-emerald-400' : 'text-red-400'}
+                  >
+                    Bot API:{' '}
+                    {networkTestResult.botApi?.ok
+                      ? `OK (${networkTestResult.botApi.latencyMs}мс)`
+                      : networkTestResult.botApi?.error || 'Недоступен'}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <span className="text-neutral-300">{networkTestResult.summary}</span>
+                  {networkTestResult.recommendedTransport &&
+                    networkTestResult.recommendedTransport !== transportMode && (
+                      <button
+                        type="button"
+                        onClick={() => setTransportMode(networkTestResult.recommendedTransport)}
+                        className="px-2.5 py-1 bg-sky-600 hover:bg-sky-500 text-white rounded-lg text-[11px] font-semibold cursor-pointer"
+                      >
+                        Применить {networkTestResult.recommendedTransport.toUpperCase()}
+                      </button>
+                    )}
+                </div>
+              </div>
+            )}
           </div>
 
-          {isLogsExpanded && (
-            <div className="p-4 space-y-3">
-              {/* Log Filters */}
-              <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
-                <span className="text-neutral-500 font-semibold mr-1">Фильтр:</span>
-                {(['all', 'auth', 'qr', 'search', 'error'] as const).map(f => (
-                  <button
-                    key={f}
-                    type="button"
-                    onClick={() => setLogFilter(f)}
-                    className={`px-2 py-0.5 rounded-md font-mono transition cursor-pointer ${logFilter === f ? 'bg-sky-600 text-white font-bold' : 'bg-neutral-800 text-neutral-400 hover:text-white'}`}
-                  >
-                    {f === 'all' ? 'Все' : f === 'auth' ? 'Авторизация' : f === 'qr' ? 'QR-код' : f === 'search' ? 'Поиск каналов' : 'Ошибки'}
-                  </button>
-                ))}
-              </div>
-
-              {/* Console log window */}
-              <div className="bg-neutral-950 border border-neutral-800 rounded-xl p-3 h-52 overflow-y-auto font-mono text-[11px] space-y-1.5 select-text">
-                {filteredLogs.length === 0 ? (
-                  <div className="text-neutral-500 py-6 text-center">Журнал пуст. Выполните действие в приложении для формирования записей.</div>
-                ) : (
-                  filteredLogs.map((log, idx) => {
-                    const isErr = log.level === 'error';
-                    const isWarn = log.level === 'warn';
-                    const isQr = log.tag === 'QR';
-                    const isAuth = log.tag === 'Auth';
-                    const isSearch = log.tag === 'Search' || log.tag === 'Public Preview';
-
-                    return (
-                      <div key={idx} className={`leading-relaxed break-all ${isErr ? 'text-red-400' : isWarn ? 'text-amber-300' : 'text-neutral-300'}`}>
-                        <span className="text-neutral-500">[{log.time}]</span>{' '}
-                        <span className={`px-1 rounded text-[10px] font-bold ${isErr ? 'bg-red-950 text-red-300 border border-red-800/40' : isWarn ? 'bg-amber-950 text-amber-300 border border-amber-800/40' : isQr ? 'bg-purple-950 text-purple-300' : isAuth ? 'bg-emerald-950 text-emerald-300' : isSearch ? 'bg-sky-950 text-sky-300' : 'bg-neutral-800 text-neutral-400'}`}>
-                          {log.tag}
-                        </span>{' '}
-                        <span>{log.message}</span>
-                        {log.details && (
-                          <span className="text-neutral-500 text-[10px] block pl-4">
-                            {typeof log.details === 'object' ? JSON.stringify(log.details) : log.details}
-                          </span>
-                        )}
-                      </div>
-                    );
-                  })
-                )}
-                <div ref={logsEndRef} />
-              </div>
-            </div>
-          )}
-        </div>
-
-        <form onSubmit={handleSave} className="space-y-6">
           {/* Section: Telegram Bot API Token */}
           <div className="bg-neutral-900 border border-neutral-800 rounded-2xl p-5 space-y-4">
             <div className="flex items-center justify-between">
               <h3 className="text-xs font-bold uppercase text-neutral-400 tracking-wider flex items-center gap-2">
                 <Bot className="w-4 h-4 text-purple-400" />
-                Telegram Bot API (Для быстрых анонсов и автоматизаций)
+                Резервный Telegram Bot API (единый токен)
               </h3>
               {botVerified && (
                 <span className="px-2 py-0.5 rounded-md text-[11px] font-bold bg-purple-500/20 text-purple-300 border border-purple-500/30">
@@ -491,7 +745,7 @@ export const TelegramSettingsTab: React.FC<TelegramSettingsTabProps> = ({
             </div>
 
             <p className="text-xs text-neutral-400">
-              Если MTProto не подключен или вы хотите отправлять посты от имени студийного бота, укажите токен от <a href="https://t.me/BotFather" target="_blank" rel="noreferrer" className="text-sky-400 hover:underline">@BotFather</a>.
+              Используется автоматически как запасной канал для отправки постов с медиафайлами, тем форума и уведомлений куратора. Токен синхронизируется с сервером.
             </p>
 
             <div className="flex flex-col sm:flex-row gap-2">
@@ -532,6 +786,24 @@ export const TelegramSettingsTab: React.FC<TelegramSettingsTabProps> = ({
               Ключи Telegram MTProto Client (my.telegram.org)
             </h3>
 
+            {isUsingDefaultApi && (
+              <div className="p-3 bg-amber-950/40 border border-amber-700/50 rounded-xl text-[11px] text-amber-200 flex items-start gap-2">
+                <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                <span>
+                  Указан публичный ключ <strong>2040</strong>. Telegram часто блокирует его для новых входов. Рекомендуется создать собственные ключи на{' '}
+                  <a
+                    href="https://my.telegram.org"
+                    target="_blank"
+                    rel="noreferrer"
+                    className="text-sky-300 underline"
+                  >
+                    my.telegram.org
+                  </a>
+                  .
+                </span>
+              </div>
+            )}
+
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
                 <label className="block text-xs font-semibold text-neutral-300 mb-1.5">API ID</label>
@@ -557,7 +829,9 @@ export const TelegramSettingsTab: React.FC<TelegramSettingsTabProps> = ({
             </div>
 
             <div>
-              <label className="block text-xs font-semibold text-neutral-300 mb-1.5">Канал по умолчанию (@channel или -100... ID)</label>
+              <label className="block text-xs font-semibold text-neutral-300 mb-1.5">
+                Канал по умолчанию (@channel или -100... ID)
+              </label>
               <input
                 type="text"
                 value={defaultChannelId}
@@ -570,7 +844,9 @@ export const TelegramSettingsTab: React.FC<TelegramSettingsTabProps> = ({
 
           {/* Placeholders Cheat Sheet */}
           <div className="bg-neutral-900/60 border border-neutral-800 rounded-2xl p-4 space-y-2">
-            <div className="text-xs font-bold text-neutral-300">Переменные для шаблонов (нажмите, чтобы скопировать):</div>
+            <div className="text-xs font-bold text-neutral-300">
+              Переменные для шаблонов (нажмите, чтобы скопировать):
+            </div>
             <div className="flex flex-wrap gap-1.5">
               {[
                 '{title_ru}',
@@ -584,14 +860,18 @@ export const TelegramSettingsTab: React.FC<TelegramSettingsTabProps> = ({
                 '{pending_dubbers}',
                 '{dubber_name}',
                 '{fixes_list}'
-              ].map(tag => (
+              ].map((tag) => (
                 <button
                   type="button"
                   key={tag}
                   onClick={() => handleCopyTag(tag)}
                   className="px-2 py-1 rounded-md bg-neutral-800 hover:bg-neutral-700 text-[11px] font-mono text-sky-300 hover:text-white transition flex items-center gap-1 cursor-pointer"
                 >
-                  {copiedTag === tag ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3 opacity-60" />}
+                  {copiedTag === tag ? (
+                    <Check className="w-3 h-3 text-emerald-400" />
+                  ) : (
+                    <Copy className="w-3 h-3 opacity-60" />
+                  )}
                   {tag}
                 </button>
               ))}
@@ -704,6 +984,153 @@ export const TelegramSettingsTab: React.FC<TelegramSettingsTabProps> = ({
             )}
           </button>
         </form>
+
+        {/* Diagnostic Logs Viewer (collapsed at bottom so settings stay focused) */}
+        <div className="bg-neutral-900 border border-neutral-800 rounded-2xl overflow-hidden">
+          <div className="p-4 border-b border-neutral-800 flex items-center justify-between gap-2 flex-wrap">
+            <button
+              type="button"
+              onClick={() => setIsLogsExpanded(!isLogsExpanded)}
+              className="flex items-center gap-2 text-xs font-bold uppercase text-neutral-300 hover:text-white cursor-pointer"
+            >
+              <Terminal className="w-4 h-4 text-sky-400" />
+              <span>Журнал процессов Telegram ({logs.length})</span>
+              {isLogsExpanded ? (
+                <ChevronUp className="w-3.5 h-3.5" />
+              ) : (
+                <ChevronDown className="w-3.5 h-3.5" />
+              )}
+            </button>
+
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setAutoRefreshLogs(!autoRefreshLogs)}
+                className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition flex items-center gap-1 cursor-pointer ${
+                  autoRefreshLogs
+                    ? 'bg-sky-500/20 text-sky-300 border-sky-500/40'
+                    : 'bg-neutral-800 text-neutral-400 border-neutral-700'
+                }`}
+              >
+                <Activity
+                  className={`w-3 h-3 ${autoRefreshLogs ? 'animate-pulse text-sky-400' : ''}`}
+                />
+                {autoRefreshLogs ? 'Авто (3.5с)' : 'Пауза'}
+              </button>
+
+              <button
+                type="button"
+                onClick={fetchLogs}
+                disabled={isLoadingLogs}
+                className="p-1.5 hover:bg-neutral-800 text-neutral-400 hover:text-white rounded-lg transition cursor-pointer"
+                title="Обновить журнал"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${isLoadingLogs ? 'animate-spin' : ''}`} />
+              </button>
+
+              <button
+                type="button"
+                onClick={handleCopyLogs}
+                className="p-1.5 hover:bg-neutral-800 text-neutral-400 hover:text-white rounded-lg transition cursor-pointer"
+                title="Скопировать логи"
+              >
+                <Copy className="w-3.5 h-3.5" />
+              </button>
+
+              <button
+                type="button"
+                onClick={handleClearLogs}
+                className="p-1.5 hover:bg-neutral-800 text-neutral-400 hover:text-red-400 rounded-lg transition cursor-pointer"
+                title="Очистить логи"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+
+          {isLogsExpanded && (
+            <div className="p-4 space-y-3">
+              <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                <span className="text-neutral-500 font-semibold mr-1">Фильтр:</span>
+                {(['all', 'auth', 'qr', 'search', 'error'] as const).map((f) => (
+                  <button
+                    key={f}
+                    type="button"
+                    onClick={() => setLogFilter(f)}
+                    className={`px-2 py-0.5 rounded-md font-mono transition cursor-pointer ${
+                      logFilter === f
+                        ? 'bg-sky-600 text-white font-bold'
+                        : 'bg-neutral-800 text-neutral-400 hover:text-white'
+                    }`}
+                  >
+                    {f === 'all'
+                      ? 'Все'
+                      : f === 'auth'
+                      ? 'Вход и сеть'
+                      : f === 'qr'
+                      ? 'QR-код'
+                      : f === 'search'
+                      ? 'Поиск каналов'
+                      : 'Ошибки'}
+                  </button>
+                ))}
+              </div>
+
+              <div className="bg-neutral-950 border border-neutral-800 rounded-xl p-3 h-52 overflow-y-auto font-mono text-[11px] space-y-1.5 select-text">
+                {filteredLogs.length === 0 ? (
+                  <div className="text-neutral-500 py-6 text-center">
+                    Журнал пуст. Выполните действие для формирования записей.
+                  </div>
+                ) : (
+                  filteredLogs.map((log, idx) => {
+                    const isErr = log.level === 'error';
+                    const isWarn = log.level === 'warn';
+                    const isQr = log.tag === 'QR';
+                    const isAuth = log.tag === 'Auth' || log.tag === 'Network' || log.tag === 'Transport';
+                    const isSearch = log.tag === 'Search' || log.tag === 'Public Preview';
+
+                    return (
+                      <div
+                        key={idx}
+                        className={`leading-relaxed break-all ${
+                          isErr ? 'text-red-400' : isWarn ? 'text-amber-300' : 'text-neutral-300'
+                        }`}
+                      >
+                        <span className="text-neutral-500">[{log.time}]</span>{' '}
+                        <span
+                          className={`px-1 rounded text-[10px] font-bold ${
+                            isErr
+                              ? 'bg-red-950 text-red-300 border border-red-800/40'
+                              : isWarn
+                              ? 'bg-amber-950 text-amber-300 border border-amber-800/40'
+                              : isQr
+                              ? 'bg-purple-950 text-purple-300'
+                              : isAuth
+                              ? 'bg-emerald-950 text-emerald-300'
+                              : isSearch
+                              ? 'bg-sky-950 text-sky-300'
+                              : 'bg-neutral-800 text-neutral-400'
+                          }`}
+                        >
+                          {log.tag}
+                        </span>{' '}
+                        <span>{log.message}</span>
+                        {log.details && (
+                          <span className="text-neutral-500 text-[10px] block pl-4">
+                            {typeof log.details === 'object'
+                              ? JSON.stringify(log.details)
+                              : log.details}
+                          </span>
+                        )}
+                      </div>
+                    );
+                  })
+                )}
+                <div ref={logsEndRef} />
+              </div>
+            </div>
+          )}
+        </div>
       </div>
     </div>
   );

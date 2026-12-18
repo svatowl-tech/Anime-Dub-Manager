@@ -91,6 +91,15 @@ export const TelegramPostVerifyTab: React.FC<TelegramPostVerifyTabProps> = ({
   const [copiedId, setCopiedId] = useState<number | null>(null);
   const [linkedPostId, setLinkedPostId] = useState<number | null>(null);
 
+  useEffect(() => {
+    setLinkedPostId(null);
+    setSearchQuery(
+      currentProject?.title
+        ? `${currentProject.title} ${currentEpisode?.number || ''}`.trim()
+        : ''
+    );
+  }, [currentProject?.id, currentEpisode?.id]);
+
   const handleSearchPosts = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
 
@@ -255,7 +264,7 @@ export const TelegramPostVerifyTab: React.FC<TelegramPostVerifyTabProps> = ({
                 className="flex-1 bg-neutral-950 border border-neutral-800 rounded-xl px-3 py-2 text-xs text-white focus:border-emerald-500 outline-none transition"
               >
                 {channelDialogs.map((d) => (
-                  <option key={d.id} value={d.username ? `@${d.username}` : d.id}>
+                  <option key={d.id} value={d.id}>
                     📢 {d.title} ({d.username ? `@${d.username}` : d.id})
                   </option>
                 ))}

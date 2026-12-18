@@ -3,6 +3,21 @@ const QRCode = require('qrcode');
 const { TelegramClient, Api } = require('telegram');
 const { StringSession } = require('telegram/sessions');
 const { computeCheck } = require('telegram/Password');
+const {
+  normalizeProxyConfig,
+  normalizeTransportMode,
+  buildGramJsProxy,
+  createHttpsAgentForProxy,
+  startHttpConnectSocksBridge,
+  buildBotMultipartBody,
+  probeNetworkDiagnostics
+} = require('./telegramNetwork.cjs');
+const {
+  createTranslatedError,
+  extractTelegramErrorCode,
+  isSessionRevokedError,
+  isTransientNetworkError
+} = require('./telegramErrorTranslator.cjs');
 
 class TelegramAuthEngine {
   constructor(configStore, entityResolver) {
@@ -10,6 +25,8 @@ class TelegramAuthEngine {
     this.entityResolver = entityResolver;
 
     this.client = null;
+    this.httpProxyBridge = null;
+    this.activeTransport = null; // 'tcp' | 'wss'
     this.status = 'disconnected'; // 'disconnected' | 'code_sent' | 'password_required' | 'connected'
     this.me = null;
     this.phoneCodeHash = null;
@@ -25,6 +42,9 @@ class TelegramAuthEngine {
       expires: 0,
       passwordHint: '',
       error: null,
+      errorCode: null,
+      waitSeconds: 0,
+      actionHint: null,
       apiId: null,
       apiHash: null,
       pollingInFlight: false,
@@ -32,24 +52,109 @@ class TelegramAuthEngine {
     };
   }
 
-  async createClientInstance(sessionStr = '', apiId = null, apiHash = null) {
+  _isProxyEnabled() {
+    return normalizeProxyConfig(this.configStore.settings.proxy).enabled;
+  }
+
+  _translate(err) {
+    return createTranslatedError(err, { usingProxy: this._isProxyEnabled() });
+  }
+
+  async _closeHttpProxyBridge() {
+    if (this.httpProxyBridge) {
+      const bridge = this.httpProxyBridge;
+      this.httpProxyBridge = null;
+      try {
+        await bridge.close();
+      } catch {}
+    }
+  }
+
+  async createClientInstance(sessionStr = '', apiId = null, apiHash = null, options = {}) {
     const creds = this.configStore.getCredentials(apiId, apiHash);
     const stringSession = new StringSession(String(sessionStr || '').trim());
+    const proxyCfg = normalizeProxyConfig(this.configStore.settings.proxy);
+    const transportMode = normalizeTransportMode(options.transportMode || this.configStore.settings.transportMode);
 
-    const client = new TelegramClient(stringSession, creds.apiId, creds.apiHash, {
-      connectionRetries: 5,
-      retryDelay: 1000,
+    let gramProxy = null;
+    if (proxyCfg.enabled) {
+      if (proxyCfg.type === 'http') {
+        await this._closeHttpProxyBridge();
+        this.httpProxyBridge = await startHttpConnectSocksBridge(proxyCfg);
+        gramProxy = {
+          ip: '127.0.0.1',
+          port: this.httpProxyBridge.port,
+          socksType: 5,
+          MTProxy: false,
+          timeout: 12
+        };
+      } else {
+        gramProxy = buildGramJsProxy(proxyCfg);
+      }
+    }
+
+    // Standard SOCKS5 / HTTP-bridge / MTProxy require raw TCP (useWSS: false)
+    const forceTcpForProxy = proxyCfg.enabled && (proxyCfg.type === 'mtproxy' || proxyCfg.type === 'socks5' || proxyCfg.type === 'http');
+    const useWSS = options.forceWss !== undefined
+      ? Boolean(options.forceWss) && !forceTcpForProxy
+      : transportMode === 'wss' && !forceTcpForProxy;
+
+    this.activeTransport = useWSS ? 'wss' : 'tcp';
+
+    const clientOptions = {
+      connectionRetries: options.connectionRetries !== undefined ? options.connectionRetries : 3,
+      retryDelay: 1200,
       autoReconnect: true,
-      useWSS: false,
+      useWSS,
+      useIPV6: false,
+      timeout: 15,
       deviceModel: 'DubStudio Desktop Workstation',
       systemVersion: `${process.platform} ${process.arch}`,
       appVersion: '3.0.0',
       langCode: 'ru',
       systemLangCode: 'ru'
-    });
+    };
 
+    if (gramProxy) {
+      clientOptions.proxy = gramProxy;
+    }
+
+    const client = new TelegramClient(stringSession, creds.apiId, creds.apiHash, clientOptions);
     client.setLogLevel('warn');
     return client;
+  }
+
+  async _connectWithTransportFallback(sessionStr = '', apiId = null, apiHash = null) {
+    const proxyCfg = normalizeProxyConfig(this.configStore.settings.proxy);
+    const transportMode = normalizeTransportMode(this.configStore.settings.transportMode);
+    const canTryWssFallback = transportMode === 'auto' && !proxyCfg.enabled;
+
+    const initialWss = transportMode === 'wss' && !proxyCfg.enabled;
+    this.client = await this.createClientInstance(sessionStr, apiId, apiHash, {
+      forceWss: initialWss,
+      connectionRetries: canTryWssFallback ? 2 : 3
+    });
+
+    try {
+      await this.client.connect();
+      return this.client;
+    } catch (err) {
+      if (canTryWssFallback && isTransientNetworkError(err)) {
+        this.configStore.addLog(
+          'warn',
+          'Transport',
+          `TCP MTProto недоступен (${extractTelegramErrorCode(err)}), переключаемся на WSS (порт 443)...`
+        );
+        await this.disconnectClient();
+        this.client = await this.createClientInstance(sessionStr, apiId, apiHash, {
+          forceWss: true,
+          connectionRetries: 3
+        });
+        await this.client.connect();
+        return this.client;
+      }
+      throw this._translate(err);
+    }
   }
 
   async disconnectClient() {
@@ -63,6 +168,7 @@ class TelegramAuthEngine {
       } catch {}
       this.client = null;
     }
+    await this._closeHttpProxyBridge();
   }
 
   _cleanupQrHandler() {
@@ -110,14 +216,17 @@ class TelegramAuthEngine {
       ...this.qrState,
       active: false,
       status: 'authorized',
-      error: null
+      error: null,
+      errorCode: null,
+      waitSeconds: 0,
+      actionHint: null
     };
     this._cleanupQrHandler();
 
     this.configStore.addLog(
       'info',
       'Auth',
-      `Авторизация успешна: ${this.me.firstName} (@${this.me.username || this.me.id})`
+      `Авторизация успешна (${(this.activeTransport || 'tcp').toUpperCase()}): ${this.me.firstName} (@${this.me.username || this.me.id})`
     );
 
     // Pre-warm dialogs in background
@@ -138,9 +247,13 @@ class TelegramAuthEngine {
 
     try {
       await this.disconnectClient();
-      this.configStore.addLog('info', 'Auth', 'Подключение по сохраненной MTProto сессии...');
-      this.client = await this.createClientInstance(sessionStr);
-      await this.client.connect();
+      const proxyCfg = normalizeProxyConfig(this.configStore.settings.proxy);
+      this.configStore.addLog(
+        'info',
+        'Auth',
+        `Подключение по сохранённой MTProto сессии (транспорт: ${this.configStore.settings.transportMode}${proxyCfg.enabled ? `, прокси: ${proxyCfg.type}://${proxyCfg.host}:${proxyCfg.port}` : ''})...`
+      );
+      await this._connectWithTransportFallback(sessionStr);
 
       const meUser = await this.client.getMe();
       if (meUser) {
@@ -148,14 +261,11 @@ class TelegramAuthEngine {
         return true;
       }
     } catch (err) {
-      const msg = String(err?.errorMessage || err?.message || err);
-      this.configStore.addLog('warn', 'Auth', `Сохраненная сессия неактивна: ${msg}`);
-      if (
-        msg.includes('AUTH_KEY_UNREGISTERED') ||
-        msg.includes('SESSION_REVOKED') ||
-        msg.includes('USER_DEACTIVATED') ||
-        msg.includes('AUTH_KEY_DUPLICATED')
-      ) {
+      const translated = this._translate(err);
+      this.configStore.addLog('warn', 'Auth', `Сохраненная сессия неактивна: ${translated.message}`, {
+        code: translated.code
+      });
+      if (isSessionRevokedError(err)) {
         await this.configStore.save({ sessionString: '' });
       }
       await this.disconnectClient();
@@ -169,7 +279,11 @@ class TelegramAuthEngine {
   async ensureConnected() {
     if (this.client && this.status === 'connected') {
       if (!this.client.connected) {
-        await this.client.connect();
+        try {
+          await this.client.connect();
+        } catch (err) {
+          throw this._translate(err);
+        }
       }
       return true;
     }
@@ -180,17 +294,30 @@ class TelegramAuthEngine {
   }
 
   // ===========================================================================
-  // 1. NATIVE QR CODE AUTHENTICATION (GramJS UpdateLoginToken + Export/Import)
+  // 1. NATIVE QR CODE AUTHENTICATION (UpdateLoginToken + DC Migration)
   // ===========================================================================
   async startQrCodeAuth(apiId, apiHash) {
     const creds = this.configStore.getCredentials(apiId, apiHash);
     await this.configStore.save({ apiId: creds.apiId, apiHash: creds.apiHash });
 
+    if (creds.isDefault) {
+      this.configStore.addLog(
+        'warn',
+        'QR',
+        'Используется публичный ключ API 2040 — Telegram может ограничить выдачу QR-токенов или SMS/кодов. Рекомендуется указать личный API ID / Hash с my.telegram.org.'
+      );
+    }
+
     this.configStore.addLog('info', 'QR', `Запуск авторизации по QR-коду (API ID: ${creds.apiId})...`);
     await this.disconnectClient();
 
-    this.client = await this.createClientInstance('', creds.apiId, creds.apiHash);
-    await this.client.connect();
+    try {
+      await this._connectWithTransportFallback('', creds.apiId, creds.apiHash);
+    } catch (err) {
+      const translated = this._translate(err);
+      this.configStore.addLog('error', 'QR', `Не удалось подключиться для QR: ${translated.message}`);
+      throw translated;
+    }
 
     this.qrState = {
       active: true,
@@ -201,13 +328,15 @@ class TelegramAuthEngine {
       expires: 0,
       passwordHint: '',
       error: null,
+      errorCode: null,
+      waitSeconds: 0,
+      actionHint: null,
       apiId: creds.apiId,
       apiHash: creds.apiHash,
       pollingInFlight: false,
       updateHandler: null
     };
 
-    // Listen for Telegram's push notification when the user scans the QR code on their phone
     const onUpdate = async (update) => {
       if (
         update instanceof Api.UpdateLoginToken ||
@@ -222,6 +351,14 @@ class TelegramAuthEngine {
 
     await this._exportAndCheckQrToken(true);
 
+    if (this.qrState.status === 'error' && this.qrState.error) {
+      const err = new Error(this.qrState.error);
+      err.code = this.qrState.errorCode;
+      err.waitSeconds = this.qrState.waitSeconds;
+      err.actionHint = this.qrState.actionHint;
+      throw err;
+    }
+
     return {
       success: true,
       active: this.qrState.active,
@@ -230,8 +367,31 @@ class TelegramAuthEngine {
       qrDataUrl: this.qrState.qrDataUrl,
       expires: this.qrState.expires,
       passwordHint: this.qrState.passwordHint,
+      transport: this.activeTransport,
       me: this.me
     };
+  }
+
+  async _enterPasswordRequiredState(sourceTag = 'QR') {
+    let hint = '';
+    try {
+      const pwdInfo = await this.client.invoke(new Api.account.GetPassword());
+      hint = pwdInfo?.hint || '';
+    } catch {}
+
+    this.status = 'password_required';
+    this.passwordHint = hint;
+    this.qrState.status = 'password_required';
+    this.qrState.passwordHint = hint;
+    this.qrState.error = null;
+    this.qrState.errorCode = null;
+    this.qrState.waitSeconds = 0;
+    this._cleanupQrHandler();
+    this.configStore.addLog(
+      'info',
+      sourceTag,
+      `Требуется облачный пароль 2FA (подсказка: ${hint || 'нет'})`
+    );
   }
 
   async _exportAndCheckQrToken(forceCheck = false) {
@@ -260,7 +420,7 @@ class TelegramAuthEngine {
         })
       );
 
-      // Case 1: User belongs to another DataCenter -> switch DC and ImportLoginToken
+      // Cross-DC migration: switch DC and import login token
       if (
         result instanceof Api.auth.LoginTokenMigrateTo ||
         result?.className === 'auth.LoginTokenMigrateTo'
@@ -278,7 +438,6 @@ class TelegramAuthEngine {
         );
       }
 
-      // Case 2: Login succeeded!
       if (
         result instanceof Api.auth.LoginTokenSuccess ||
         result?.className === 'auth.LoginTokenSuccess'
@@ -288,7 +447,6 @@ class TelegramAuthEngine {
         return;
       }
 
-      // Case 3: Still waiting for scan — update QR image ONLY if token changed
       if (result instanceof Api.auth.LoginToken || result?.className === 'auth.LoginToken') {
         const tokenBuffer = Buffer.from(result.token);
         const tokenBase64 = tokenBuffer
@@ -316,32 +474,36 @@ class TelegramAuthEngine {
 
         this.qrState.expires = Number(result.expires) || Math.floor(Date.now() / 1000) + 30;
         this.qrState.status = 'waiting_scan';
+        this.qrState.error = null;
+        this.qrState.errorCode = null;
+        this.qrState.waitSeconds = 0;
+        this.qrState.actionHint = null;
       }
     } catch (err) {
-      const errMsg = String(err?.errorMessage || err?.message || err);
-      if (errMsg.includes('SESSION_PASSWORD_NEEDED')) {
-        let hint = '';
-        try {
-          const pwdInfo = await this.client.invoke(new Api.account.GetPassword());
-          hint = pwdInfo?.hint || '';
-        } catch {}
-
-        this.status = 'password_required';
-        this.passwordHint = hint;
-        this.qrState.status = 'password_required';
-        this.qrState.passwordHint = hint;
-        this._cleanupQrHandler();
-        this.configStore.addLog(
-          'info',
-          'QR',
-          `QR-код отсканирован! Требуется облачный пароль 2FA (подсказка: ${hint || 'нет'})`
-        );
+      const code = extractTelegramErrorCode(err);
+      if (code === 'SESSION_PASSWORD_NEEDED') {
+        await this._enterPasswordRequiredState('QR');
         return;
       }
 
-      this.configStore.addLog('warn', 'QR', `Проверка QR-токена: ${errMsg}`);
-      if (forceCheck && !this.qrState.qrDataUrl) {
-        this.qrState.error = errMsg;
+      const translated = this._translate(err);
+      this.configStore.addLog('warn', 'QR', `Ошибка QR-токена: ${translated.message}`, {
+        code: translated.code
+      });
+
+      this.qrState.error = translated.message;
+      this.qrState.errorCode = translated.code;
+      this.qrState.waitSeconds = translated.waitSeconds || 0;
+      this.qrState.actionHint = translated.actionHint || null;
+
+      // Mark unrecoverable errors so polling stops cleanly instead of spinning silently
+      const isFatal =
+        ['credentials', 'rate_limit', 'qr'].includes(translated.category) ||
+        (forceCheck && !this.qrState.qrDataUrl);
+      if (isFatal) {
+        this.qrState.status = 'error';
+        this.qrState.active = false;
+        this._cleanupQrHandler();
       }
     } finally {
       this.qrState.pollingInFlight = false;
@@ -366,6 +528,17 @@ class TelegramAuthEngine {
       };
     }
 
+    if (this.qrState.status === 'error') {
+      return {
+        active: false,
+        status: 'error',
+        error: this.qrState.error,
+        errorCode: this.qrState.errorCode,
+        waitSeconds: this.qrState.waitSeconds,
+        actionHint: this.qrState.actionHint
+      };
+    }
+
     if (!this.qrState.active || !this.client) {
       return {
         active: false,
@@ -373,7 +546,6 @@ class TelegramAuthEngine {
       };
     }
 
-    // Check token status with Telegram server (ExportLoginToken returns the same token until expiry or LoginTokenSuccess once scanned)
     await this._exportAndCheckQrToken(Boolean(forceRefresh));
 
     if (this.status === 'connected' && this.me) {
@@ -399,7 +571,10 @@ class TelegramAuthEngine {
       qrUrl: this.qrState.qrUrl,
       qrDataUrl: this.qrState.qrDataUrl,
       expires: this.qrState.expires,
-      error: this.qrState.error
+      error: this.qrState.error,
+      errorCode: this.qrState.errorCode,
+      waitSeconds: this.qrState.waitSeconds,
+      actionHint: this.qrState.actionHint
     };
   }
 
@@ -412,7 +587,10 @@ class TelegramAuthEngine {
       tokenBase64: '',
       qrUrl: '',
       qrDataUrl: '',
-      error: null
+      error: null,
+      errorCode: null,
+      waitSeconds: 0,
+      actionHint: null
     };
     this.configStore.addLog('info', 'QR', 'Авторизация по QR-коду отменена');
     return { success: true };
@@ -434,44 +612,59 @@ class TelegramAuthEngine {
       phoneNumber: cleanPhone
     });
 
+    if (creds.isDefault) {
+      this.configStore.addLog(
+        'warn',
+        'Auth',
+        'Запрос кода с публичным API ID 2040 — Telegram может не доставить код или вернуть API_ID_PUBLISHED_FLOOD.'
+      );
+    }
+
     this.cancelQrCodeAuth();
     await this.disconnectClient();
 
-    this.client = await this.createClientInstance('', creds.apiId, creds.apiHash);
-    await this.client.connect();
+    try {
+      await this._connectWithTransportFallback('', creds.apiId, creds.apiHash);
+      this.configStore.addLog('info', 'Auth', `Отправка кода подтверждения на ${cleanPhone}...`);
 
-    this.configStore.addLog('info', 'Auth', `Отправка кода подтверждения на ${cleanPhone}...`);
+      const sendResult = await this.client.sendCode(
+        { apiId: creds.apiId, apiHash: creds.apiHash },
+        cleanPhone,
+        Boolean(forceSMS)
+      );
 
-    // Use GramJS built-in client.sendCode which handles DC migration cleanly
-    const sendResult = await this.client.sendCode(
-      { apiId: creds.apiId, apiHash: creds.apiHash },
-      cleanPhone,
-      Boolean(forceSMS)
-    );
+      this.phoneCodeHash = sendResult.phoneCodeHash;
+      this.pendingPhoneNumber = cleanPhone;
+      this.status = 'code_sent';
 
-    this.phoneCodeHash = sendResult.phoneCodeHash;
-    this.pendingPhoneNumber = cleanPhone;
-    this.status = 'code_sent';
+      const isCodeViaApp = Boolean(sendResult.isCodeViaApp);
+      const deliveryMethod = isCodeViaApp ? 'app' : 'sms';
 
-    const isCodeViaApp = Boolean(sendResult.isCodeViaApp);
-    const deliveryMethod = isCodeViaApp ? 'app' : 'sms';
+      this.configStore.addLog(
+        'info',
+        'Auth',
+        `Код отправлен (${isCodeViaApp ? 'в приложение Telegram' : 'по SMS'})`
+      );
 
-    this.configStore.addLog(
-      'info',
-      'Auth',
-      `Код отправлен (${isCodeViaApp ? 'в приложение Telegram' : 'по SMS'})`
-    );
-
-    return {
-      success: true,
-      phoneCodeHash: this.phoneCodeHash,
-      isCodeViaApp,
-      deliveryMethod,
-      formattedPhone: cleanPhone,
-      message: isCodeViaApp
-        ? 'Код отправлен в приложение Telegram (служебный чат «Telegram»)'
-        : 'Код отправлен по SMS на указанный номер'
-    };
+      return {
+        success: true,
+        phoneCodeHash: this.phoneCodeHash,
+        isCodeViaApp,
+        deliveryMethod,
+        formattedPhone: cleanPhone,
+        transport: this.activeTransport,
+        isUsingDefaultApi: creds.isDefault,
+        message: isCodeViaApp
+          ? 'Код отправлен в приложение Telegram (служебный чат «Telegram»)'
+          : 'Код отправлен по SMS на указанный номер'
+      };
+    } catch (err) {
+      const translated = this._translate(err);
+      this.configStore.addLog('error', 'Auth', `Ошибка отправки кода: ${translated.message}`, {
+        code: translated.code
+      });
+      throw translated;
+    }
   }
 
   async resendCode() {
@@ -479,28 +672,34 @@ class TelegramAuthEngine {
       throw new Error('Сначала запросите первичный код подтверждения');
     }
 
-    const res = await this.client.invoke(
-      new Api.auth.ResendCode({
-        phoneNumber: this.pendingPhoneNumber,
-        phoneCodeHash: this.phoneCodeHash
-      })
-    );
+    try {
+      const res = await this.client.invoke(
+        new Api.auth.ResendCode({
+          phoneNumber: this.pendingPhoneNumber,
+          phoneCodeHash: this.phoneCodeHash
+        })
+      );
 
-    if (res && res.phoneCodeHash) {
-      this.phoneCodeHash = res.phoneCodeHash;
+      if (res && res.phoneCodeHash) {
+        this.phoneCodeHash = res.phoneCodeHash;
+      }
+
+      const typeName = res?.type?.className || '';
+      const isCodeViaApp = typeName.includes('SentCodeTypeApp');
+
+      this.configStore.addLog('info', 'Auth', `Код запрошен повторно (${typeName || 'SMS'})`);
+      return {
+        success: true,
+        phoneCodeHash: this.phoneCodeHash,
+        isCodeViaApp,
+        deliveryMethod: isCodeViaApp ? 'app' : 'sms',
+        message: isCodeViaApp ? 'Код повторно отправлен в Telegram' : 'Код отправлен по SMS'
+      };
+    } catch (err) {
+      const translated = this._translate(err);
+      this.configStore.addLog('error', 'Auth', `Ошибка повторной отправки кода: ${translated.message}`);
+      throw translated;
     }
-
-    const typeName = res?.type?.className || '';
-    const isCodeViaApp = typeName.includes('SentCodeTypeApp');
-
-    this.configStore.addLog('info', 'Auth', `Код запрошен повторно (${typeName || 'SMS'})`);
-    return {
-      success: true,
-      phoneCodeHash: this.phoneCodeHash,
-      isCodeViaApp,
-      deliveryMethod: isCodeViaApp ? 'app' : 'sms',
-      message: isCodeViaApp ? 'Код повторно отправлен в Telegram' : 'Код отправлен по SMS'
-    };
   }
 
   async signIn(phoneCode, password = '') {
@@ -537,38 +736,26 @@ class TelegramAuthEngine {
         me
       };
     } catch (err) {
-      const errMsg = String(err?.errorMessage || err?.message || err);
+      const code = extractTelegramErrorCode(err);
 
-      if (errMsg.includes('SESSION_PASSWORD_NEEDED')) {
+      if (code === 'SESSION_PASSWORD_NEEDED') {
         if (password && String(password).trim()) {
           return await this.submit2FAPassword(password);
         }
 
-        let hint = '';
-        try {
-          const pwdData = await this.client.invoke(new Api.account.GetPassword());
-          hint = pwdData?.hint || '';
-        } catch {}
-
-        this.status = 'password_required';
-        this.passwordHint = hint;
-        this.configStore.addLog('info', 'Auth', `Требуется пароль 2FA (подсказка: ${hint || 'нет'})`);
+        await this._enterPasswordRequiredState('Auth');
         return {
           status: 'password_required',
-          passwordHint: hint,
+          passwordHint: this.passwordHint,
           me: null
         };
       }
 
-      if (errMsg.includes('PHONE_CODE_INVALID')) {
-        throw new Error('Неверный код подтверждения. Проверьте цифры и попробуйте снова.');
-      }
-      if (errMsg.includes('PHONE_CODE_EXPIRED')) {
-        throw new Error('Срок действия кода истек. Запросите новый код.');
-      }
-
-      this.configStore.addLog('error', 'Auth', `Ошибка входа по коду: ${errMsg}`);
-      throw new Error(`Ошибка входа: ${errMsg}`);
+      const translated = this._translate(err);
+      this.configStore.addLog('error', 'Auth', `Ошибка входа по коду: ${translated.message}`, {
+        code: translated.code
+      });
+      throw translated;
     }
   }
 
@@ -601,12 +788,11 @@ class TelegramAuthEngine {
         me
       };
     } catch (err) {
-      const errMsg = String(err?.errorMessage || err?.message || err);
-      this.configStore.addLog('error', 'Auth', `Ошибка проверки пароля 2FA: ${errMsg}`);
-      if (errMsg.includes('PASSWORD_HASH_INVALID')) {
-        throw new Error('Неверный пароль двухфакторной аутентификации (2FA)');
-      }
-      throw new Error(`Ошибка 2FA: ${errMsg}`);
+      const translated = this._translate(err);
+      this.configStore.addLog('error', 'Auth', `Ошибка проверки пароля 2FA: ${translated.message}`, {
+        code: translated.code
+      });
+      throw translated;
     }
   }
 
@@ -626,21 +812,26 @@ class TelegramAuthEngine {
     await this.disconnectClient();
 
     this.configStore.addLog('info', 'Auth', 'Импорт и проверка StringSession...');
-    this.client = await this.createClientInstance(cleanSession, creds.apiId, creds.apiHash);
-    await this.client.connect();
+    try {
+      await this._connectWithTransportFallback(cleanSession, creds.apiId, creds.apiHash);
+      const meUser = await this.client.getMe();
+      if (!meUser) {
+        await this.disconnectClient();
+        throw new Error('Переданная StringSession недействительна или устарела');
+      }
 
-    const meUser = await this.client.getMe();
-    if (!meUser) {
+      const me = await this._finalizeAuthorization(meUser);
+      return {
+        success: true,
+        status: 'connected',
+        me
+      };
+    } catch (err) {
       await this.disconnectClient();
-      throw new Error('Переданная StringSession недействительна или устарела');
+      const translated = this._translate(err);
+      this.configStore.addLog('error', 'Auth', `Ошибка импорта StringSession: ${translated.message}`);
+      throw translated;
     }
-
-    const me = await this._finalizeAuthorization(meUser);
-    return {
-      success: true,
-      status: 'connected',
-      me
-    };
   }
 
   exportSessionString() {
@@ -675,27 +866,31 @@ class TelegramAuthEngine {
   }
 
   // ===========================================================================
-  // 4. TELEGRAM BOT API CONNECTION & HTTP CLIENT
+  // 4. TELEGRAM BOT API CONNECTION (JSON + Multipart Media + Proxy)
   // ===========================================================================
-  callBotApiJson(botToken, method, payload = {}) {
-    return new Promise((resolve, reject) => {
-      const cleanToken = String(botToken || this.configStore.settings.botToken || '').trim();
-      if (!cleanToken) {
-        return reject(new Error('Токен Telegram-бота не указан'));
-      }
+  _createBotAgent() {
+    try {
+      return createHttpsAgentForProxy(this.configStore.settings.proxy);
+    } catch {
+      return undefined;
+    }
+  }
 
-      const bodyBuffer = Buffer.from(JSON.stringify(payload), 'utf8');
+  _sendBotRequest(cleanToken, method, bodyBuffer, contentType, timeoutMs = 20000) {
+    return new Promise((resolve, reject) => {
+      const agent = this._createBotAgent();
       const req = https.request(
         {
           hostname: 'api.telegram.org',
           port: 443,
           path: `/bot${cleanToken}/${method}`,
           method: 'POST',
+          agent,
           headers: {
-            'Content-Type': 'application/json',
+            'Content-Type': contentType,
             'Content-Length': bodyBuffer.length
           },
-          timeout: 15000
+          timeout: timeoutMs
         },
         (res) => {
           let raw = '';
@@ -706,9 +901,9 @@ class TelegramAuthEngine {
             try {
               const parsed = JSON.parse(raw);
               if (!parsed.ok) {
-                return reject(
-                  new Error(parsed.description || `Bot API error ${parsed.error_code}`)
-                );
+                const apiErr = new Error(parsed.description || `Bot API error ${parsed.error_code}`);
+                apiErr.code = parsed.error_code === 401 ? 'UNAUTHORIZED' : String(parsed.error_code || 'BOT_ERROR');
+                return reject(this._translate(apiErr));
               }
               resolve(parsed.result);
             } catch (e) {
@@ -718,14 +913,32 @@ class TelegramAuthEngine {
         }
       );
 
-      req.on('error', (err) => reject(err));
+      req.on('error', (err) => reject(this._translate(err)));
       req.on('timeout', () => {
         req.destroy();
-        reject(new Error('Таймаут соединения с api.telegram.org'));
+        reject(this._translate(new Error('TIMEOUT')));
       });
       req.write(bodyBuffer);
       req.end();
     });
+  }
+
+  callBotApiJson(botToken, method, payload = {}) {
+    const cleanToken = String(botToken || this.configStore.settings.botToken || '').trim();
+    if (!cleanToken) {
+      return Promise.reject(new Error('Токен Telegram-бота не указан'));
+    }
+    const bodyBuffer = Buffer.from(JSON.stringify(payload), 'utf8');
+    return this._sendBotRequest(cleanToken, method, bodyBuffer, 'application/json', 20000);
+  }
+
+  callBotApiMultipart(botToken, method, fields = {}, fileSpec = null) {
+    const cleanToken = String(botToken || this.configStore.settings.botToken || '').trim();
+    if (!cleanToken) {
+      return Promise.reject(new Error('Токен Telegram-бота не указан'));
+    }
+    const { body, contentType } = buildBotMultipartBody(fields, fileSpec);
+    return this._sendBotRequest(cleanToken, method, body, contentType, 90000);
   }
 
   async testBotConnection(customBotToken) {
@@ -758,6 +971,34 @@ class TelegramAuthEngine {
     };
   }
 
+  async testNetwork(overrides = {}) {
+    const proxy = overrides.proxy !== undefined
+      ? normalizeProxyConfig({ ...this.configStore.settings.proxy, ...overrides.proxy })
+      : this.configStore.settings.proxy;
+    const transportMode = normalizeTransportMode(
+      overrides.transportMode || this.configStore.settings.transportMode
+    );
+    const botToken = String(overrides.botToken ?? this.configStore.settings.botToken ?? '').trim();
+
+    this.configStore.addLog(
+      'info',
+      'Network',
+      `Диагностика сети (транспорт: ${transportMode}${proxy.enabled ? `, прокси: ${proxy.type}://${proxy.host}:${proxy.port}` : ', напрямую'})...`
+    );
+
+    const diagnostics = await probeNetworkDiagnostics({
+      proxy,
+      transportMode,
+      botToken
+    });
+
+    this.configStore.addLog('info', 'Network', diagnostics.summary);
+    return {
+      success: Boolean(diagnostics.mtprotoTcp?.ok || diagnostics.mtprotoWss?.ok || diagnostics.botApi?.ok),
+      ...diagnostics
+    };
+  }
+
   async testConnection() {
     const startTime = Date.now();
     try {
@@ -769,6 +1010,7 @@ class TelegramAuthEngine {
           connected: false,
           latencyMs,
           status: this.status,
+          transport: this.activeTransport,
           hasSession: Boolean(this.configStore.settings.sessionString),
           error: 'Активная MTProto сессия не найдена. Выполните вход по QR-коду, номеру или StringSession.'
         };
@@ -781,18 +1023,22 @@ class TelegramAuthEngine {
         connected: true,
         latencyMs: Date.now() - startTime,
         dcId,
+        transport: this.activeTransport,
         status: 'connected',
         hasSession: true,
         me: this._formatMe(me)
       };
     } catch (err) {
+      const translated = this._translate(err);
       return {
         success: false,
         connected: false,
         latencyMs: Date.now() - startTime,
+        transport: this.activeTransport,
         status: this.status,
         hasSession: Boolean(this.configStore.settings.sessionString),
-        error: err.message || String(err)
+        error: translated.message,
+        errorCode: translated.code
       };
     }
   }

@@ -319,9 +319,16 @@ function AppContent() {
     };
     window.addEventListener('pointerdown', handlePointerDown, true);
     
+    const handleProjectsDataUpdated = () => {
+      invalidateParticipantsCache();
+      void loadProjects();
+    };
+    window.addEventListener('projects-data-updated', handleProjectsDataUpdated);
+    
     return () => {
       clearTimeout(autoSyncTimer);
       window.removeEventListener('pointerdown', handlePointerDown, true);
+      window.removeEventListener('projects-data-updated', handleProjectsDataUpdated);
     };
   }, [loadProjects]);
 

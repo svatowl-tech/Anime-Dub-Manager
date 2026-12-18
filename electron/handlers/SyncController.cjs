@@ -1,11 +1,491 @@
-const { ipcMain, app } = require('electron');
 const YandexDiskService = require('../services/YandexDiskService.cjs');
 const log = require('electron-log');
 const path = require('path');
 const fs = require('fs/promises');
 const { wrapIpcHandler } = require('../lib/IpcWrapper.cjs');
 
+const {
+  MTIME_TOLERANCE_MS,
+  parseValidTimestamp,
+  mergeEntityRecord,
+  mergeConfigRecord,
+  mergeEntityLists,
+  compareFreshness,
+  readJsonSafe,
+  writeFileAtomic,
+} = require('../lib/dataMerge.cjs');
+
+const MEDIA_EXTENSIONS = new Set([
+  '.mp4', '.mkv', '.avi', '.mov', '.ts', '.webm',
+  '.m4a', '.wav', '.flac', '.mp3', '.ogg', '.aac', '.opus'
+]);
+
+const SYNC_JSON_FILES = [
+  'deleted_projects.json',
+  'deleted_episodes.json',
+  'participants.json',
+  'projects.json',
+  'episodes.json',
+  'config.json',
+];
+
+function createSyncOperations({ getData, saveData, dataPath, getYandexService }) {
+  async function createPreSyncBackup(file) {
+    try {
+      const localPath = path.join(dataPath, file);
+      await fs.access(localPath);
+      const backupDir = path.join(dataPath, 'backups');
+      await fs.mkdir(backupDir, { recursive: true });
+      const ts = new Date().toISOString().replace(/[:.]/g, '-');
+      await fs.copyFile(localPath, path.join(backupDir, `${file}.${ts}.presync.bak`));
+    } catch (_) {
+      // Ignore if file doesn't exist yet
+    }
+  }
+
+  async function downloadAtomic(yandexService, token, remotePath, targetLocalPath) {
+    const tempPath = `${targetLocalPath}.${process.pid}.${Date.now()}.download.tmp`;
+    try {
+      await yandexService.downloadFile(token, remotePath, tempPath);
+      await fs.mkdir(path.dirname(targetLocalPath), { recursive: true });
+      await fs.rename(tempPath, targetLocalPath);
+    } catch (err) {
+      await fs.unlink(tempPath).catch(() => {});
+      throw err;
+    }
+  }
+
+  async function mergeJsonPairForFile(file, localData, remoteData) {
+    if (file === 'config.json') {
+      const { merged, changed } = mergeConfigRecord(localData, remoteData);
+      return { merged, changed, stats: null };
+    }
+
+    const isEpisode = file === 'episodes.json';
+    const isProject = file === 'projects.json';
+    const isTombstoneList = file === 'deleted_episodes.json' || file === 'deleted_projects.json';
+
+    let tombList = [];
+    if (isEpisode || isProject) {
+      const tombFile = isEpisode ? 'deleted_episodes.json' : 'deleted_projects.json';
+      tombList = await getData(tombFile).catch(() => []);
+    }
+
+    return mergeEntityLists(
+      Array.isArray(localData) ? localData : [],
+      Array.isArray(remoteData) ? remoteData : [],
+      tombList,
+      { isEpisode, isProject, isTombstoneList }
+    );
+  }
+
+  async function pushDirSafe(yandexService, token, localDir, remoteDir, deadlineTs = Date.now() + 45000, stats = { uploaded: 0, skippedRemoteNewer: 0, skippedUnchanged: 0 }) {
+    if (Date.now() > deadlineTs) return stats;
+    await yandexService.ensureFolder(token, remoteDir);
+
+    // Fetch remote directory listing once per folder to compare timestamps safely
+    const remoteItemsByName = new Map();
+    try {
+      const remoteMeta = await yandexService.getFileMeta(token, remoteDir);
+      if (remoteMeta && remoteMeta._embedded && Array.isArray(remoteMeta._embedded.items)) {
+        for (const rItem of remoteMeta._embedded.items) {
+          if (rItem && rItem.name) remoteItemsByName.set(rItem.name, rItem);
+        }
+      }
+    } catch (e) {
+      log.warn(`[SyncController] Could not read remote meta for ${remoteDir}:`, e.message);
+    }
+
+    const items = await fs.readdir(localDir, { withFileTypes: true }).catch(() => []);
+
+    for (const item of items) {
+      if (Date.now() > deadlineTs) break;
+      const localPath = path.join(localDir, item.name);
+      const remotePath = `${remoteDir}/${item.name}`;
+
+      if (item.isDirectory()) {
+        await pushDirSafe(yandexService, token, localPath, remotePath, deadlineTs, stats);
+      } else if (item.isFile()) {
+        const ext = path.extname(item.name).toLowerCase();
+        if (MEDIA_EXTENSIONS.has(ext)) continue;
+
+        try {
+          const localStat = await fs.stat(localPath);
+          const remoteItem = remoteItemsByName.get(item.name);
+
+          if (!remoteItem) {
+            await yandexService.uploadFile(token, localPath, remotePath);
+            stats.uploaded++;
+            continue;
+          }
+
+          const remoteMtimeMs = parseValidTimestamp(remoteItem.modified, true);
+          const lowerName = item.name.toLowerCase();
+
+          // For episode.json / project.json, never let a stale local file overwrite a newer remote JSON
+          if (lowerName === 'episode.json' || lowerName === 'project.json' || /^episode_\d+\.json$/.test(lowerName)) {
+            if (remoteMtimeMs > 0 && localStat.mtimeMs + MTIME_TOLERANCE_MS < remoteMtimeMs) {
+              const tempRemote = `${localPath}.${process.pid}.${Date.now()}.remote.tmp`;
+              try {
+                await yandexService.downloadFile(token, remotePath, tempRemote);
+                const [localRes, remoteRes] = await Promise.all([
+                  readJsonSafe(localPath),
+                  readJsonSafe(tempRemote),
+                ]);
+                if (localRes.ok && remoteRes.ok) {
+                  const mergeRes = mergeEntityRecord(localRes.data, remoteRes.data);
+                  if (mergeRes.source === 'remote') {
+                    // Remote is genuinely newer: update local and skip overwriting remote
+                    await writeFileAtomic(localPath, JSON.stringify(mergeRes.merged, null, 2));
+                    stats.skippedRemoteNewer++;
+                    continue;
+                  }
+                  if (mergeRes.changed) {
+                    await writeFileAtomic(localPath, JSON.stringify(mergeRes.merged, null, 2));
+                  }
+                } else {
+                  stats.skippedRemoteNewer++;
+                  continue;
+                }
+              } finally {
+                await fs.unlink(tempRemote).catch(() => {});
+              }
+            } else if (typeof remoteItem.size === 'number' && remoteItem.size === localStat.size && Math.abs(localStat.mtimeMs - remoteMtimeMs) <= MTIME_TOLERANCE_MS) {
+              stats.skippedUnchanged++;
+              continue;
+            }
+          } else {
+            // Non-metadata files: never overwrite strictly newer remote files
+            if (remoteMtimeMs > 0 && remoteMtimeMs > localStat.mtimeMs + MTIME_TOLERANCE_MS) {
+              stats.skippedRemoteNewer++;
+              continue;
+            }
+            if (typeof remoteItem.size === 'number' && remoteItem.size === localStat.size && Math.abs(localStat.mtimeMs - remoteMtimeMs) <= MTIME_TOLERANCE_MS) {
+              stats.skippedUnchanged++;
+              continue;
+            }
+          }
+
+          await yandexService.uploadFile(token, localPath, remotePath);
+          stats.uploaded++;
+        } catch (e) {
+          log.error(`Sync push error for ${item.name}:`, e.message);
+        }
+      }
+    }
+
+    return stats;
+  }
+
+  async function doCloudPush() {
+    const config = await getData('config.json');
+    if (!config?.yandexToken) throw new Error('Yandex Disk not connected');
+
+    const yandexService = await getYandexService();
+    const results = [];
+
+    // 1. Merge-before-push for data JSONs so a stale machine can NEVER overwrite newer cloud data
+    await yandexService.ensureFolder(config.yandexToken, 'disk:/AnimeDubManagerData');
+    for (const file of SYNC_JSON_FILES) {
+      const localPath = path.join(dataPath, file);
+      const remotePath = `disk:/AnimeDubManagerData/${file}`;
+      const tempPath = `${localPath}.${process.pid}.${Date.now()}.pushcheck.tmp`;
+      try {
+        await fs.access(localPath);
+      } catch (_) {
+        results.push({ file, status: 'skipped' });
+        continue;
+      }
+
+      try {
+        const localRes = await readJsonSafe(localPath);
+        if (!localRes.ok) {
+          results.push({ file, status: 'skipped_invalid_local' });
+          continue;
+        }
+
+        const remoteMeta = await yandexService.getFileMeta(config.yandexToken, remotePath);
+        let shouldUpload = true;
+        let mergedFromRemote = false;
+
+        if (remoteMeta) {
+          try {
+            await yandexService.downloadFile(config.yandexToken, remotePath, tempPath);
+            const remoteRes = await readJsonSafe(tempPath);
+            if (remoteRes.ok) {
+              const mergeRes = await mergeJsonPairForFile(file, localRes.data, remoteRes.data);
+              if (mergeRes.changed) {
+                // Cloud had newer/extra records: save merged result locally first!
+                await createPreSyncBackup(file);
+                await saveData(file, mergeRes.merged);
+                mergedFromRemote = true;
+              }
+
+              // Check if local/merged actually has anything newer than remote
+              if (file === 'config.json') {
+                const remoteCfgCheck = mergeConfigRecord(remoteRes.data, mergeRes.merged);
+                shouldUpload = remoteCfgCheck.changed;
+              } else {
+                const isEpisode = file === 'episodes.json';
+                const isProject = file === 'projects.json';
+                const isTombstoneList = file === 'deleted_episodes.json' || file === 'deleted_projects.json';
+                const remoteDiff = mergeEntityLists(
+                  Array.isArray(remoteRes.data) ? remoteRes.data : [],
+                  Array.isArray(mergeRes.merged) ? mergeRes.merged : [],
+                  [],
+                  { isEpisode, isProject, isTombstoneList, ignoreTombstones: true }
+                );
+                shouldUpload = remoteDiff.changed;
+              }
+            }
+          } finally {
+            await fs.unlink(tempPath).catch(() => {});
+          }
+        }
+
+        if (shouldUpload) {
+          await yandexService.uploadFile(config.yandexToken, localPath, remotePath);
+          results.push({ file, status: mergedFromRemote ? 'merged_and_pushed' : 'pushed' });
+        } else {
+          results.push({ file, status: mergedFromRemote ? 'pulled_newer_from_cloud' : 'up_to_date' });
+        }
+      } catch (e) {
+        log.error(`[SyncController] Error pushing ${file}:`, e.message);
+        results.push({ file, status: 'error: ' + e.message });
+      }
+    }
+
+    // 2. Sync projects in baseDir (newest-wins, never overwriting newer remote files)
+    if (config.baseDir) {
+      try {
+        const pushStats = await pushDirSafe(yandexService, config.yandexToken, config.baseDir, 'disk:/AnimeDubManagerProjects', Date.now() + 40000);
+        results.push({ folder: 'projects', status: 'pushed', ...pushStats });
+      } catch (e) {
+        log.error('Failed to sync projects:', e);
+        results.push({ folder: 'projects', status: 'failed: ' + e.message });
+      }
+    }
+
+    return results;
+  }
+
+  async function doCloudPull(options = {}) {
+    const config = await getData('config.json');
+    if (!config?.yandexToken) throw new Error('Yandex Disk not connected');
+
+    const yandexService = await getYandexService();
+    const results = [];
+    const isLightweight = Boolean(options && options.lightweight && !config.isFirstSync);
+    const pullDeadline = Date.now() + (isLightweight ? 15000 : 45000);
+
+    // 1. Pull JSONs (tombstones first so deleted items are never resurrected)
+    for (const file of SYNC_JSON_FILES) {
+      if (Date.now() > pullDeadline) break;
+      const localPath = path.join(dataPath, file);
+      const remotePath = `disk:/AnimeDubManagerData/${file}`;
+      const tempPath = `${localPath}.${process.pid}.${Date.now()}.tmp`;
+      try {
+        const meta = await yandexService.getFileMeta(config.yandexToken, remotePath);
+        if (!meta) continue;
+
+        await yandexService.downloadFile(config.yandexToken, remotePath, tempPath);
+
+        try {
+          const remoteRes = await readJsonSafe(tempPath);
+          if (!remoteRes.ok) {
+            throw new Error(`Invalid remote JSON for ${file}: ${remoteRes.error?.message || 'parse error'}`);
+          }
+          const remoteData = remoteRes.data;
+
+          let localData;
+          const localRes = await readJsonSafe(localPath);
+          if (localRes.ok) {
+            localData = localRes.data;
+          } else {
+            localData = file === 'config.json' ? {} : [];
+          }
+
+          const mergeRes = await mergeJsonPairForFile(file, localData, remoteData);
+
+          if (mergeRes.changed) {
+            await createPreSyncBackup(file);
+            await saveData(file, mergeRes.merged);
+          }
+
+          results.push({
+            file,
+            status: mergeRes.changed ? 'pulled_and_merged' : 'up_to_date',
+            ...(mergeRes.stats ? { stats: mergeRes.stats } : {}),
+          });
+        } catch (mergeErr) {
+          // NEVER overwrite local data on merge/parse failure!
+          log.error(`[SyncController] Safe merge error for ${file} (local data preserved):`, mergeErr);
+          results.push({ file, status: 'error: ' + mergeErr.message });
+        } finally {
+          await fs.unlink(tempPath).catch(() => {});
+        }
+      } catch (e) {
+        results.push({ file, status: 'error: ' + e.message });
+      }
+    }
+
+    // 2. Pull Projects (newest-wins per file — never overwrite newer local files!)
+    let downloadedFilesCount = 0;
+    let skippedLocalNewerCount = 0;
+    let mergedJsonFilesCount = 0;
+
+    if (!isLightweight && config.baseDir && Date.now() < pullDeadline) {
+      try {
+        await fs.mkdir(config.baseDir, { recursive: true });
+
+        async function pullDirRecursive(remotePath, localPath) {
+          if (Date.now() > pullDeadline) return;
+          const meta = await yandexService.getFileMeta(config.yandexToken, remotePath);
+          if (!meta || !meta._embedded || !meta._embedded.items) return;
+
+          for (const item of meta._embedded.items) {
+            if (Date.now() > pullDeadline) break;
+            const itemRemotePath = item.path;
+            const itemLocalPath = path.join(localPath, item.name);
+
+            if (item.type === 'dir') {
+              await fs.mkdir(itemLocalPath, { recursive: true });
+              await pullDirRecursive(itemRemotePath, itemLocalPath);
+            } else {
+              const ext = path.extname(item.name).toLowerCase();
+              if (MEDIA_EXTENSIONS.has(ext)) continue;
+
+              try {
+                const localStat = await fs.stat(itemLocalPath).catch(() => null);
+                const remoteMtimeMs = parseValidTimestamp(item.modified, true);
+
+                // Brand new file locally: download atomically
+                if (!localStat) {
+                  await downloadAtomic(yandexService, config.yandexToken, itemRemotePath, itemLocalPath);
+                  downloadedFilesCount++;
+                  continue;
+                }
+
+                // Skip strictly unchanged file (same size and same mtime within tolerance)
+                if (
+                  typeof item.size === 'number' &&
+                  localStat.size === item.size &&
+                  remoteMtimeMs > 0 &&
+                  Math.abs(localStat.mtimeMs - remoteMtimeMs) <= MTIME_TOLERANCE_MS
+                ) {
+                  continue;
+                }
+
+                const lowerName = item.name.toLowerCase();
+                if (lowerName === 'episode.json' || lowerName === 'project.json' || /^episode_\d+\.json$/.test(lowerName)) {
+                  const tempRemote = `${itemLocalPath}.${process.pid}.${Date.now()}.tmp`;
+                  try {
+                    await yandexService.downloadFile(config.yandexToken, itemRemotePath, tempRemote);
+                    const [localJsonRes, remoteJsonRes] = await Promise.all([
+                      readJsonSafe(itemLocalPath),
+                      readJsonSafe(tempRemote),
+                    ]);
+
+                    if (localJsonRes.ok && remoteJsonRes.ok && localJsonRes.data && remoteJsonRes.data) {
+                      const mergeRes = mergeEntityRecord(localJsonRes.data, remoteJsonRes.data);
+                      if (mergeRes.changed) {
+                        await writeFileAtomic(itemLocalPath, JSON.stringify(mergeRes.merged, null, 2));
+                        mergedJsonFilesCount++;
+                      } else {
+                        skippedLocalNewerCount++;
+                      }
+                    } else if (!localJsonRes.ok && remoteJsonRes.ok) {
+                      await fs.rename(tempRemote, itemLocalPath);
+                      downloadedFilesCount++;
+                    } else {
+                      skippedLocalNewerCount++;
+                    }
+                  } finally {
+                    await fs.unlink(tempRemote).catch(() => {});
+                  }
+                } else if (ext === '.json') {
+                  const tempRemote = `${itemLocalPath}.${process.pid}.${Date.now()}.tmp`;
+                  try {
+                    await yandexService.downloadFile(config.yandexToken, itemRemotePath, tempRemote);
+                    const [localJsonRes, remoteJsonRes] = await Promise.all([
+                      readJsonSafe(itemLocalPath),
+                      readJsonSafe(tempRemote),
+                    ]);
+                    if (remoteJsonRes.ok) {
+                      const freshness = compareFreshness({
+                        localJson: localJsonRes.ok ? localJsonRes.data : null,
+                        remoteJson: remoteJsonRes.data,
+                        localMtimeMs: localStat.mtimeMs,
+                        remoteMtimeMs,
+                      });
+                      if (!localJsonRes.ok || freshness === 'remote_newer') {
+                        await fs.rename(tempRemote, itemLocalPath);
+                        downloadedFilesCount++;
+                      } else {
+                        skippedLocalNewerCount++;
+                      }
+                    }
+                  } finally {
+                    await fs.unlink(tempRemote).catch(() => {});
+                  }
+                } else {
+                  // Subtitles/text/other files: NEVER overwrite a newer local file with an older remote file
+                  if (remoteMtimeMs > 0 && localStat.mtimeMs > remoteMtimeMs + MTIME_TOLERANCE_MS) {
+                    skippedLocalNewerCount++;
+                    continue;
+                  }
+                  if (remoteMtimeMs === 0 && typeof item.size === 'number' && localStat.size === item.size) {
+                    continue;
+                  }
+                  await downloadAtomic(yandexService, config.yandexToken, itemRemotePath, itemLocalPath);
+                  downloadedFilesCount++;
+                }
+              } catch (e) {
+                log.error(`Failed to safely pull ${item.name}:`, e.message);
+              }
+            }
+          }
+        }
+
+        await pullDirRecursive('disk:/AnimeDubManagerProjects', config.baseDir);
+        const totalUpdated = downloadedFilesCount + mergedJsonFilesCount;
+        results.push({
+          folder: 'projects',
+          status: totalUpdated > 0 ? 'pulled' : 'up_to_date',
+          count: totalUpdated,
+          downloaded: downloadedFilesCount,
+          mergedJson: mergedJsonFilesCount,
+          skippedLocalNewer: skippedLocalNewerCount,
+        });
+
+        // Reconcile newly pulled/merged episode.json/project.json back into DB safely
+        if (totalUpdated > 0) {
+          try {
+            const ProjectScanner = require('../lib/ProjectScanner.cjs');
+            await ProjectScanner.scanAndRecoverAllProjects(getData, saveData, dataPath, config.baseDir);
+          } catch (scanErr) {
+            log.warn('[SyncController] Post-pull scan warning:', scanErr.message);
+          }
+        }
+      } catch (e) {
+        log.error('Failed to pull projects:', e);
+        results.push({ folder: 'projects', status: 'failed: ' + e.message });
+      }
+    }
+
+    if (config.isFirstSync) {
+      const latestCfg = (await getData('config.json').catch(() => config)) || config;
+      await saveData('config.json', { ...latestCfg, isFirstSync: false });
+    }
+
+    return results;
+  }
+
+  return { doCloudPush, doCloudPull, pushDirSafe };
+}
+
 function registerSyncHandlers(getData, saveData, dataPath) {
+  const { ipcMain, app } = require('electron');
   async function getYandexService() {
     const config = await getData('config.json');
     const clientId = config?.yandexClientId || process.env.YANDEX_CLIENT_ID || 'ba2d620516e94f91b713e1afaa74283e';
@@ -50,288 +530,17 @@ function registerSyncHandlers(getData, saveData, dataPath) {
     };
   }));
 
-  const MEDIA_EXTENSIONS = new Set([
-    '.mp4', '.mkv', '.avi', '.mov', '.ts', '.webm',
-    '.m4a', '.wav', '.flac', '.mp3', '.ogg', '.aac', '.opus'
-  ]);
-
-  async function syncDir(yandexService, token, localDir, remoteDir, mode = 'push', deadlineTs = Date.now() + 45000) {
-    if (Date.now() > deadlineTs) return;
-    await yandexService.ensureFolder(token, remoteDir);
-    const items = await fs.readdir(localDir, { withFileTypes: true });
-
-    for (const item of items) {
-      if (Date.now() > deadlineTs) break;
-      const localPath = path.join(localDir, item.name);
-      const remotePath = `${remoteDir}/${item.name}`;
-
-      if (item.isDirectory()) {
-        await syncDir(yandexService, token, localPath, remotePath, mode, deadlineTs);
-      } else if (item.isFile()) {
-        const ext = path.extname(item.name).toLowerCase();
-        if (!MEDIA_EXTENSIONS.has(ext)) {
-          try {
-            if (mode === 'push') {
-              await yandexService.uploadFile(token, localPath, remotePath);
-            } else {
-              await yandexService.downloadFile(token, remotePath, localPath);
-            }
-          } catch (e) {
-            log.error(`Sync error for ${item.name}:`, e.message);
-          }
-        }
-      }
-    }
-  }
-
-  async function doCloudPush() {
-    const config = await getData('config.json');
-    if (!config?.yandexToken) throw new Error('Yandex Disk not connected');
-
-    const yandexService = await getYandexService();
-    const results = [];
-
-    // 1. Sync data JSONs (including deletion tombstones)
-    await yandexService.ensureFolder(config.yandexToken, 'disk:/AnimeDubManagerData');
-    const jsonFiles = ['deleted_projects.json', 'deleted_episodes.json', 'participants.json', 'projects.json', 'episodes.json', 'config.json'];
-    for (const file of jsonFiles) {
-      const localPath = path.join(dataPath, file);
-      const remotePath = `disk:/AnimeDubManagerData/${file}`;
-      try {
-        await fs.access(localPath);
-        await yandexService.uploadFile(config.yandexToken, localPath, remotePath);
-        results.push({ file, status: 'pushed' });
-      } catch (e) {
-        results.push({ file, status: 'skipped' });
-      }
-    }
-
-    // 2. Sync projects in baseDir
-    if (config.baseDir) {
-      try {
-        await syncDir(yandexService, config.yandexToken, config.baseDir, 'disk:/AnimeDubManagerProjects', 'push', Date.now() + 40000);
-        results.push({ folder: 'projects', status: 'pushed' });
-      } catch (e) {
-        log.error('Failed to sync projects:', e);
-        results.push({ folder: 'projects', status: 'failed: ' + e.message });
-      }
-    }
-
-    return results;
-  }
+  const { doCloudPush, doCloudPull } = createSyncOperations({
+    getData,
+    saveData,
+    dataPath,
+    getYandexService,
+  });
 
   app.doCloudPush = doCloudPush;
   ipcMain.handle('cloud-push', wrapIpcHandler(doCloudPush));
-
   ipcMain.handle('cloud-pull', wrapIpcHandler(async (event, options = {}) => {
-    const config = await getData('config.json');
-    if (!config?.yandexToken) throw new Error('Yandex Disk not connected');
-
-    const yandexService = await getYandexService();
-    const results = [];
-    const isLightweight = Boolean(options && options.lightweight && !config.isFirstSync);
-    const pullDeadline = Date.now() + (isLightweight ? 15000 : 45000);
-
-    // 1. Pull JSONs (tombstones first so deleted items are never resurrected)
-    const jsonFiles = ['deleted_projects.json', 'deleted_episodes.json', 'participants.json', 'projects.json', 'episodes.json', 'config.json'];
-    for (const file of jsonFiles) {
-      if (Date.now() > pullDeadline) break;
-      const localPath = path.join(dataPath, file);
-      const remotePath = `disk:/AnimeDubManagerData/${file}`;
-      const tempPath = localPath + '.tmp';
-      try {
-        const meta = await yandexService.getFileMeta(config.yandexToken, remotePath);
-        if (meta) {
-          await yandexService.downloadFile(config.yandexToken, remotePath, tempPath);
-          
-          try {
-            const remoteDataStr = await fs.readFile(tempPath, 'utf8');
-            const remoteData = JSON.parse(remoteDataStr);
-            
-            let localData;
-            let localDataStr = '';
-            try {
-              localDataStr = await fs.readFile(localPath, 'utf8');
-              localData = JSON.parse(localDataStr);
-            } catch(e) {
-              localData = (file === 'config.json') ? {} : [];
-            }
-            
-            if (file === 'config.json') {
-              const mergedConfig = { ...localData, ...remoteData };
-              const changed = JSON.stringify(localData) !== JSON.stringify(mergedConfig);
-              if (changed) {
-                await saveData(file, mergedConfig);
-              }
-              results.push({ file, status: changed ? 'pulled_and_merged' : 'up_to_date' });
-            } else {
-              const mergedList = Array.isArray(localData) ? [...localData] : [];
-              const folderList = Array.isArray(remoteData) ? remoteData : [];
-              let listChanged = false;
-              
-              const getTimestamp = (item) => {
-                if (!item) return 0;
-                if (item.updatedAt) {
-                  const t = new Date(item.updatedAt).getTime();
-                  if (!isNaN(t) && t > 0) return t;
-                }
-                if (item.createdAt) {
-                  const t = new Date(item.createdAt).getTime();
-                  if (!isNaN(t) && t > 0) return t;
-                }
-                if (item.deletedAt) {
-                  const t = new Date(item.deletedAt).getTime();
-                  if (!isNaN(t) && t > 0) return t;
-                }
-                return 0;
-              };
-
-              let deletedById = new Map();
-              let deletedEpByProjNum = new Map();
-              if (file === 'episodes.json' || file === 'projects.json') {
-                const tombFile = file === 'episodes.json' ? 'deleted_episodes.json' : 'deleted_projects.json';
-                const tombList = await getData(tombFile).catch(() => []);
-                if (Array.isArray(tombList)) {
-                  for (const t of tombList) {
-                    if (!t) continue;
-                    const delTs = t.deletedAt ? new Date(t.deletedAt).getTime() : 0;
-                    if (t.id) deletedById.set(t.id, Math.max(deletedById.get(t.id) || 0, delTs));
-                    if (file === 'episodes.json' && t.projectId && typeof t.number === 'number') {
-                      const key = `${t.projectId}::${t.number}`;
-                      deletedEpByProjNum.set(key, Math.max(deletedEpByProjNum.get(key) || 0, delTs));
-                    }
-                  }
-                }
-              }
-
-              const isItemTombstoned = (item) => {
-                if (!item) return false;
-                const itemTs = getTimestamp(item);
-                if (item.id && deletedById.has(item.id) && deletedById.get(item.id) >= itemTs) return true;
-                if (file === 'episodes.json' && item.projectId && typeof item.number === 'number') {
-                  const key = `${item.projectId}::${item.number}`;
-                  if (deletedEpByProjNum.has(key) && deletedEpByProjNum.get(key) >= itemTs) return true;
-                }
-                return false;
-              };
-
-              for (const folderItem of folderList) {
-                if (!folderItem || !folderItem.id) continue;
-                if (isItemTombstoned(folderItem)) continue;
-
-                const existingIndex = mergedList.findIndex((item) => item && item.id === folderItem.id);
-                if (existingIndex === -1) {
-                  mergedList.push(folderItem);
-                  listChanged = true;
-                } else {
-                  const localItem = mergedList[existingIndex];
-                  const localUpdate = getTimestamp(localItem);
-                  const folderUpdate = getTimestamp(folderItem);
-                  
-                  let mergedItem;
-                  if (folderUpdate > localUpdate) {
-                    mergedItem = { ...localItem, ...folderItem };
-                  } else if (localUpdate > folderUpdate) {
-                    mergedItem = { ...folderItem, ...localItem };
-                  } else {
-                    mergedItem = { ...localItem, ...folderItem };
-                    for (const key of Object.keys(localItem)) {
-                      if (Array.isArray(localItem[key]) && localItem[key].length > 0 && (!Array.isArray(folderItem[key]) || folderItem[key].length === 0)) {
-                        mergedItem[key] = localItem[key];
-                      } else if (localItem[key] && !folderItem[key]) {
-                        mergedItem[key] = localItem[key];
-                      }
-                    }
-                  }
-                  if (JSON.stringify(localItem) !== JSON.stringify(mergedItem)) {
-                    mergedList[existingIndex] = mergedItem;
-                    listChanged = true;
-                  }
-                }
-              }
-
-              if (file === 'episodes.json' || file === 'projects.json') {
-                const pruned = mergedList.filter((item) => !isItemTombstoned(item));
-                if (pruned.length !== mergedList.length) {
-                  mergedList.length = 0;
-                  mergedList.push(...pruned);
-                  listChanged = true;
-                }
-              }
-
-              if (listChanged) {
-                await saveData(file, mergedList);
-              }
-              results.push({ file, status: listChanged ? 'pulled_and_merged' : 'up_to_date' });
-            }
-          } catch(mergeErr) {
-            log.error(`Merge error for ${file}:`, mergeErr);
-            try {
-              const remoteData = JSON.parse(await fs.readFile(tempPath, 'utf8'));
-              await saveData(file, remoteData);
-              results.push({ file, status: 'pulled_overwritten' });
-            } catch (fallbackErr) {
-              results.push({ file, status: 'error: ' + mergeErr.message });
-            }
-          } finally {
-            await fs.unlink(tempPath).catch(()=>{});
-          }
-        }
-      } catch (e) {
-        results.push({ file, status: 'error: ' + e.message });
-      }
-    }
-
-    // 2. Pull Projects (skip deep recursive walk during lightweight auto-sync unless first sync)
-    if (!isLightweight && config.baseDir && Date.now() < pullDeadline) {
-      try {
-        await fs.mkdir(config.baseDir, { recursive: true });
-        let downloadedFilesCount = 0;
-        
-        async function pullDirRecursive(remotePath, localPath) {
-          if (Date.now() > pullDeadline) return;
-          const meta = await yandexService.getFileMeta(config.yandexToken, remotePath);
-          if (!meta || !meta._embedded || !meta._embedded.items) return;
-
-          for (const item of meta._embedded.items) {
-            if (Date.now() > pullDeadline) break;
-            const itemRemotePath = item.path;
-            const itemLocalPath = path.join(localPath, item.name);
-
-            if (item.type === 'dir') {
-              await fs.mkdir(itemLocalPath, { recursive: true });
-              await pullDirRecursive(itemRemotePath, itemLocalPath);
-            } else {
-              const ext = path.extname(item.name).toLowerCase();
-              if (!MEDIA_EXTENSIONS.has(ext)) {
-                try {
-                  const localStat = await fs.stat(itemLocalPath).catch(() => null);
-                  if (localStat && typeof item.size === 'number' && localStat.size === item.size) {
-                    continue;
-                  }
-                  await yandexService.downloadFile(config.yandexToken, itemRemotePath, itemLocalPath);
-                  downloadedFilesCount++;
-                } catch(e) {
-                  log.error(`Failed to download ${item.name}:`, e.message);
-                }
-              }
-            }
-          }
-        }
-
-        await pullDirRecursive('disk:/AnimeDubManagerProjects', config.baseDir);
-        results.push({ folder: 'projects', status: downloadedFilesCount > 0 ? 'pulled' : 'up_to_date', count: downloadedFilesCount });
-      } catch (e) {
-        log.error('Failed to pull projects:', e);
-        results.push({ folder: 'projects', status: 'failed: ' + e.message });
-      }
-    }
-
-    if (config.isFirstSync) {
-      await saveData('config.json', { ...config, isFirstSync: false });
-    }
-
-    return results;
+    return await doCloudPull(options);
   }));
 
   // New Handlers for Extended Yandex Disk API
@@ -411,4 +620,4 @@ function registerSyncHandlers(getData, saveData, dataPath) {
   }));
 }
 
-module.exports = { registerSyncHandlers };
+module.exports = { registerSyncHandlers, createSyncOperations };

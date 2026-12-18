@@ -272,6 +272,23 @@ export function handleProjectsAndMediaIpcMock(channel: string, args: any[]): { h
     return { handled: true, result: undefined };
   }
 
+  if (channel === 'scan-projects') {
+    return {
+      handled: true,
+      result: {
+        scannedDir: args[0]?.targetDir || '',
+        projectsDiscovered: 0,
+        projectsUpdated: 0,
+        episodesRestored: 0,
+        episodesUpdated: 0,
+        episodeJsonWritten: 0,
+        skippedTombstoned: 0,
+        statusChanges: [],
+        errors: [],
+      },
+    };
+  }
+
   const entityMatch = channel.match(/^(get|save|delete)-(project|episode|participant)s?$/);
   if (entityMatch) {
     const action = entityMatch[1];

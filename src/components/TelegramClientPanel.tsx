@@ -18,6 +18,7 @@ import {
   TelegramMTProtoStatus,
   TelegramMTProtoDialog,
   Episode,
+  Participant,
   Project
 } from '../types';
 import { TelegramTabType } from './telegram/types';
@@ -35,6 +36,7 @@ interface TelegramClientPanelProps {
   currentEpisode?: Episode | null;
   currentProject?: Project | null;
   allProjects?: Project[];
+  participants?: Participant[];
   onRefreshProjects?: () => void;
   onClose?: () => void;
 }
@@ -43,12 +45,14 @@ export const TelegramClientPanel: React.FC<TelegramClientPanelProps> = ({
   currentEpisode,
   currentProject,
   allProjects,
+  participants: externalParticipants,
   onRefreshProjects,
   onClose
 }) => {
   const [activeTab, setActiveTab] = useState<TelegramTabType>('tracks');
   const [status, setStatus] = useState<TelegramMTProtoStatus | null>(null);
   const [isLoadingStatus, setIsLoadingStatus] = useState<boolean>(true);
+  const [participants, setParticipants] = useState<Participant[]>(externalParticipants || []);
 
   // Dialogs
   const [dialogs, setDialogs] = useState<TelegramMTProtoDialog[]>([]);
@@ -61,6 +65,21 @@ export const TelegramClientPanel: React.FC<TelegramClientPanelProps> = ({
   );
 
   useEffect(() => {
+    if (externalParticipants && externalParticipants.length > 0) {
+      setParticipants(externalParticipants);
+      return;
+    }
+    ipcSafe
+      .invoke('get-participants')
+      .then((res) => {
+        if (Array.isArray(res)) {
+          setParticipants(res);
+        }
+      })
+      .catch(() => {});
+  }, [externalParticipants]);
+
+  useEffect(() => {
     if (currentProject?.id && currentProject.id !== selectedProjectId) {
       setSelectedProjectId(currentProject.id);
     } else if (!selectedProjectId && allProjects && allProjects.length > 0) {
@@ -71,16 +90,13 @@ export const TelegramClientPanel: React.FC<TelegramClientPanelProps> = ({
   const activeProject =
     (allProjects || []).find((p) => p.id === selectedProjectId) || currentProject || null;
 
-  // Project Chat Config Modal
   const [isProjectModalOpen, setIsProjectModalOpen] = useState<boolean>(false);
-  // Auth Modal (QR / Phone / Bot)
   const [isAuthModalOpen, setIsAuthModalOpen] = useState<boolean>(false);
 
   useEffect(() => {
     loadStatus();
 
     const handleAuthInvalidated = () => {
-      console.warn('Telegram auth session invalidated. Reloading status...');
       setStatus((prev) => {
         if (prev?.status === 'connected') {
           toast.error('Сессия Telegram устарела или завершена. Пожалуйста, выполните повторный вход.');
@@ -120,7 +136,7 @@ export const TelegramClientPanel: React.FC<TelegramClientPanelProps> = ({
   const loadDialogs = async () => {
     setIsLoadingDialogs(true);
     try {
-      const res = await ipcSafe.invoke('telegram-mtproto-get-dialogs', { limit: 80 });
+      const res = await ipcSafe.invoke('telegram-mtproto-get-dialogs', { limit: 100 });
       if (Array.isArray(res)) {
         setDialogs(res);
         if (res.length > 0 && !selectedChatId) {
@@ -143,6 +159,8 @@ export const TelegramClientPanel: React.FC<TelegramClientPanelProps> = ({
         );
         setDialogs([]);
         setIsAuthModalOpen(true);
+      } else {
+        toast.error(`Не удалось загрузить диалоги: ${errStr}`);
       }
     } finally {
       setIsLoadingDialogs(false);
@@ -151,9 +169,12 @@ export const TelegramClientPanel: React.FC<TelegramClientPanelProps> = ({
 
   const isConnected = status?.status === 'connected';
   const hasBot = Boolean(status?.botConnected || status?.botMe || status?.settings?.botToken);
+  const activeTransportLabel = status?.settings?.proxy?.enabled
+    ? `${status.settings.proxy.type.toUpperCase()}`
+    : (status?.transport || '').toUpperCase();
 
   return (
-    <div className="flex-1 flex flex-col h-full bg-neutral-950 text-white overflow-hidden select-none">
+    <div className="flex-1 flex flex-col h-full bg-neutral-950 text-white overflow-hidden select-none rounded-2xl border border-neutral-800/80">
       {/* Top Header & Tab Navigation Bar */}
       <div className="bg-neutral-900 border-b border-neutral-800 px-4 py-2.5 flex items-center justify-between gap-3 flex-wrap flex-shrink-0">
         <div className="flex items-center gap-3">
@@ -176,16 +197,16 @@ export const TelegramClientPanel: React.FC<TelegramClientPanelProps> = ({
                 }`}
                 title={
                   !isConnected
-                    ? 'Нажмите для входа в MTProto'
+                    ? 'Нажмите для входа в личный аккаунт MTProto'
                     : `Аккаунт: @${status?.me?.username || status?.me?.firstName || 'подключен'}`
                 }
               >
                 {isLoadingStatus && <RefreshCw className="w-2.5 h-2.5 animate-spin" />}
                 {isConnected
-                  ? `MTProto: @${status?.me?.username || status?.me?.firstName || 'Online'}`
+                  ? `@${status?.me?.username || status?.me?.firstName || 'Online'}${activeTransportLabel ? ` · ${activeTransportLabel}` : ''}`
                   : hasBot
-                  ? `Bot API: ${status?.botMe?.username ? `@${status.botMe.username}` : 'Online'}`
-                  : 'Авторизоваться в Telegram'}
+                  ? `Резерв: ${status?.botMe?.username ? `@${status.botMe.username}` : 'Bot API'}`
+                  : 'Войти в Telegram'}
               </button>
 
               {activeProject && (
@@ -311,7 +332,6 @@ export const TelegramClientPanel: React.FC<TelegramClientPanelProps> = ({
           </button>
         </div>
 
-        {/* Close button if modal/overlay mode */}
         {onClose && (
           <button
             onClick={onClose}
@@ -329,10 +349,10 @@ export const TelegramClientPanel: React.FC<TelegramClientPanelProps> = ({
           <div className="flex items-center gap-2">
             <span className="w-2 h-2 rounded-full bg-amber-400 animate-pulse" />
             <span>
-              Telegram MTProto не подключен.{' '}
+              Личный аккаунт MTProto не подключен.{' '}
               {hasBot
-                ? 'Отправка постов и анонсов работает через Bot API.'
-                : 'Войдите по QR-коду, номеру телефона или Bot Token для работы с чатами и каналами.'}
+                ? 'Отправка постов и медиафайлов работает через резервного бота.'
+                : 'Войдите в аккаунт или настройте прокси/WSS для подключения.'}
             </span>
           </div>
           <div className="flex items-center gap-2">
@@ -346,7 +366,7 @@ export const TelegramClientPanel: React.FC<TelegramClientPanelProps> = ({
               onClick={() => setActiveTab('settings')}
               className="px-2.5 py-1 bg-neutral-800 hover:bg-neutral-700 text-neutral-300 font-semibold rounded-lg text-xs transition cursor-pointer"
             >
-              Настройки
+              Сеть и настройки
             </button>
           </div>
         </div>
@@ -359,7 +379,9 @@ export const TelegramClientPanel: React.FC<TelegramClientPanelProps> = ({
             currentProject={activeProject}
             currentEpisode={currentEpisode}
             allProjects={allProjects}
+            participants={participants}
             dialogs={dialogs}
+            defaultChatId={status?.settings?.defaultChannelId || ''}
             isConnected={isConnected}
             onOpenAuth={() => setIsAuthModalOpen(true)}
             onRefreshProjects={onRefreshProjects}
@@ -386,6 +408,9 @@ export const TelegramClientPanel: React.FC<TelegramClientPanelProps> = ({
             defaultChannelId={status?.settings?.defaultChannelId || ''}
             headerTemplate={status?.settings?.headerTemplate || ''}
             footerTemplate={status?.settings?.footerTemplate || ''}
+            isConnected={isConnected}
+            hasBot={hasBot}
+            onOpenAuth={() => setIsAuthModalOpen(true)}
           />
         )}
 
@@ -394,8 +419,12 @@ export const TelegramClientPanel: React.FC<TelegramClientPanelProps> = ({
             currentProject={activeProject}
             currentEpisode={currentEpisode}
             allProjects={allProjects}
+            participants={participants}
             dialogs={dialogs}
             defaultChannelId={status?.settings?.defaultChannelId || ''}
+            isConnected={isConnected}
+            hasBot={hasBot}
+            onOpenAuth={() => setIsAuthModalOpen(true)}
           />
         )}
 
@@ -431,26 +460,32 @@ export const TelegramClientPanel: React.FC<TelegramClientPanelProps> = ({
         )}
       </div>
 
-      {/* Auth Modal (QR / Phone / Bot) */}
+      {/* Auth Modal (QR / Phone / StringSession / Bot) */}
       {isAuthModalOpen && (
         <div className="fixed inset-0 bg-black/80 backdrop-blur-sm z-50 flex items-center justify-center p-4">
-          <div className="bg-neutral-900 border border-neutral-800 rounded-3xl max-w-xl w-full max-h-[90vh] overflow-y-auto relative p-6 shadow-2xl">
+          <div className="bg-neutral-900 border border-neutral-800 rounded-3xl max-w-xl w-full max-h-[92vh] overflow-y-auto relative p-5 sm:p-6 shadow-2xl">
             <button
               onClick={() => setIsAuthModalOpen(false)}
               className="absolute right-4 top-4 p-2 text-neutral-400 hover:text-white rounded-full hover:bg-neutral-800 transition cursor-pointer"
             >
               <X className="w-5 h-5" />
             </button>
-            <div className="mb-3">
+            <div className="mb-3 pr-8">
               <h3 className="text-base font-bold text-white">Авторизация в Telegram</h3>
               <p className="text-xs text-neutral-400">
-                Сканируйте QR-код, войдите по номеру телефона или подключите студийного бота
+                Войдите в личный аккаунт куратора по QR-коду, номеру или StringSession — либо подключите резервного бота
               </p>
             </div>
             <TelegramAuthView
+              status={status?.status}
+              settings={status?.settings}
               onSuccess={async () => {
                 await loadStatus();
                 setIsAuthModalOpen(false);
+              }}
+              onOpenSettings={() => {
+                setIsAuthModalOpen(false);
+                setActiveTab('settings');
               }}
               savedPhone={status?.settings?.phoneNumber}
               savedApiId={status?.settings?.apiId ? String(status.settings.apiId) : ''}

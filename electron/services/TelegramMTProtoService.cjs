@@ -48,6 +48,7 @@ class TelegramMTProtoService {
     return {
       status: this.authEngine.status,
       me: this.authEngine.me,
+      transport: this.authEngine.activeTransport || publicSettings.transportMode,
       botConnected,
       botMe: this.configStore.settings.botMe || null,
       passwordHint: this.authEngine.passwordHint || this.authEngine.qrState.passwordHint || '',
@@ -74,7 +75,22 @@ class TelegramMTProtoService {
 
   async saveSettings(newSettings) {
     await this.init();
-    return await this.configStore.save(newSettings);
+    const prevProxy = JSON.stringify(this.configStore.settings.proxy || {});
+    const prevTransport = this.configStore.settings.transportMode;
+    const updated = await this.configStore.save(newSettings);
+    const nextProxy = JSON.stringify(this.configStore.settings.proxy || {});
+    const nextTransport = this.configStore.settings.transportMode;
+
+    // If transport or proxy changed and a session exists, reconnect with new network layer
+    if (
+      (prevProxy !== nextProxy || prevTransport !== nextTransport) &&
+      this.authEngine.status === 'connected' &&
+      this.configStore.settings.sessionString
+    ) {
+      this.configStore.addLog('info', 'Network', 'Параметры сети изменены — переподключаем MTProto...');
+      await this.authEngine.connectWithSavedSession();
+    }
+    return updated;
   }
 
   // Auth methods
@@ -134,6 +150,11 @@ class TelegramMTProtoService {
   async testConnection() {
     await this.init();
     return await this.authEngine.testConnection();
+  }
+
+  async testNetwork(overrides = {}) {
+    await this.init();
+    return await this.authEngine.testNetwork(overrides);
   }
 
   // Dialogs & Forum Topics

@@ -68,6 +68,19 @@ export default function SettingsPanel() {
   const [newServerPassword, setNewServerPassword] = useState('');
   const [securityBusy, setSecurityBusy] = useState(false);
 
+  const [isScanning, setIsScanning] = useState(false);
+  const [scanResult, setScanResult] = useState<{
+    scannedDir: string;
+    projectsDiscovered: number;
+    projectsUpdated: number;
+    episodesRestored: number;
+    episodesUpdated: number;
+    skippedTombstoned: number;
+    statusChanges: Array<{ projectTitle: string; episodeNumber: number | null; from: string; to: string }>;
+    errors: string[];
+  } | null>(null);
+  const [includeDeletedOnScan, setIncludeDeletedOnScan] = useState(false);
+
   const loadProjects = async () => {
     try {
       const prjs = await ipcSafe.invoke('get-projects');
@@ -161,16 +174,18 @@ export default function SettingsPanel() {
   };
 
   const handleSyncPull = async () => {
-    if (!confirm('Это действие перезапишет локальные данные и файлы проектов данными из облака. Продолжить?')) return;
     setIsSyncing(true);
     try {
       const res = await ipcSafe.invoke('cloud-pull');
-      if (res.success) {
-        alert('Данные и файлы проектов успешно загружены из облака! Приложение будет перезагружено.');
-        window.location.reload();
+      if (res) {
+        await loadProjects();
+        window.dispatchEvent(new CustomEvent('projects-data-updated'));
+        toast.success('Данные объединены с облаком с приоритетом самых свежих версий');
       } else {
-        alert('Ошибка при загрузке: ' + res.error);
+        toast.error('Не удалось загрузить данные с облака');
       }
+    } catch (e: any) {
+      toast.error('Ошибка при загрузке: ' + (e?.message || 'неизвестная ошибка'));
     } finally {
       setIsSyncing(false);
     }
@@ -184,6 +199,50 @@ export default function SettingsPanel() {
       }
     } catch (e: any) {
       if (e && e.message !== 'Selection canceled') console.error(e);
+    }
+  };
+
+  const runProjectRevalidation = async (targetDir?: string) => {
+    setIsScanning(true);
+    try {
+      const summary = await ipcSafe.invoke('scan-projects', {
+        targetDir,
+        ignoreTombstones: includeDeletedOnScan,
+      });
+      if (summary && !summary.busy) {
+        setScanResult(summary);
+        await loadProjects();
+        window.dispatchEvent(new CustomEvent('projects-data-updated'));
+        const totalRecovered =
+          (summary.projectsDiscovered || 0) +
+          (summary.projectsUpdated || 0) +
+          (summary.episodesRestored || 0) +
+          (summary.episodesUpdated || 0);
+        if (totalRecovered > 0) {
+          toast.success(`Восстановлено и обновлено записей: ${totalRecovered}`);
+        } else {
+          toast.success('Проверка завершена — все данные уже актуальны');
+        }
+      } else if (summary?.busy) {
+        toast.info('Сканирование уже выполняется, подождите немного');
+      }
+    } catch (e: any) {
+      toast.error('Ошибка при проверке папки: ' + (e?.message || 'неизвестная ошибка'));
+    } finally {
+      setIsScanning(false);
+    }
+  };
+
+  const handleScanCustomFolder = async () => {
+    try {
+      const res = await ipcSafe.invoke('select-folder');
+      if (res && res.path) {
+        await runProjectRevalidation(res.path);
+      }
+    } catch (e: any) {
+      if (e && e.message !== 'Selection canceled') {
+        toast.error('Не удалось выбрать папку');
+      }
     }
   };
 
@@ -295,6 +354,74 @@ export default function SettingsPanel() {
                 >
                   <Folder className="w-5 h-5" />
                 </button>
+              </div>
+              <div className="mt-3 p-4 rounded-lg bg-neutral-950 border border-neutral-800 space-y-3">
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <div>
+                    <div className="text-sm font-semibold text-white">Перевалидация и восстановление с диска</div>
+                    <p className="text-xs text-neutral-400 mt-0.5">
+                      Сверяет базу с файлами проектов и серий. При конфликтах всегда сохраняются более свежие данные.
+                    </p>
+                  </div>
+                </div>
+                <label className="flex items-center gap-2 text-xs text-neutral-400 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={includeDeletedOnScan}
+                    onChange={(e) => setIncludeDeletedOnScan(e.target.checked)}
+                    className="w-4 h-4 rounded border-neutral-700 bg-neutral-900 text-blue-500"
+                  />
+                  <span>Включая ранее удалённые проекты и серии, если они найдены на диске</span>
+                </label>
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    disabled={isScanning}
+                    onClick={() => void runProjectRevalidation(settings.baseDir || undefined)}
+                    className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-xs font-semibold text-white transition-colors"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${isScanning ? 'animate-spin' : ''}`} />
+                    <span>{isScanning ? 'Проверка...' : 'Пересканировать рабочую папку'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isScanning}
+                    onClick={() => void handleScanCustomFolder()}
+                    className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg bg-neutral-800 hover:bg-neutral-700 disabled:opacity-50 text-xs font-medium text-neutral-100 transition-colors"
+                  >
+                    <FolderOpen className="w-3.5 h-3.5 text-sky-400" />
+                    <span>Выбрать папку и восстановить</span>
+                  </button>
+                </div>
+                {scanResult && (
+                  <div className="pt-2 border-t border-neutral-800/80 text-xs text-neutral-300 space-y-1">
+                    <div className="flex flex-wrap gap-x-4 gap-y-1 tabular-nums">
+                      <span>Найдено проектов: <strong className="text-white">{scanResult.projectsDiscovered}</strong></span>
+                      <span>Обновлено проектов: <strong className="text-white">{scanResult.projectsUpdated}</strong></span>
+                      <span>Восстановлено серий: <strong className="text-emerald-400">{scanResult.episodesRestored}</strong></span>
+                      <span>Обновлено серий: <strong className="text-sky-400">{scanResult.episodesUpdated}</strong></span>
+                      {scanResult.skippedTombstoned > 0 && (
+                        <span className="text-neutral-400">Пропущено удалённых: {scanResult.skippedTombstoned}</span>
+                      )}
+                    </div>
+                    {scanResult.statusChanges.length > 0 && (
+                      <div className="text-[11px] text-neutral-400 pt-1">
+                        Обновлены статусы ({scanResult.statusChanges.length}):{' '}
+                        {scanResult.statusChanges.slice(0, 6).map((c) =>
+                          c.episodeNumber !== null
+                            ? `${c.projectTitle} #${c.episodeNumber}: ${c.from} → ${c.to}`
+                            : `${c.projectTitle}: ${c.from} → ${c.to}`
+                        ).join(', ')}
+                        {scanResult.statusChanges.length > 6 ? '…' : ''}
+                      </div>
+                    )}
+                    {scanResult.errors.length > 0 && (
+                      <div className="text-[11px] text-amber-400 pt-1">
+                        Часть папок не удалось прочитать ({scanResult.errors.length}).
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
             </div>
             

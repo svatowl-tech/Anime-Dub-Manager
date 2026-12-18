@@ -205,20 +205,22 @@ jobs:
               if (manifestAsset?.browser_download_url) {
                 manifest = await getJson(manifestAsset.browser_download_url);
               }
-              const hasCudaAssets = ['windows_x64', 'linux_x64'].every(tag => {
-                if (existingNames.has(`ai_env_cuda_${tag}.zip`)) return true;
-                if (!existingNames.has(`ai_env_cuda_${tag}.zip.part1`)) return false;
-                const listedParts = manifest?.cudaAssets?.[tag]?.parts;
+              const hasVariantAssets = (prefix, manifestMap) => ['windows_x64', 'linux_x64'].every(tag => {
+                if (existingNames.has(`${prefix}_${tag}.zip`)) return true;
+                if (!existingNames.has(`${prefix}_${tag}.zip.part1`)) return false;
+                const listedParts = manifestMap?.[tag]?.parts;
                 if (Array.isArray(listedParts) && listedParts.length > 0) {
                   return listedParts.every(p => existingNames.has(p.name));
                 }
                 return true;
               });
-              const hasAllAssets = hasBaseAssets && hasCudaAssets;
+              const hasCudaAssets = hasVariantAssets('ai_env_cuda', manifest?.cudaAssets);
+              const hasCudaPascalAssets = hasVariantAssets('ai_env_cuda_pascal', manifest?.cudaPascalAssets);
+              const hasAllAssets = hasBaseAssets && hasCudaAssets && hasCudaPascalAssets;
               if (hasAllAssets && manifest?.aiEnvDepsHash === hash) {
                 changed = false;
               }
-              console.log(`ai-env-runtime check: hasAllAssets=${hasAllAssets}, remoteHash=${manifest?.aiEnvDepsHash || 'none'}, localHash=${hash}`);
+              console.log(`ai-env-runtime check: hasAllAssets=${hasAllAssets}, hasCuda=${hasCudaAssets}, hasCudaPascal=${hasCudaPascalAssets}, remoteHash=${manifest?.aiEnvDepsHash || 'none'}, localHash=${hash}`);
             } else {
               console.log('Force rebuild of AI_env requested via workflow_dispatch.');
             }
@@ -290,6 +292,7 @@ jobs:
               out/ai_env_windows_x64.zip
               out/ai_env_windows_x64.zip.sha256
               out/ai_env_cuda_windows_x64.zip*
+              out/ai_env_cuda_pascal_windows_x64.zip*
               out/ai_env.zip
             artifact_name: AI_env-Windows-x64
           - name: macOS (Apple Silicon arm64)
@@ -313,6 +316,7 @@ jobs:
               out/ai_env_linux_x64.zip
               out/ai_env_linux_x64.zip.sha256
               out/ai_env_cuda_linux_x64.zip*
+              out/ai_env_cuda_pascal_linux_x64.zip*
             artifact_name: AI_env-Linux-x64
           - name: Linux (ARM64)
             os: ubuntu-24.04-arm
@@ -358,9 +362,18 @@ jobs:
           AENEAS_WITH_CEW: "False"
           ADM_AI_ENV_HASH: ${{ needs.prepare_release.outputs.ai_env_hash }}
 
-      - name: Build CUDA Addon Package (Windows & Linux x64)
+      - name: Build CUDA Addon Package (cu121 — Windows & Linux x64)
         if: matrix.platform.tag == 'windows_x64' || matrix.platform.tag == 'linux_x64'
-        run: python scripts/build-ai-env.py --tag ${{ matrix.platform.tag }} --cuda-addon
+        run: python scripts/build-ai-env.py --tag ${{ matrix.platform.tag }} --cuda-addon --cuda-variant cu121
+        env:
+          PYTHONIOENCODING: "utf-8"
+          PYTHONUTF8: "1"
+          AENEAS_WITH_CEW: "False"
+          ADM_AI_ENV_HASH: ${{ needs.prepare_release.outputs.ai_env_hash }}
+
+      - name: Build CUDA Pascal Addon Package (cu118 — P104-100 / sm_61 & Legacy Drivers)
+        if: matrix.platform.tag == 'windows_x64' || matrix.platform.tag == 'linux_x64'
+        run: python scripts/build-ai-env.py --tag ${{ matrix.platform.tag }} --cuda-addon --cuda-variant pascal
         env:
           PYTHONIOENCODING: "utf-8"
           PYTHONUTF8: "1"
@@ -375,7 +388,8 @@ jobs:
             const { computeFileSha256 } = require('./scripts/compute-ai-env-hash.cjs');
             const names = [
               'ai_env_${{ matrix.platform.tag }}.zip',
-              'ai_env_cuda_${{ matrix.platform.tag }}.zip'
+              'ai_env_cuda_${{ matrix.platform.tag }}.zip',
+              'ai_env_cuda_pascal_${{ matrix.platform.tag }}.zip'
             ];
             for (const name of names) {
               const zipPath = path.join('out', name);
@@ -482,6 +496,54 @@ jobs:
             const tags = ['windows_x64', 'macos_arm64', 'macos_x64', 'linux_x64', 'linux_arm64'];
             const map = {};
             const cudaMap = {};
+            const cudaPascalMap = {};
+
+            const resolveVariantEntry = async (prefix, tag, extraMeta = {}) => {
+              let sha256 = null;
+              const shaAsset = assets.find(a => a.name === `${prefix}_${tag}.zip.sha256`);
+              if (shaAsset?.browser_download_url) {
+                try {
+                  const shaText = await getRaw(shaAsset.browser_download_url);
+                  sha256 = shaText.trim().split(/\s+/)[0].toLowerCase();
+                } catch {}
+              }
+
+              const singleAsset = assets.find(a => a.name === `${prefix}_${tag}.zip`);
+              const partRegex = new RegExp(`^${prefix}_${tag}\\.zip\\.part(\\d+)$`);
+              const partAssets = assets
+                .filter(a => partRegex.test(a.name))
+                .sort((a, b) => {
+                  const na = parseInt(a.name.match(partRegex)[1], 10);
+                  const nb = parseInt(b.name.match(partRegex)[1], 10);
+                  return na - nb;
+                });
+
+              if (singleAsset) {
+                return {
+                  url: singleAsset.browser_download_url,
+                  size: singleAsset.size,
+                  sha256,
+                  multipart: false,
+                  ...extraMeta,
+                };
+              }
+              if (partAssets.length > 0) {
+                return {
+                  url: partAssets[0].browser_download_url,
+                  size: partAssets.reduce((sum, p) => sum + (p.size || 0), 0),
+                  sha256,
+                  multipart: true,
+                  parts: partAssets.map(p => ({
+                    name: p.name,
+                    url: p.browser_download_url,
+                    size: p.size,
+                  })),
+                  ...extraMeta,
+                };
+              }
+              return null;
+            };
+
             for (const tag of tags) {
               const zipAsset = assets.find(a => a.name === `ai_env_${tag}.zip`);
               if (zipAsset) {
@@ -500,57 +562,37 @@ jobs:
                 };
               }
 
-              let cudaSha256 = null;
-              const cudaShaAsset = assets.find(a => a.name === `ai_env_cuda_${tag}.zip.sha256`);
-              if (cudaShaAsset?.browser_download_url) {
-                try {
-                  const shaText = await getRaw(cudaShaAsset.browser_download_url);
-                  cudaSha256 = shaText.trim().split(/\s+/)[0].toLowerCase();
-                } catch {}
-              }
+              const cudaEntry = await resolveVariantEntry('ai_env_cuda', tag, {
+                cudaVariant: 'default',
+                cudaVersion: '12.1',
+                wheelTag: 'cu121',
+              });
+              if (cudaEntry) cudaMap[tag] = cudaEntry;
 
-              const cudaAsset = assets.find(a => a.name === `ai_env_cuda_${tag}.zip`);
-              const partRegex = new RegExp(`^ai_env_cuda_${tag}\\.zip\\.part(\\d+)$`);
-              const partAssets = assets
-                .filter(a => partRegex.test(a.name))
-                .sort((a, b) => {
-                  const na = parseInt(a.name.match(partRegex)[1], 10);
-                  const nb = parseInt(b.name.match(partRegex)[1], 10);
-                  return na - nb;
-                });
-
-              if (cudaAsset) {
-                cudaMap[tag] = {
-                  url: cudaAsset.browser_download_url,
-                  size: cudaAsset.size,
-                  sha256: cudaSha256,
-                  multipart: false,
-                };
-              } else if (partAssets.length > 0) {
-                cudaMap[tag] = {
-                  url: partAssets[0].browser_download_url,
-                  size: partAssets.reduce((sum, p) => sum + (p.size || 0), 0),
-                  sha256: cudaSha256,
-                  multipart: true,
-                  parts: partAssets.map(p => ({
-                    name: p.name,
-                    url: p.browser_download_url,
-                    size: p.size,
-                  })),
-                };
-              }
+              const pascalEntry = await resolveVariantEntry('ai_env_cuda_pascal', tag, {
+                cudaVariant: 'pascal',
+                cudaVersion: '11.8',
+                wheelTag: 'cu118',
+                pascalCompatible: true,
+              });
+              if (pascalEntry) cudaPascalMap[tag] = pascalEntry;
             }
 
             const manifest = {
-              schemaVersion: 1,
+              schemaVersion: 2,
               releaseTag: 'ai-env-runtime',
               aiEnvDepsHash: hash,
               builtAt: new Date().toISOString(),
               assets: map,
               cudaAssets: cudaMap,
+              cudaPascalAssets: cudaPascalMap,
+              cudaVariants: {
+                default: cudaMap,
+                pascal: cudaPascalMap,
+              },
             };
             fs.writeFileSync('out/ai_env_manifest.json', JSON.stringify(manifest, null, 2) + '\n', 'utf8');
-            console.log('Generated new ai_env_manifest.json:', Object.keys(map), 'CUDA addons:', Object.keys(cudaMap));
+            console.log('Generated new ai_env_manifest.json:', Object.keys(map), 'CUDA addons:', Object.keys(cudaMap), 'Pascal CUDA addons:', Object.keys(cudaPascalMap));
           })();
           NODE
 

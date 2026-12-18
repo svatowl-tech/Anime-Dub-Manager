@@ -1,22 +1,20 @@
-import React, { useState } from 'react';
-import { 
-  Send, 
-  Paperclip, 
-  Calendar, 
-  Pin, 
-  BellOff, 
-  Sparkles, 
-  Copy, 
-  Layers, 
-  RefreshCw, 
-  FileText, 
-  Image as ImageIcon,
-  CheckCircle2,
-  X
+import React, { useState, useEffect } from 'react';
+import {
+  Send,
+  Paperclip,
+  Calendar,
+  Pin,
+  BellOff,
+  Sparkles,
+  RefreshCw,
+  FileText,
+  X,
+  Hash
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { ipcSafe } from '../../lib/ipcSafe';
 import { Episode, Project, ProjectLinks, TelegramMTProtoDialog } from '../../types';
+import { TelegramForumTopic } from './types';
 
 interface TelegramComposerTabProps {
   currentProject?: Project | null;
@@ -25,6 +23,9 @@ interface TelegramComposerTabProps {
   defaultChannelId: string;
   headerTemplate: string;
   footerTemplate: string;
+  isConnected?: boolean;
+  hasBot?: boolean;
+  onOpenAuth?: () => void;
 }
 
 export const TelegramComposerTab: React.FC<TelegramComposerTabProps> = ({
@@ -33,7 +34,10 @@ export const TelegramComposerTab: React.FC<TelegramComposerTabProps> = ({
   dialogs,
   defaultChannelId,
   headerTemplate,
-  footerTemplate
+  footerTemplate,
+  isConnected = false,
+  hasBot = false,
+  onOpenAuth
 }) => {
   const getParsedLinks = (): ProjectLinks => {
     if (!currentProject?.links) return {};
@@ -45,10 +49,14 @@ export const TelegramComposerTab: React.FC<TelegramComposerTabProps> = ({
     }
   };
 
-  const projectLinks = getParsedLinks();
-  const [targetPeer, setTargetPeer] = useState<string>(
-    projectLinks.tg || defaultChannelId || ''
-  );
+  const resolveDefaultPeer = () => {
+    const links = getParsedLinks();
+    return currentProject?.tgReleaseChannelId || links.tg || defaultChannelId || '';
+  };
+
+  const [targetPeer, setTargetPeer] = useState<string>(resolveDefaultPeer());
+  const [topics, setTopics] = useState<TelegramForumTopic[]>([]);
+  const [selectedTopicId, setSelectedTopicId] = useState<string>('');
   const [postText, setPostText] = useState<string>('');
   const [mediaPath, setMediaPath] = useState<string>('');
   const [isSilent, setIsSilent] = useState<boolean>(false);
@@ -57,24 +65,60 @@ export const TelegramComposerTab: React.FC<TelegramComposerTabProps> = ({
   const [scheduleDate, setScheduleDate] = useState<string>('');
   const [isSending, setIsSending] = useState<boolean>(false);
 
+  // Sync target channel when switching project or default channel
+  useEffect(() => {
+    const nextPeer = resolveDefaultPeer();
+    if (nextPeer) {
+      setTargetPeer(nextPeer);
+    }
+  }, [currentProject?.id, currentProject?.tgReleaseChannelId, defaultChannelId]);
+
+  // Load Forum Topics when targetPeer changes
+  useEffect(() => {
+    const peer = targetPeer.trim();
+    if (!peer || !isConnected) {
+      setTopics([]);
+      setSelectedTopicId('');
+      return;
+    }
+
+    let cancelled = false;
+    ipcSafe
+      .invoke('telegram-mtproto-get-forum-topics', { chatId: peer, limit: 100 })
+      .then((res) => {
+        if (!cancelled && res && Array.isArray(res.topics)) {
+          setTopics(res.topics);
+          setSelectedTopicId('');
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setTopics([]);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [targetPeer, isConnected]);
+
   const generateTemplate = () => {
+    const projectLinks = getParsedLinks();
     const titleRu = currentProject?.title || 'Название тайтла';
     const titleEn = currentProject?.originalTitle || '';
     const epNum = currentEpisode?.number ? String(currentEpisode.number) : '1';
     const siteLink = projectLinks.anime365 || 'https://smotret-anime.com';
-    const tgGroup = projectLinks.tgGroup || '@akane_chat';
+    const tgGroup = projectLinks.tgGroup || '';
 
     const header = (headerTemplate || '✨ <b>{title_ru}</b> [{episode_number} СЕРИЯ]')
       .replace('{title_ru}', titleRu)
       .replace('{episode_number}', epNum)
-      .replace('{title_en}', titleEn);
+      .replace('{title_en}', titleEn)
+      .replace('{title_orig}', titleEn);
 
     const footer = (footerTemplate || '📌 Смотреть: {site_link}\n💬 Обсуждение: {tg_group}')
       .replace('{site_link}', siteLink)
       .replace('{tg_group}', tgGroup);
 
     const body = `🎬 <b>Вышла новая ${epNum}-я серия!</b>\n\n📺 <b>Качество:</b> 1080p Full HD\n\n${footer}`;
-
     setPostText(`${header}\n\n${body}`);
     toast.success('Шаблон анонса сгенерирован');
   };
@@ -82,27 +126,40 @@ export const TelegramComposerTab: React.FC<TelegramComposerTabProps> = ({
   const handleSelectMedia = async () => {
     try {
       const res = await ipcSafe.invoke('select-file', {
-        title: 'Выберите изображение или видео для поста',
-        filters: [{ name: 'Медиа', extensions: ['jpg', 'jpeg', 'png', 'webp', 'mp4', 'mkv', 'mp3'] }]
+        title: 'Выберите изображение, аудио или видео для поста',
+        filters: [
+          {
+            name: 'Медиа',
+            extensions: ['jpg', 'jpeg', 'png', 'webp', 'mp4', 'mkv', 'mp3', 'wav', 'flac', 'ogg']
+          }
+        ]
       });
-      if (res && typeof res === 'string') {
-        setMediaPath(res);
-      } else if (res && res.filePath) {
-        setMediaPath(res.filePath);
+      if (res?.canceled) return;
+      const picked =
+        typeof res === 'string'
+          ? res
+          : res?.path || res?.filePath || res?.filePaths?.[0] || '';
+      if (picked) {
+        setMediaPath(picked);
       }
     } catch (e) {
-      console.warn('File selection fallback:', e);
+      console.warn('File selection canceled:', e);
     }
   };
 
   const handleSendPost = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!isConnected && !hasBot) {
+      toast.error('Подключение к Telegram отсутствует. Войдите в аккаунт или подключите бота.');
+      onOpenAuth?.();
+      return;
+    }
     if (!targetPeer.trim()) {
       toast.error('Укажите целевой канал (@channel_name или -100...)');
       return;
     }
-    if (!postText.trim()) {
-      toast.error('Введите текст публикации');
+    if (!postText.trim() && !mediaPath.trim()) {
+      toast.error('Введите текст публикации или прикрепите файл');
       return;
     }
 
@@ -110,6 +167,7 @@ export const TelegramComposerTab: React.FC<TelegramComposerTabProps> = ({
     try {
       const res = await ipcSafe.invoke('telegram-mtproto-send-post', {
         targetPeer: targetPeer.trim(),
+        topicId: selectedTopicId ? Number(selectedTopicId) : undefined,
         text: postText.trim(),
         mediaPath: mediaPath.trim() || undefined,
         silent: isSilent,
@@ -119,7 +177,15 @@ export const TelegramComposerTab: React.FC<TelegramComposerTabProps> = ({
       });
 
       if (res && res.success) {
-        toast.success(isScheduled ? 'Пост успешно запланирован!' : 'Пост успешно опубликован в канале!');
+        const channelNote =
+          res.via === 'bot'
+            ? res.fallbackFrom === 'mtproto'
+              ? ' (отправлено через резервного бота)'
+              : ' (через Bot API)'
+            : ' (через личный аккаунт)';
+        toast.success(
+          (isScheduled ? 'Пост успешно запланирован!' : 'Пост опубликован!') + channelNote
+        );
         if (!isScheduled) {
           setPostText('');
           setMediaPath('');
@@ -137,7 +203,6 @@ export const TelegramComposerTab: React.FC<TelegramComposerTabProps> = ({
   return (
     <div className="flex-1 overflow-y-auto p-4 sm:p-6 bg-neutral-950">
       <div className="max-w-4xl mx-auto space-y-6">
-        {/* Header & Quick Action */}
         <div className="bg-neutral-900 border border-neutral-800 rounded-2xl p-5 shadow-lg flex items-center justify-between gap-4 flex-wrap">
           <div>
             <h2 className="text-base font-bold text-white flex items-center gap-2">
@@ -145,7 +210,7 @@ export const TelegramComposerTab: React.FC<TelegramComposerTabProps> = ({
               Конструктор и публикация релизных постов
             </h2>
             <p className="text-xs text-neutral-400 mt-1">
-              Форматирование HTML, медиа-файлы, отложенный постинг и авто-закрепление в Telegram каналах
+              HTML-разметка, фото/видео/аудио (работают и через резервного бота), темы форума и отложенный постинг
             </p>
           </div>
 
@@ -159,29 +224,28 @@ export const TelegramComposerTab: React.FC<TelegramComposerTabProps> = ({
           </button>
         </div>
 
-        {/* Composer Form */}
         <form onSubmit={handleSendPost} className="space-y-4">
-          {/* Target Peer Selector */}
           <div className="bg-neutral-900 border border-neutral-800 rounded-2xl p-5 space-y-3">
             <label className="block text-xs font-semibold text-neutral-300">
-              Целевой канал / Чат назначения
+              Целевой канал / Чат назначения и тема форума
             </label>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
               <input
                 type="text"
                 value={targetPeer}
                 onChange={(e) => setTargetPeer(e.target.value)}
-                placeholder="@my_anime_channel или ID"
+                placeholder="@my_anime_channel или -100..."
                 required
-                className="flex-1 bg-neutral-950 border border-neutral-800 rounded-xl px-3.5 py-2.5 text-sm text-white font-mono focus:border-sky-500 focus:ring-1 focus:ring-sky-500 outline-none transition"
+                className="flex-1 bg-neutral-950 border border-neutral-800 rounded-xl px-3.5 py-2.5 text-sm text-white font-mono focus:border-sky-500 outline-none transition"
               />
 
               {dialogs.length > 0 && (
                 <select
+                  value=""
                   onChange={(e) => {
                     if (e.target.value) setTargetPeer(e.target.value);
                   }}
-                  className="bg-neutral-950 border border-neutral-800 rounded-xl px-3 py-2.5 text-xs text-neutral-300 outline-none focus:border-sky-500 transition cursor-pointer max-w-[200px]"
+                  className="bg-neutral-950 border border-neutral-800 rounded-xl px-3 py-2.5 text-xs text-neutral-300 outline-none focus:border-sky-500 transition cursor-pointer max-w-[220px]"
                 >
                   <option value="">Выбрать из моих каналов...</option>
                   {dialogs.map((d) => (
@@ -191,35 +255,51 @@ export const TelegramComposerTab: React.FC<TelegramComposerTabProps> = ({
                   ))}
                 </select>
               )}
+
+              {topics.length > 0 && (
+                <div className="flex items-center gap-1.5">
+                  <Hash className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                  <select
+                    value={selectedTopicId}
+                    onChange={(e) => setSelectedTopicId(e.target.value)}
+                    className="bg-neutral-950 border border-neutral-800 rounded-xl px-3 py-2.5 text-xs text-amber-300 outline-none focus:border-amber-500"
+                  >
+                    <option value="">Основная лента</option>
+                    {topics.map((t) => (
+                      <option key={t.id} value={String(t.id)}>
+                        # {t.title}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
             </div>
           </div>
 
-          {/* Text Editor */}
           <div className="bg-neutral-900 border border-neutral-800 rounded-2xl p-5 space-y-3">
-            <div className="flex items-center justify-between">
+            <div className="flex items-center justify-between flex-wrap gap-2">
               <label className="block text-xs font-semibold text-neutral-300">
-                Текст публикации (поддерживаются теги &lt;b&gt;, &lt;i&gt;, &lt;code&gt;, &lt;a href="..."&gt;)
+                Текст публикации (теги &lt;b&gt;, &lt;i&gt;, &lt;code&gt;, &lt;a href="..."&gt;)
               </label>
-              
-              {/* Quick HTML Formatting Badges */}
+
               <div className="flex items-center gap-1">
                 <button
                   type="button"
-                  onClick={() => setPostText(prev => `${prev}<b>Жирный текст</b>`)}
+                  onClick={() => setPostText((prev) => `${prev}<b>Жирный текст</b>`)}
                   className="px-2 py-0.5 bg-neutral-800 hover:bg-neutral-700 text-[11px] font-bold text-neutral-300 rounded cursor-pointer"
                 >
                   B
                 </button>
                 <button
                   type="button"
-                  onClick={() => setPostText(prev => `${prev}<i>Курсив</i>`)}
+                  onClick={() => setPostText((prev) => `${prev}<i>Курсив</i>`)}
                   className="px-2 py-0.5 bg-neutral-800 hover:bg-neutral-700 text-[11px] italic text-neutral-300 rounded cursor-pointer"
                 >
                   I
                 </button>
                 <button
                   type="button"
-                  onClick={() => setPostText(prev => `${prev}<code>Код</code>`)}
+                  onClick={() => setPostText((prev) => `${prev}<code>Код</code>`)}
                   className="px-2 py-0.5 bg-neutral-800 hover:bg-neutral-700 text-[11px] font-mono text-neutral-300 rounded cursor-pointer"
                 >
                   Code
@@ -232,12 +312,10 @@ export const TelegramComposerTab: React.FC<TelegramComposerTabProps> = ({
               onChange={(e) => setPostText(e.target.value)}
               rows={8}
               placeholder="Введите текст публикации..."
-              required
-              className="w-full bg-neutral-950 border border-neutral-800 rounded-xl p-3.5 text-sm text-white font-mono focus:border-sky-500 focus:ring-1 focus:ring-sky-500 outline-none transition resize-y"
+              className="w-full bg-neutral-950 border border-neutral-800 rounded-xl p-3.5 text-sm text-white font-mono focus:border-sky-500 outline-none transition resize-y"
             />
           </div>
 
-          {/* Media & Options Bar */}
           <div className="bg-neutral-900 border border-neutral-800 rounded-2xl p-5 space-y-4">
             <div>
               <label className="block text-xs font-semibold text-neutral-300 mb-2">
@@ -271,7 +349,6 @@ export const TelegramComposerTab: React.FC<TelegramComposerTabProps> = ({
               </div>
             </div>
 
-            {/* Toggles */}
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-2 border-t border-neutral-800">
               <label className="flex items-center gap-2 bg-neutral-950 p-2.5 rounded-xl border border-neutral-800/80 cursor-pointer hover:border-neutral-700 transition">
                 <input
@@ -310,7 +387,7 @@ export const TelegramComposerTab: React.FC<TelegramComposerTabProps> = ({
             {isScheduled && (
               <div className="pt-2">
                 <label className="block text-xs font-semibold text-emerald-400 mb-1.5">
-                  Дата и время публикации в Telegram
+                  Дата и время публикации (доступно через личный аккаунт MTProto)
                 </label>
                 <input
                   type="datetime-local"
@@ -323,7 +400,6 @@ export const TelegramComposerTab: React.FC<TelegramComposerTabProps> = ({
             )}
           </div>
 
-          {/* Submit Button */}
           <button
             type="submit"
             disabled={isSending}

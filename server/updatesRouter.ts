@@ -48,5 +48,21 @@ export function createUpdatesRouter(options: {
     }
   });
 
+  router.post('/install-cuda', async (req, res) => {
+    try {
+      const rawVariant = String(req.body?.variant || 'auto').toLowerCase();
+      const variant: 'auto' | 'pascal' | 'default' =
+        rawVariant === 'pascal' || rawVariant === 'cu118'
+          ? 'pascal'
+          : rawVariant === 'default' || rawVariant === 'cu121'
+          ? 'default'
+          : 'auto';
+      const result = await updateService.installCudaAddon({ variant });
+      res.json({ success: true, data: result });
+    } catch (err: any) {
+      res.status(400).json({ success: false, error: err?.message || String(err) });
+    }
+  });
+
   return router;
 }
