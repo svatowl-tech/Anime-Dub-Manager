@@ -193,10 +193,13 @@ describe('telegramNetwork', () => {
     let receivedTarget = '';
     const proxyServer = net.createServer((clientSock) => {
       let buf = Buffer.alloc(0);
+      let tunneled = false;
       clientSock.on('data', (chunk) => {
+        if (tunneled) return;
         buf = Buffer.concat([buf, chunk]);
         const idx = buf.indexOf('\r\n\r\n');
         if (idx === -1) return;
+        tunneled = true;
         const header = buf.slice(0, idx).toString('ascii');
         const firstLine = header.split('\r\n')[0];
         receivedTarget = firstLine.split(' ')[1];
