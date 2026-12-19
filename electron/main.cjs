@@ -613,7 +613,16 @@ app.whenReady().then(async () => {
     });
 
     taskQueue.on('task-completed', async (data) => {
-      if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('task-completed', data);
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('task-completed', data);
+        if (
+          data.task &&
+          (data.task.type === 'export-dabber-files' || data.task.type === 'export-sound-engineer-files') &&
+          data.result?.episode
+        ) {
+          mainWindow.webContents.send('episode-updated', data.result.episode);
+        }
+      }
 
       // Auto-update episode rawPath when MKV transcoding finishes
       if (data.task && data.task.type === 'transcode-video' && data.task.metadata && data.task.metadata.episodeId) {
@@ -668,9 +677,9 @@ app.whenReady().then(async () => {
     registerProjectHandlers(getData, saveData, getMainWindow);
     registerEpisodeHandlers(getData, saveData);
     registerMediaHandlers(getData, getMainWindow, taskQueue, saveData);
-    registerExportHandlers(getData, getMainWindow, taskQueue);
+    registerExportHandlers(getData, getMainWindow, saveData);
     registerSubtitleHandlers(getData, saveData);
-    registerSystemHandlers(getData, saveData, getMainWindow, taskQueue);
+    registerSystemHandlers(getData, saveData, getMainWindow, taskQueue, dataManager);
     registerApiHandlers(getData, saveData, getMainWindow, taskQueue);
     registerSyncHandlers(getData, saveData, app.getPath('userData'));
     registerYoutubeHandlers(getData, getMainWindow, taskQueue);
@@ -804,7 +813,27 @@ app.on('before-quit', async (event) => {
   app.isSyncingBeforeQuit = true;
   isQuitting = true;
 
-  log.info('Application quitting, syncing data to cloud and cleaning processes...');
+  log.info('Application quitting, creating pre-shutdown snapshot, syncing data to cloud, and cleaning processes...');
+  try {
+    if (dataManager) {
+      const ShutdownSnapshotService = require('./services/ShutdownSnapshotService.cjs');
+      const cfg = await dataManager.getData('config.json').catch(() => ({}));
+      await Promise.race([
+        ShutdownSnapshotService.createSnapshot({
+          dataManager,
+          getData,
+          userDataPath: app.getPath('userData'),
+          baseDir: cfg?.baseDir || dataManager.baseDir || null,
+          trigger: 'shutdown',
+        }),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('Shutdown snapshot timeout')), 4000))
+      ]);
+      log.info('Pre-shutdown snapshot created successfully.');
+    }
+  } catch (snapErr) {
+    log.error('Pre-shutdown snapshot failed or timed out:', snapErr);
+  }
+
   try {
     if (app.doCloudPush) {
       await Promise.race([

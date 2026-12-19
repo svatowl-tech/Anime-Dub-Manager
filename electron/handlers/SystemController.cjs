@@ -8,8 +8,63 @@ const AdmZip = require('adm-zip');
 const { wrapIpcHandler } = require('../lib/IpcWrapper.cjs');
 const { setCustomFfmpegPath, getActiveProcesses, silenceAudioIntervals, transferAudioPhrase } = require('../services/ffmpegService.cjs');
 
-function registerSystemHandlers(getData, saveData, mainWindow, taskQueue) {
+const ShutdownSnapshotService = require('../services/ShutdownSnapshotService.cjs');
+
+function registerSystemHandlers(getData, saveData, mainWindow, taskQueue, dataManager = null) {
   const getWin = () => (typeof mainWindow === 'function' ? mainWindow() : mainWindow) || BrowserWindow.getFocusedWindow() || BrowserWindow.getAllWindows()[0];
+
+  ipcMain.handle('snapshots-list', wrapIpcHandler(async () => {
+    const userDataPath = app.getPath('userData');
+    const config = (await getData('config.json').catch(() => ({}))) || {};
+    return await ShutdownSnapshotService.listSnapshots({
+      userDataPath,
+      baseDir: config.baseDir || null,
+      getData,
+    });
+  }));
+
+  ipcMain.handle('snapshots-create', wrapIpcHandler(async (event, options = {}) => {
+    const userDataPath = app.getPath('userData');
+    const config = (await getData('config.json').catch(() => ({}))) || {};
+    return await ShutdownSnapshotService.createSnapshot({
+      dataManager,
+      getData,
+      userDataPath,
+      baseDir: config.baseDir || null,
+      trigger: options?.trigger || 'manual',
+    });
+  }));
+
+  ipcMain.handle('snapshots-check-startup', wrapIpcHandler(async () => {
+    const userDataPath = app.getPath('userData');
+    const config = (await getData('config.json').catch(() => ({}))) || {};
+    return await ShutdownSnapshotService.checkStartupAnomalies({
+      getData,
+      userDataPath,
+      baseDir: config.baseDir || null,
+    });
+  }));
+
+  ipcMain.handle('snapshots-dismiss-alert', wrapIpcHandler(async (event, payload = {}) => {
+    const userDataPath = app.getPath('userData');
+    return await ShutdownSnapshotService.dismissAnomalyAlert({
+      userDataPath,
+      snapshotId: payload?.snapshotId,
+    });
+  }));
+
+  ipcMain.handle('snapshots-restore', wrapIpcHandler(async (event, payload = {}) => {
+    const userDataPath = app.getPath('userData');
+    const config = (await getData('config.json').catch(() => ({}))) || {};
+    return await ShutdownSnapshotService.restoreSnapshot({
+      snapshotId: payload?.snapshotId,
+      dataManager,
+      getData,
+      saveData,
+      userDataPath,
+      baseDir: config.baseDir || null,
+    });
+  }));
 
   ipcMain.handle('clipboard-write-text', wrapIpcHandler(async (event, text) => {
     try {
@@ -98,7 +153,18 @@ function registerSystemHandlers(getData, saveData, mainWindow, taskQueue) {
     log.info(`Creating backup ZIP at: ${result.filePath}`);
     const zip = new AdmZip();
     const dataDir = app.getPath('userData');
-    const jsonFiles = ['participants.json', 'projects.json', 'episodes.json', 'config.json'];
+    const jsonFiles = ShutdownSnapshotService.SNAPSHOT_FILES || [
+      'participants.json',
+      'project_states.json',
+      'project_aliases.json',
+      'project_templates.json',
+      'project_links.json',
+      'projects.json',
+      'episodes.json',
+      'deleted_projects.json',
+      'deleted_episodes.json',
+      'config.json',
+    ];
     
     for (const file of jsonFiles) {
       try {

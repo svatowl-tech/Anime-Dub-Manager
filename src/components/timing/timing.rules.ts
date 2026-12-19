@@ -37,6 +37,7 @@ export interface TimingSyncQualitySummary {
   accuracyPercent: number;
   timeFitCount: number;
   largeShiftCount: number;
+  edgeCutoffCount: number;
   questionableItems: QuestionableTimingClipItem[];
 }
 
@@ -53,6 +54,7 @@ export function computeTimingSyncQualitySummary(
   let accurateCount = 0;
   let timeFitCount = 0;
   let largeShiftCount = 0;
+  let edgeCutoffCount = 0;
   const questionableItems: QuestionableTimingClipItem[] = [];
 
   for (const [trackId, list] of Object.entries(audioClips || {})) {
@@ -120,6 +122,17 @@ export function computeTimingSyncQualitySummary(
         );
       }
 
+      if (clip.edgeCutoffWarning) {
+        edgeCutoffCount++;
+        const sideLabel =
+          clip.edgeCutoffWarning.side === 'both'
+            ? 'оба края'
+            : clip.edgeCutoffWarning.side === 'left'
+            ? 'левый край'
+            : 'правый край';
+        reasons.push(`Обрыв (${sideLabel})`);
+      }
+
       if (reasons.length > 0) {
         questionableItems.push({
           clipId: clip.id,
@@ -148,6 +161,7 @@ export function computeTimingSyncQualitySummary(
     accuracyPercent,
     timeFitCount,
     largeShiftCount,
+    edgeCutoffCount,
     questionableItems,
   };
 }

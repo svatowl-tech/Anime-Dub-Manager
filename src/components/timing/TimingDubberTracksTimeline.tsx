@@ -49,6 +49,7 @@ export interface TimingDubberTracksTimelineProps {
   handleDismissMissing: (markerId: string) => void;
   handleTriggerUploadMissing: (marker: MissingSubtitleMarker) => void;
   handleCopyMissingTimecode: (text: string, startSec: number, endSec: number) => void;
+  onResetTrackGlobalOffset?: (trackId: string) => void;
 }
 
 export const TimingDubberTracksTimeline: React.FC<TimingDubberTracksTimelineProps> = ({
@@ -62,7 +63,7 @@ export const TimingDubberTracksTimeline: React.FC<TimingDubberTracksTimelineProp
   handleActivateClipOverlapMode, handleToggleClipPhysics, handleFixSingleClip,
   handleResolveSingleOverlap, handleSplitClip, handleExpandClip, handleNudgeClip,
   handleDeleteClip, jumpToTime, handleDismissMissing, handleTriggerUploadMissing,
-  handleCopyMissingTimecode,
+  handleCopyMissingTimecode, onResetTrackGlobalOffset,
 }) => {
   return (
     <>
@@ -172,6 +173,27 @@ export const TimingDubberTracksTimeline: React.FC<TimingDubberTracksTimelineProp
                       {track.filePath.split(/[/\\]/).pop()}
                     </span>
                   </div>
+                  {(() => {
+                    const offsetVal = clips.find(c => typeof c.globalTrackOffsetSec === 'number' && Math.abs(c.globalTrackOffsetSec) >= 0.05)?.globalTrackOffsetSec;
+                    if (!offsetVal) return null;
+                    return (
+                      <div className="mt-1 flex items-center justify-between gap-1 px-1.5 py-0.5 rounded bg-sky-950/60 border border-sky-700/50 text-[9px] font-mono tabular-nums text-sky-200">
+                        <span title="Дорожка автоматически сдвинута целиком (запись по другому ролику)">
+                          Сдвиг: {offsetVal >= 0 ? '+' : ''}{offsetVal.toFixed(2)}с
+                        </span>
+                        {onResetTrackGlobalOffset && (
+                          <button
+                            type="button"
+                            onClick={() => onResetTrackGlobalOffset(track.id)}
+                            className="text-sky-300 hover:text-white underline font-sans font-semibold"
+                            title="Вернуть дорожку на исходную позицию до автосдвига"
+                          >
+                            Сбросить
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })()}
                 </div>
 
                 {/* Volume Control Presets */}
@@ -400,6 +422,20 @@ export const TimingDubberTracksTimeline: React.FC<TimingDubberTracksTimelineProp
                         <div className="w-0.5 h-6 rounded-full bg-neutral-400/50 group-hover/edge:bg-amber-300 group-hover/edge:w-1 transition-all" />
                       </div>
 
+                      {/* Edge Cutoff Visual Indicator (when abrupt volume drop could not be fully healed) */}
+                      {clip.edgeCutoffWarning && (clip.edgeCutoffWarning.side === 'left' || clip.edgeCutoffWarning.side === 'both') && (
+                        <div
+                          className="absolute top-0 bottom-0 left-0 w-1 bg-red-500 z-20 pointer-events-none"
+                          title={clip.edgeCutoffWarning.reason}
+                        />
+                      )}
+                      {clip.edgeCutoffWarning && (clip.edgeCutoffWarning.side === 'right' || clip.edgeCutoffWarning.side === 'both') && (
+                        <div
+                          className="absolute top-0 bottom-0 right-0 w-1 bg-red-500 z-20 pointer-events-none"
+                          title={clip.edgeCutoffWarning.reason}
+                        />
+                      )}
+
                       {/* Clip Top Header Badge */}
                       <div className={`px-2 py-0.5 text-[9px] font-mono flex items-center justify-between border-b ${
                         clip.isFix
@@ -493,6 +529,14 @@ export const TimingDubberTracksTimeline: React.FC<TimingDubberTracksTimelineProp
                           {clip.timingIssue === 'orphan' && (
                             <span className="bg-cyan-500 text-neutral-950 px-1 rounded text-[8px] font-black shrink-0" title={clip.timingIssueText}>
                               🎙 ВНЕ САБОВ
+                            </span>
+                          )}
+                          {clip.edgeCutoffWarning && (
+                            <span
+                              className="bg-red-700 text-white px-1 rounded text-[8px] font-bold shrink-0"
+                              title={clip.edgeCutoffWarning.reason}
+                            >
+                              ОБРЫВ
                             </span>
                           )}
                           {clip.isSelfOverlap && <span className="bg-purple-500 text-white px-1 rounded text-[8px] font-black">СЛОЙ</span>}

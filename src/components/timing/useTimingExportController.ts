@@ -3,6 +3,8 @@ import type React from 'react';
 import { toast } from 'sonner';
 import { Episode, Track, SubtitleLine } from '../../types';
 import { ipcSafe } from '../../lib/ipcSafe';
+import { getParticipants } from '../../services/dbService';
+import { generateSoundEngineerMessage } from '../../lib/templates';
 import {
   AudioClip,
   IntentionalOverlapMoment,
@@ -30,6 +32,9 @@ export interface UseTimingExportControllerParams {
   setIsExportingSE: React.Dispatch<React.SetStateAction<boolean>>;
   setExportProgress: React.Dispatch<React.SetStateAction<number>>;
   setIsExportModalOpen: React.Dispatch<React.SetStateAction<boolean>>;
+  setIsMessageModalOpen: React.Dispatch<React.SetStateAction<boolean>>;
+  setGeneratedMessage: React.Dispatch<React.SetStateAction<string>>;
+  setLastExportYandexUrl: React.Dispatch<React.SetStateAction<string | null>>;
   updateProcess: (title: string, detail: string, progress: number, stepCurrent?: number, stepTotal?: number) => void;
   clearProcess: () => void;
   addLog: (msg: string, level?: 'info' | 'success' | 'warn' | 'error') => void;
@@ -52,6 +57,9 @@ export function useTimingExportController({
   setIsExportingSE,
   setExportProgress,
   setIsExportModalOpen,
+  setIsMessageModalOpen,
+  setGeneratedMessage,
+  setLastExportYandexUrl,
   updateProcess,
   clearProcess,
   addLog,
@@ -215,7 +223,7 @@ export function useTimingExportController({
     targetDir: string,
     skipConversion: boolean,
     smartExport?: boolean,
-    _uploadToYandex?: boolean,
+    uploadToYandex?: boolean,
     additionalProcessing?: boolean,
     autoApplyFixes?: boolean,
     includeSubtitles?: boolean,
@@ -224,19 +232,49 @@ export function useTimingExportController({
   ) => {
     if (!currentEpisode || !targetDir) return;
 
+    const totalSteps = uploadToYandex ? 3 : 1;
     const unsubProgress = ipcSafe.on('ffmpeg-progress', (pct: number) => {
       if (typeof pct === 'number') {
-        const clamped = Math.max(5, Math.min(99, Math.round(pct)));
-        setExportProgress(clamped);
-        updateProcess('Экспорт звукорежиссёру', `Рендеринг чистых оттаймленных дорожек и видео... (${clamped}%)`, clamped);
+        const scaled = uploadToYandex ? Math.round(5 + pct * 0.55) : Math.max(5, Math.min(99, Math.round(pct)));
+        setExportProgress(scaled);
+        updateProcess(
+          'Экспорт звукорежиссёру',
+          `1. Сборка оттаймленных дорожек и видео... (${Math.round(pct)}%)`,
+          scaled,
+          1,
+          totalSteps
+        );
       }
+    });
+
+    const unsubYandexProgress = ipcSafe.on('export-yandex-progress', (evt: any) => {
+      if (!evt || typeof evt.percent !== 'number') return;
+      const pct = Math.max(5, Math.min(100, Math.round(evt.percent)));
+      setExportProgress(pct);
+      const stepCurrent = evt.stage === 'publishing' || evt.stage === 'done' ? 3 : evt.stage === 'uploading' ? 2 : 1;
+      updateProcess(
+        'Экспорт звукорежиссёру',
+        evt.message || 'Загрузка материалов на Яндекс.Диск...',
+        pct,
+        stepCurrent,
+        3
+      );
     });
 
     try {
       setIsExportingSE(true);
       setExportProgress(5);
-      updateProcess('Экспорт звукорежиссёру', `Экспорт оттаймленного комплекта файлов в «${targetDir}»...`, 10);
-      addLog(`Старт экспорта оттаймленных дорожек для звукорежиссёра в директорию: ${targetDir}`, 'info');
+      updateProcess(
+        'Экспорт звукорежиссёру',
+        `1. Сборка оттаймленного комплекта файлов в «${targetDir}»...`,
+        10,
+        1,
+        totalSteps
+      );
+      addLog(
+        `Старт экспорта оттаймленных дорожек для звукорежиссёра в директорию: ${targetDir}${uploadToYandex ? ' (+ загрузка на Я.Диск)' : ''}`,
+        'info'
+      );
 
       const activeTrackIds = new Set(tracks.map(t => t.id));
       const enrichedAudioClips: Record<string, AudioClip[]> = {};
@@ -310,6 +348,7 @@ export function useTimingExportController({
         targetDir,
         skipConversion,
         smartExport,
+        uploadToYandex: Boolean(uploadToYandex),
         additionalProcessing,
         autoApplyFixes,
         includeSubtitles,
@@ -330,8 +369,27 @@ export function useTimingExportController({
 
       if (res && res.success) {
         addLog(`✓ Оттаймленный пакет (чистые дорожки со вшитыми фиксами) экспортирован звукорежиссёру: ${targetDir}`, 'success');
-        toast.success(`Оттаймленный пакет материалов экспортирован звукорежиссёру: ${targetDir} 🎬`);
+        if (res.yandexUrl) {
+          addLog(`☁️ Ссылка Яндекс.Диск (для звукаря): ${res.yandexUrl}`, 'success');
+          toast.success('Оттаймленный пакет экспортирован и загружен на Яндекс.Диск!');
+        } else if (res.yandexWarning) {
+          addLog(`⚠️ Файлы готовы, но Я.Диск: ${res.yandexWarning}`, 'warn');
+          toast.warning(`Экспорт завершён, но Я.Диск: ${res.yandexWarning}`);
+        } else {
+          toast.success(`Оттаймленный пакет материалов экспортирован звукорежиссёру: ${targetDir}`);
+        }
+
         setIsExportModalOpen(false);
+
+        if (res.yandexUrl || uploadToYandex) {
+          const epForMsg = res.episode || currentEpisode;
+          const resolvedUrl = res.yandexUrl || epForMsg.yandexUrlSoundEngineer || epForMsg.yandexUrl || '';
+          const parts = await getParticipants().catch(() => []);
+          const msg = generateSoundEngineerMessage(epForMsg as any, resolvedUrl, parts);
+          setLastExportYandexUrl(resolvedUrl || null);
+          setGeneratedMessage(msg);
+          setIsMessageModalOpen(true);
+        }
       } else {
         addLog(`❌ Ошибка экспорта: ${res?.error || 'неизвестная ошибка'}`, 'error');
         toast.error(`Ошибка при экспорте: ${res?.error || 'неизвестная ошибка'}`);
@@ -342,6 +400,7 @@ export function useTimingExportController({
       toast.error(`Не удалось экспортировать файлы звукорежиссёру: ${err.message || String(err)}`);
     } finally {
       if (typeof unsubProgress === 'function') unsubProgress();
+      if (typeof unsubYandexProgress === 'function') unsubYandexProgress();
       setIsExportingSE(false);
       setExportProgress(0);
       clearProcess();

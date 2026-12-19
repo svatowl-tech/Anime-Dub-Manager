@@ -183,6 +183,8 @@ export interface Episode {
   tgPostLink?: string;
   vkPostLink?: string;
   yandexUrl?: string;
+  yandexUrlDubbers?: string;
+  yandexUrlSoundEngineer?: string;
   assignments: RoleAssignment[];
   uploads: UploadedFile[];
   statusHistory?: { status: EpisodeStatus; timestamp: string }[];
@@ -237,6 +239,8 @@ export interface Project {
   title: string;
   originalTitle?: string;
   status: "ACTIVE" | "COMPLETED";
+  isArchived?: boolean;
+  archivedAt?: string;
   lastActiveEpisode: number;
   totalEpisodes: number;
   assignedDubberIds: string[];
@@ -551,6 +555,36 @@ export interface StandaloneOutputFile {
   mtimeMs?: number;
   ext: string;
   category: 'final_video' | 'cover' | 'subtitles' | 'report' | 'step_audio' | 'video' | 'source' | 'other';
+}
+
+export interface SnapshotCounts {
+  projects: number;
+  archivedProjects: number;
+  episodes: number;
+  participants: number;
+  aliasesCount: number;
+  templatesCount: number;
+}
+
+export interface SnapshotRecord {
+  id: string;
+  createdAt: string;
+  trigger: 'shutdown' | 'manual' | 'pre-restore' | string;
+  location: 'userData' | 'baseDir' | string;
+  locationLabel: string;
+  snapshotDir: string;
+  files: string[];
+  counts: SnapshotCounts;
+}
+
+export interface StartupAnomalyResult {
+  hasAnomaly: boolean;
+  dismissed?: boolean;
+  reason?: string | null;
+  differences?: string[];
+  currentCounts?: SnapshotCounts;
+  snapshotCounts?: SnapshotCounts;
+  recommendedSnapshot?: SnapshotRecord | null;
 }
 
 

@@ -10,6 +10,7 @@ import { safeCopyToClipboard } from "../../lib/clipboard";
 import { TelegramClientPanel } from "../TelegramClientPanel";
 import { ipcSafe } from "../../lib/ipcSafe";
 import { ExportModal } from "../ExportModal";
+import { TelegramMessageModal } from "../TelegramMessageModal";
 import { ConfirmModal } from "../ui/ConfirmModal";
 import CreateProjectModal from "./CreateProjectModal";
 import ProjectSettingsModal from "./ProjectSettingsModal";
@@ -83,6 +84,9 @@ export const DashboardModalsAndTorrent: React.FC<any> = (props) => {
     isMessageModalOpen,
     setIsMessageModalOpen,
     generatedMessage,
+    setGeneratedMessage,
+    lastExportYandexUrl,
+    lastExportRole,
     isMessageCopied,
     setIsMessageCopied,
     isSubtitleSelectModalOpen,
@@ -273,63 +277,18 @@ export const DashboardModalsAndTorrent: React.FC<any> = (props) => {
         />
       )}
 
-      {/* Message Modal */}
-      {isMessageModalOpen && generatedMessage && (
-        <div className="fixed inset-0 bg-black/80 flex items-center justify-center z-[9999] p-4">
-          <div className="bg-neutral-900 border border-neutral-800 rounded-2xl w-full max-w-lg shadow-2xl overflow-hidden flex flex-col max-h-[80vh] pointer-events-auto">
-            <div className="p-4 border-b border-neutral-800 flex items-center justify-between bg-neutral-950/50">
-              <h3 className="text-lg font-bold text-white flex items-center gap-2">
-                <MessageSquare className="w-5 h-5 text-blue-400" />
-                Сгенерированное сообщение
-              </h3>
-              <button 
-                onClick={() => setIsMessageModalOpen(false)}
-                className="text-neutral-500 hover:text-white transition-colors"
-              >
-                <X className="w-6 h-6" />
-              </button>
-            </div>
-            <div className="p-6 overflow-y-auto">
-              <textarea
-                readOnly
-                value={generatedMessage}
-                className="w-full h-64 bg-neutral-950 border border-neutral-800 rounded-xl p-4 text-neutral-300 font-mono text-sm focus:outline-none focus:border-blue-500 resize-none"
-              />
-            </div>
-            <div className="p-4 border-t border-neutral-800 bg-neutral-950/50 flex gap-3">
-              <button
-                onClick={async () => {
-                  if (!generatedMessage) return;
-                  try {
-                    const ok = await safeCopyToClipboard(generatedMessage);
-                    if (ok) {
-                      setIsMessageCopied(true);
-                      toast.success("Сообщение скопировано в буфер обмена!");
-                      setTimeout(() => setIsMessageCopied(false), 2000);
-                    } else {
-                      toast.error("Не удалось скопировать сообщение в буфер обмена");
-                    }
-                  } catch (e: any) {
-                    toast.error("Ошибка при копировании: " + (e?.message || String(e)));
-                  }
-                }}
-                className={`flex-1 px-4 py-2.5 rounded-lg font-medium transition-all flex items-center justify-center gap-2 cursor-pointer ${
-                  isMessageCopied ? 'bg-emerald-600 text-white' : 'bg-blue-600 hover:bg-blue-500 text-white'
-                }`}
-              >
-                {isMessageCopied ? <Check className="w-4 h-4" /> : <Copy className="w-4 h-4" />}
-                {isMessageCopied ? 'Скопировано!' : 'Копировать'}
-              </button>
-              <button
-                onClick={() => setIsMessageModalOpen(false)}
-                className="flex-1 px-4 py-2.5 bg-neutral-800 hover:bg-neutral-700 text-white rounded-lg font-medium transition-colors"
-              >
-                Закрыть
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      {/* Message Modal with editable text, Yandex link, and direct Telegram Send */}
+      <TelegramMessageModal
+        isOpen={Boolean(isMessageModalOpen && generatedMessage !== null)}
+        onClose={() => setIsMessageModalOpen(false)}
+        message={generatedMessage || ''}
+        onChangeMessage={(val) => setGeneratedMessage && setGeneratedMessage(val)}
+        yandexUrl={lastExportYandexUrl}
+        role={lastExportRole}
+        episode={currentEpisode}
+        project={selectedProject}
+        participants={participants}
+      />
 
       {/* MKV Import & Subtitle Track Selection Modal */}
       {isSubtitleSelectModalOpen && pendingMkvUpload && (

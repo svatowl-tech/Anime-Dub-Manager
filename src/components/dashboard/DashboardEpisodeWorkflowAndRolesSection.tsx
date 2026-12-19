@@ -54,6 +54,15 @@ export interface DashboardEpisodeWorkflowAndRolesSectionProps {
   isUploading: boolean;
   transcodingProgress: number | null;
   transcodingTasks: Record<string, { id: string; progress: number; eta: number | null; title?: string; episodeId?: string }>;
+  yandexExportProgress?: {
+    stage?: string;
+    role?: string;
+    episodeId?: string;
+    percent?: number;
+    message?: string;
+    currentFileIndex?: number;
+    totalFiles?: number;
+  } | null;
   status: string;
   isHardsubEnabled: boolean;
   setIsHardsubEnabled: React.Dispatch<React.SetStateAction<boolean>>;
@@ -93,6 +102,7 @@ export const DashboardEpisodeWorkflowAndRolesSection: React.FC<DashboardEpisodeW
   isUploading,
   transcodingProgress,
   transcodingTasks,
+  yandexExportProgress,
   status,
   isHardsubEnabled,
   setIsHardsubEnabled,
@@ -135,8 +145,32 @@ export const DashboardEpisodeWorkflowAndRolesSection: React.FC<DashboardEpisodeW
             >
               <X className="w-4 h-4" />
             </button>
-            <div className="flex gap-2">
-              {currentEpisode.yandexUrl && (
+            <div className="flex flex-wrap gap-2">
+              {currentEpisode.yandexUrlDubbers && (
+                <a 
+                  href={currentEpisode.yandexUrlDubbers}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="px-2 py-1 bg-yellow-500/20 text-yellow-400 border border-yellow-500/30 hover:bg-yellow-500/30 rounded text-xs transition-colors flex items-center gap-1 font-bold"
+                  title="Папка на Яндекс.Диске для даберов"
+                >
+                  <Database className="w-3.5 h-3.5" />
+                  Я.Диск (Озвучка)
+                </a>
+              )}
+              {currentEpisode.yandexUrlSoundEngineer && (
+                <a 
+                  href={currentEpisode.yandexUrlSoundEngineer}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="px-2 py-1 bg-yellow-500/20 text-yellow-400 border border-yellow-500/30 hover:bg-yellow-500/30 rounded text-xs transition-colors flex items-center gap-1 font-bold"
+                  title="Папка на Яндекс.Диске для звукорежиссёра"
+                >
+                  <Database className="w-3.5 h-3.5" />
+                  Я.Диск (Звукарю)
+                </a>
+              )}
+              {currentEpisode.yandexUrl && !currentEpisode.yandexUrlDubbers && !currentEpisode.yandexUrlSoundEngineer && (
                 <a 
                   href={currentEpisode.yandexUrl}
                   target="_blank"
@@ -228,6 +262,37 @@ export const DashboardEpisodeWorkflowAndRolesSection: React.FC<DashboardEpisodeW
           </div>
         </div>
       </div>
+
+      {yandexExportProgress && (!yandexExportProgress.episodeId || yandexExportProgress.episodeId === currentEpisode.id) && (
+        <div className="bg-neutral-900 border border-yellow-500/30 rounded-xl p-4 space-y-2">
+          <div className="flex items-center justify-between gap-2 text-xs">
+            <span className="font-semibold text-yellow-200 flex items-center gap-2 min-w-0 truncate">
+              <Loader2 className="w-4 h-4 animate-spin text-yellow-400 shrink-0" />
+              <span className="truncate">{yandexExportProgress.message || 'Экспорт и загрузка на Яндекс.Диск...'}</span>
+            </span>
+            <span className="font-mono tabular-nums font-bold text-white shrink-0">
+              {yandexExportProgress.percent ?? 0}%
+            </span>
+          </div>
+          <div className="w-full bg-neutral-950 border border-neutral-800 rounded-full h-2 overflow-hidden">
+            <div
+              className="bg-yellow-500 h-full transition-all duration-300"
+              style={{ width: `${yandexExportProgress.percent ?? 0}%` }}
+            />
+          </div>
+          <div className="flex items-center justify-between text-[11px] font-mono tabular-nums text-neutral-400">
+            <span className={yandexExportProgress.stage === 'building' ? 'text-indigo-300 font-semibold' : ''}>
+              1. Сборка
+            </span>
+            <span className={yandexExportProgress.stage === 'preparing' || yandexExportProgress.stage === 'uploading' ? 'text-yellow-300 font-semibold' : ''}>
+              2. Загрузка на Я.Диск{yandexExportProgress.totalFiles ? ` (${yandexExportProgress.currentFileIndex || 0}/${yandexExportProgress.totalFiles})` : ''}
+            </span>
+            <span className={yandexExportProgress.stage === 'publishing' || yandexExportProgress.stage === 'done' ? 'text-emerald-300 font-semibold' : ''}>
+              3. Публикация ссылки
+            </span>
+          </div>
+        </div>
+      )}
 
       {/* File Upload Section */}
       <div className="grid grid-cols-1 md:grid-cols-2 gap-6">

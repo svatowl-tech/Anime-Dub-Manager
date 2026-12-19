@@ -70,12 +70,31 @@ const TIMING_RULES = Object.freeze({
   PHYSICS_MIN_BURST_SEC: 0.12,
   PHYSICS_MAX_BURST_SEC: 2.50,
 
-  /** Параметры адаптивной разрезки/сжатия внутренних пауз (Rule 2B) */
-  INTERNAL_PAUSE_MIN_SEC: 0.20,
-  INTERNAL_PAUSE_MAX_SEC: 0.55,
-  INTERNAL_PAUSE_COMPRESS_TRIGGER_SEC: 0.30,
-  INTERNAL_PAUSE_TARGET_SEC: 0.12,
-  ORIG_VOCAL_PAUSE_MIN_SEC: 0.18,
+  /** Параметры адаптивной разрезки/сжатия внутренних пауз (Rule 2B — запрет разрыва фразы внутри саба при паузе <= 2.0 с) */
+  MIN_INTRA_SUB_SPLIT_PAUSE_SEC: 2.0,
+  INTERNAL_PAUSE_MIN_SEC: 2.0,
+  INTERNAL_PAUSE_MAX_SEC: 8.0,
+  INTERNAL_PAUSE_COMPRESS_TRIGGER_SEC: 2.0,
+  INTERNAL_PAUSE_TARGET_SEC: 0.35,
+  ORIG_VOCAL_PAUSE_MIN_SEC: 2.0,
+
+  /** Параметры глобального детектора сдвига дорожки даббера (запись по другому ролику) */
+  GLOBAL_OFFSET_MAX_SEARCH_SEC: 60.0,
+  GLOBAL_OFFSET_MIN_APPLY_SEC: 0.65,
+  GLOBAL_OFFSET_MIN_MATCHED_PHRASES: 3,
+  GLOBAL_OFFSET_MIN_CONFIDENCE: 0.55,
+  GLOBAL_OFFSET_BIN_SEC: 0.25,
+
+  /** Параметры гейта целостности при вшитии фиксов */
+  STITCH_MAX_ALLOWED_PHRASE_LOSS_RATIO: 0.30,
+
+  /** Параметры детектора и автодотяжки резких обрывов громкости на краях клипов */
+  EDGE_CUTOFF_WINDOW_SEC: 0.02,
+  EDGE_CUTOFF_MAX_EXTEND_SEC: 0.35,
+  EDGE_CUTOFF_NOISE_MARGIN_DB: 14,
+  EDGE_CUTOFF_PEAK_DIFF_DB: 24,
+  EDGE_CUTOFF_SAFE_TAIL_MARGIN_DB: 8,
+  EDGE_CUTOFF_FADE_MS: 12,
 
   /** Параметры кросс-ролевого спасения пропущенных фраз (Rule 4) */
   CROSS_ROLE_SEARCH_WINDOW_SEC: 2.0,

@@ -2,6 +2,7 @@ const { ipcMain } = require('electron');
 const fs = require('fs');
 const { wrapIpcHandler } = require('../lib/IpcWrapper.cjs');
 const AudioAnalysisService = require('../services/AudioAnalysisService.cjs');
+const { upsertProjectDomainStores } = require('../services/ProjectDomainStoreService.cjs');
 
 function registerEpisodeHandlers(getData, saveData) {
   ipcMain.handle('save-episode', wrapIpcHandler(async (event, item) => {
@@ -219,6 +220,7 @@ function registerEpisodeHandlers(getData, saveData) {
               updatedAt: deletedAt,
             };
             await saveData('projects.json', projects);
+            await upsertProjectDomainStores(getData, saveData, projects[projIdx], { forceOverwrite: true });
           }
         }
       } catch (e) {

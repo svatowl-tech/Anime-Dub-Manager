@@ -105,6 +105,9 @@ export default function AssEditor({
     isMessageModalOpen,
     setIsMessageModalOpen,
     generatedMessage,
+    setGeneratedMessage,
+    lastExportYandexUrl,
+    lastExportRole,
     isExportModalOpen,
     setIsExportModalOpen,
     isExporting,
@@ -385,6 +388,9 @@ export default function AssEditor({
         isMessageModalOpen={isMessageModalOpen}
         setIsMessageModalOpen={setIsMessageModalOpen}
         generatedMessage={generatedMessage}
+        setGeneratedMessage={setGeneratedMessage}
+        lastExportYandexUrl={lastExportYandexUrl}
+        lastExportRole={lastExportRole}
         setStatus={setStatus}
         confirmState={confirmState}
         setConfirmState={setConfirmState}

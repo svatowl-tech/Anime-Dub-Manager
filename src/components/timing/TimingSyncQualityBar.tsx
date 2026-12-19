@@ -74,11 +74,22 @@ export const TimingSyncQualityBar: React.FC<TimingSyncQualityBarProps> = ({
           </span>
         </div>
 
+        {summary.edgeCutoffCount > 0 && (
+          <div
+            className="px-2.5 py-0.5 rounded-md border bg-red-950/40 border-red-700/50 text-red-200 inline-flex items-center gap-1.5 shrink-0 font-mono tabular-nums"
+            title="Обнаружены резкие обрывы громкости на краях клипов или стыках фиксов, которые не удалось полностью дотянуть"
+          >
+            <AlertTriangle className="w-3.5 h-3.5 text-red-400 shrink-0" />
+            <span className="font-sans font-semibold">Обрывы:</span>
+            <strong className="text-red-300">{summary.edgeCutoffCount}</strong>
+          </div>
+        )}
+
         {/* Жёлтый индикатор спорных реплик (Soft Time-Fit, сдвиг > 0.5с, незакрытые проблемы) */}
         {qCount > 0 ? (
           <div
             className="px-2.5 py-0.5 rounded-md border bg-amber-950/45 border-amber-700/50 text-amber-200 inline-flex items-center gap-1.5 shrink-0 font-mono tabular-nums"
-            title={`Реплики, требующие быстрой проверки: Soft Time-Fit (${summary.timeFitCount}), сдвиг от исходника > ${TIMING_RULES.QUESTIONABLE_SHIFT_THRESHOLD_SEC}с (${summary.largeShiftCount}) или рассинхрон/наезд`}
+            title={`Реплики, требующие быстрой проверки: Soft Time-Fit (${summary.timeFitCount}), сдвиг от исходника > ${TIMING_RULES.QUESTIONABLE_SHIFT_THRESHOLD_SEC}с (${summary.largeShiftCount}), обрывы краёв (${summary.edgeCutoffCount})`}
           >
             <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
             <span className="font-sans font-semibold">Спорных:</span>

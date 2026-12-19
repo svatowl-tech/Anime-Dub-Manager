@@ -1,0 +1,86 @@
+name: 'Build macOS Desktop Binaries'
+description: 'Builds x64 and arm64 macOS DMG/ZIP installers and uploads them to the GitHub Release.'
+
+inputs:
+  tag_name:
+    description: 'Release tag name (e.g. v1.2.14)'
+    required: true
+  github_token:
+    description: 'GitHub token for npm/GitHub Release uploads'
+    required: true
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Setup Node.js 22 (LTS)
+      uses: actions/setup-node@v4
+      with:
+        node-version: 22
+        cache: 'npm'
+
+    - name: Install npm dependencies
+      shell: bash
+      run: npm ci
+      env:
+        YOUTUBE_DL_SKIP_DOWNLOAD: 'true'
+        GITHUB_TOKEN: ${{ inputs.github_token }}
+
+    - name: Generate Cross-Platform Icons
+      shell: bash
+      run: node scripts/generate-icons.cjs
+
+    - name: Cache Universal FFmpeg Binaries
+      id: cache-ffmpeg
+      uses: actions/cache@v4
+      with:
+        path: assets/bin
+        key: ${{ runner.os }}-${{ runner.arch }}-ffmpeg-v2-${{ hashFiles('scripts/download-ffmpeg.js') }}
+        restore-keys: |
+          ${{ runner.os }}-${{ runner.arch }}-ffmpeg-v2-
+
+    - name: Download & Setup Universal FFmpeg Binaries (x64 + arm64)
+      shell: bash
+      run: node scripts/download-ffmpeg.js
+      env:
+        NODE_ENV: production
+
+    - name: Generate App Metadata
+      shell: bash
+      run: node scripts/generate-metadata.js
+
+    - name: Prepare Sidecars & Local ML Assets
+      shell: bash
+      run: node scripts/prepare-sidecars.js
+
+    - name: Build Web Frontend (Vite)
+      shell: bash
+      run: npm run build
+
+    - name: Build Desktop Application (electron-builder x64 + arm64)
+      shell: bash
+      run: npx electron-builder --mac --x64 --arm64 --publish never
+      env:
+        GH_TOKEN: ${{ inputs.github_token }}
+        CSC_IDENTITY_AUTO_DISCOVERY: false
+
+    - name: Upload Binaries to GitHub Release
+      uses: softprops/action-gh-release@v2
+      with:
+        tag_name: ${{ inputs.tag_name }}
+        files: |
+          out/*.dmg
+          out/*.zip
+          out/*.blockmap
+          out/latest-mac.yml
+        fail_on_unmatched_files: false
+      env:
+        GITHUB_TOKEN: ${{ inputs.github_token }}
+
+    - name: Upload Build Artifacts as CI Workflow Backup
+      uses: actions/upload-artifact@v4
+      with:
+        name: AnimeDubManager-macOS-binaries
+        path: |
+          out/*.dmg
+          out/*.zip
+        if-no-files-found: warn

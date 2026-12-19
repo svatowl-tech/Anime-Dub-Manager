@@ -1,14 +1,13 @@
 import React from "react";
-import { Edit3, CheckSquare, MessageSquare, X, Copy } from "lucide-react";
+import { Edit3, CheckSquare } from "lucide-react";
 import { Episode, Participant, RoleAssignment } from "../../types";
 import { ExportModal } from "../ExportModal";
+import { TelegramMessageModal } from "../TelegramMessageModal";
 import { ConfirmModal } from "../ui/ConfirmModal";
 import { UnsavedChangesModal } from "../ui/UnsavedChangesModal";
 import CharacterVoiceInspectorModal from "../characterPreview/CharacterVoiceInspectorModal";
 import { LogViewerDrawer } from "../common/LogViewerDrawer";
-import { safeCopyToClipboard } from "../../lib/clipboard";
 import { ipcSafe } from "../../lib/ipcSafe";
-import { toast } from 'sonner';
 
 export interface AssEditorModalsContainerProps {
   currentEpisode: Episode | null;
@@ -47,6 +46,9 @@ export interface AssEditorModalsContainerProps {
   isMessageModalOpen: boolean;
   setIsMessageModalOpen: (val: boolean) => void;
   generatedMessage: string;
+  setGeneratedMessage?: (val: string) => void;
+  lastExportYandexUrl?: string | null;
+  lastExportRole?: 'DABBER' | 'SOUND_ENGINEER' | null;
   setStatus: (msg: string) => void;
   confirmState: {
     isOpen: boolean;
@@ -101,7 +103,10 @@ export function AssEditorModalsContainer({
   isMessageModalOpen,
   setIsMessageModalOpen,
   generatedMessage,
-  setStatus,
+  setGeneratedMessage,
+  lastExportYandexUrl,
+  lastExportRole,
+  setStatus: _setStatus,
   confirmState,
   setConfirmState,
   inspectingCharacter,
@@ -200,58 +205,17 @@ export function AssEditorModalsContainer({
       )}
 
       {/* Message Modal */}
-      {isMessageModalOpen && (
-        <div className="fixed inset-0 bg-black/80 backdrop-blur-sm flex items-center justify-center z-[60] p-4">
-          <div className="bg-neutral-900 border border-neutral-800 rounded-2xl w-full max-w-lg shadow-2xl overflow-hidden flex flex-col max-h-[80vh]">
-            <div className="p-4 border-b border-neutral-800 flex items-center justify-between bg-neutral-950/50">
-              <h3 className="text-lg font-bold text-white flex items-center gap-2">
-                <MessageSquare className="w-5 h-5 text-blue-400" />
-                Сгенерированное сообщение
-              </h3>
-              <button
-                onClick={() => setIsMessageModalOpen(false)}
-                className="text-neutral-500 hover:text-white transition-colors cursor-pointer"
-              >
-                <X className="w-6 h-6" />
-              </button>
-            </div>
-            <div className="p-6 overflow-y-auto">
-              <textarea
-                readOnly
-                value={generatedMessage}
-                className="w-full h-64 bg-neutral-950 border border-neutral-800 rounded-xl p-4 text-neutral-300 font-mono text-sm focus:outline-none focus:border-blue-500 resize-none"
-              />
-            </div>
-            <div className="p-4 border-t border-neutral-800 bg-neutral-950/50 flex gap-3">
-              <button
-                onClick={async () => {
-                  try {
-                    const ok = await safeCopyToClipboard(generatedMessage);
-                    if (ok) {
-                      setStatus("Сообщение скопировано в буфер обмена!");
-                      toast.success("Сообщение скопировано в буфер обмена!");
-                    } else {
-                      setStatus("Не удалось скопировать сообщение");
-                    }
-                  } catch (e) {
-                    setStatus("Ошибка при копировании");
-                  }
-                }}
-                className="flex-1 px-4 py-2.5 bg-blue-600 hover:bg-blue-500 text-white rounded-lg font-medium transition-colors flex items-center justify-center gap-2 cursor-pointer"
-              >
-                <Copy className="w-4 h-4" />
-                Копировать
-              </button>
-              <button
-                onClick={() => setIsMessageModalOpen(false)}
-                className="flex-1 px-4 py-2.5 bg-neutral-800 hover:bg-neutral-700 text-white rounded-lg font-medium transition-colors cursor-pointer"
-              >
-                Закрыть
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      <TelegramMessageModal
+        isOpen={isMessageModalOpen}
+        onClose={() => setIsMessageModalOpen(false)}
+        message={generatedMessage}
+        onChangeMessage={(val) => setGeneratedMessage && setGeneratedMessage(val)}
+        yandexUrl={lastExportYandexUrl}
+        role={lastExportRole}
+        episode={currentEpisode}
+        project={currentEpisode?.project}
+        participants={participants}
+      />
 
       {/* Confirm Modal */}
       <ConfirmModal

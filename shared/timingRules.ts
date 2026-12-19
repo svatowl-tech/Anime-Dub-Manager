@@ -26,11 +26,24 @@ export interface TimingRulesConstants {
   readonly PHYSICS_SEARCH_WINDOW_SEC: number;
   readonly PHYSICS_MIN_BURST_SEC: number;
   readonly PHYSICS_MAX_BURST_SEC: number;
+  readonly MIN_INTRA_SUB_SPLIT_PAUSE_SEC: number;
   readonly INTERNAL_PAUSE_MIN_SEC: number;
   readonly INTERNAL_PAUSE_MAX_SEC: number;
   readonly INTERNAL_PAUSE_COMPRESS_TRIGGER_SEC: number;
   readonly INTERNAL_PAUSE_TARGET_SEC: number;
   readonly ORIG_VOCAL_PAUSE_MIN_SEC: number;
+  readonly GLOBAL_OFFSET_MAX_SEARCH_SEC: number;
+  readonly GLOBAL_OFFSET_MIN_APPLY_SEC: number;
+  readonly GLOBAL_OFFSET_MIN_MATCHED_PHRASES: number;
+  readonly GLOBAL_OFFSET_MIN_CONFIDENCE: number;
+  readonly GLOBAL_OFFSET_BIN_SEC: number;
+  readonly STITCH_MAX_ALLOWED_PHRASE_LOSS_RATIO: number;
+  readonly EDGE_CUTOFF_WINDOW_SEC: number;
+  readonly EDGE_CUTOFF_MAX_EXTEND_SEC: number;
+  readonly EDGE_CUTOFF_NOISE_MARGIN_DB: number;
+  readonly EDGE_CUTOFF_PEAK_DIFF_DB: number;
+  readonly EDGE_CUTOFF_SAFE_TAIL_MARGIN_DB: number;
+  readonly EDGE_CUTOFF_FADE_MS: number;
   readonly CROSS_ROLE_SEARCH_WINDOW_SEC: number;
   readonly CROSS_ROLE_MAX_DUR_DIFF_RATIO: number;
 }

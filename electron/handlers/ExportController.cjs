@@ -9,25 +9,45 @@ const AudioAnalysisService = require('../services/AudioAnalysisService.cjs');
 const { sanitizePath, sanitizeProjectTitle } = require('../lib/pathSanitizer.cjs');
 const { TIMING_RULES } = require('../lib/TimingRulesConfig.cjs');
 
-function registerExportHandlers(getData, mainWindow) {
+function registerExportHandlers(getData, mainWindow, saveData = null) {
   const getWin = () => (typeof mainWindow === 'function' ? mainWindow() : mainWindow);
+  const persistSaveData = typeof saveData === 'function' ? saveData : null;
 
   ipcMain.handle('export-dabber-files', wrapIpcHandler(async (event, payload) => {
-    const { episode, targetDir, skipConversion, additionalProcessing, options } = payload || {};
+    const { episode, targetDir, skipConversion, additionalProcessing, uploadToYandex, options } = payload || {};
     if (!episode || !targetDir) throw new Error('Missing required parameters');
     
+    const shouldUpload = Boolean(uploadToYandex ?? options?.uploadToYandex);
     const config = await getData('config.json');
     const baseDir = config.baseDir || app.getPath('userData');
     const exportDir = sanitizePath(path.isAbsolute(targetDir) ? targetDir : path.join(baseDir, targetDir));
     const participantsData = await getData('participants.json');
     const projectsData = await getData('projects.json');
-    
-    const onProgress = (p) => {
-      const win = getWin();
-      if (win && !win.isDestroyed()) win.webContents.send('ffmpeg-progress', p.percent);
+    const win = getWin();
+
+    const emitYandexProgress = (stagePayload) => {
+      if (win && !win.isDestroyed()) {
+        win.webContents.send('export-yandex-progress', stagePayload);
+      }
     };
 
-    return await ExportService.exportDabberFiles({
+    const onProgress = (p) => {
+      const rawPct = typeof p === 'number' ? p : Number(p?.percent || 0);
+      const pct = shouldUpload ? Math.min(60, Math.round(rawPct * 0.6)) : rawPct;
+      if (win && !win.isDestroyed()) win.webContents.send('ffmpeg-progress', pct);
+      if (shouldUpload) {
+        emitYandexProgress({
+          stage: 'building',
+          role: 'DABBER',
+          episodeId: episode?.id,
+          episodeNumber: episode?.number,
+          percent: pct,
+          message: p?.message || 'Подготовка файлов для озвучки...'
+        });
+      }
+    };
+
+    const exportRes = await ExportService.exportDabberFiles({
       episode,
       targetDir: exportDir,
       options: {
@@ -39,6 +59,38 @@ function registerExportHandlers(getData, mainWindow) {
       projectsData,
       onProgress
     });
+
+    if (!shouldUpload) return exportRes;
+
+    const { uploadExportAndResolveLink } = require('../services/ExportYandexUploadService.cjs');
+    const yandexRes = await uploadExportAndResolveLink({
+      episode,
+      exportDir: exportRes?.targetDir || exportDir,
+      role: 'DABBER',
+      config,
+      getData,
+      saveData: persistSaveData,
+      projectsData,
+      onStageProgress: (st) => {
+        const overallPct = Math.min(100, 60 + Math.round((Number(st.percent || 0) / 100) * 40));
+        if (win && !win.isDestroyed()) win.webContents.send('ffmpeg-progress', overallPct);
+        emitYandexProgress({ ...st, percent: overallPct });
+      }
+    });
+
+    if (win && !win.isDestroyed() && yandexRes.episode) {
+      win.webContents.send('episode-updated', yandexRes.episode);
+    }
+
+    return {
+      ...exportRes,
+      yandexUrl: yandexRes.yandexUrl,
+      remoteFolder: yandexRes.remoteFolder,
+      uploadedFiles: yandexRes.uploadedFiles,
+      uploadedCount: yandexRes.uploadedCount,
+      role: 'DABBER',
+      episode: yandexRes.episode
+    };
   }));
 
   ipcMain.handle('check-snippet-fixes', wrapIpcHandler(async (event, { episode }) => {
@@ -160,12 +212,16 @@ function registerExportHandlers(getData, mainWindow) {
     let tracks = null;
     let audioClips = null;
     let timingMetadata = null;
+    let uploadToYandex = false;
     
     if (payloadOrEpisode && typeof payloadOrEpisode === 'object') {
       if (payloadOrEpisode.episode) {
-        ({ episode, targetDir, skipConversion, smartExport, additionalProcessing, autoApplyFixes, includeSubtitles, autoTiming, originalStems, selectedTrackIds, fromTiming, tracks, audioClips, timingMetadata } = payloadOrEpisode);
+        ({ episode, targetDir, skipConversion, smartExport, additionalProcessing, autoApplyFixes, includeSubtitles, autoTiming, originalStems, selectedTrackIds, fromTiming, tracks, audioClips, timingMetadata, uploadToYandex } = payloadOrEpisode);
         if (!selectedTrackIds && payloadOrEpisode.options?.selectedTrackIds) {
           selectedTrackIds = payloadOrEpisode.options.selectedTrackIds;
+        }
+        if (uploadToYandex === undefined && payloadOrEpisode.options?.uploadToYandex !== undefined) {
+          uploadToYandex = payloadOrEpisode.options.uploadToYandex;
         }
       } else if (payloadOrEpisode.id || payloadOrEpisode.number !== undefined || payloadOrEpisode.projectId) {
         episode = payloadOrEpisode;
@@ -178,7 +234,7 @@ function registerExportHandlers(getData, mainWindow) {
         autoTiming = maybeAutoTiming;
         selectedTrackIds = maybeSelectedTrackIds;
       } else {
-        ({ episode, targetDir, skipConversion, smartExport, additionalProcessing, autoApplyFixes, includeSubtitles, autoTiming, originalStems, selectedTrackIds, fromTiming, tracks, audioClips, timingMetadata } = payloadOrEpisode);
+        ({ episode, targetDir, skipConversion, smartExport, additionalProcessing, autoApplyFixes, includeSubtitles, autoTiming, originalStems, selectedTrackIds, fromTiming, tracks, audioClips, timingMetadata, uploadToYandex } = payloadOrEpisode);
       }
     } else {
       episode = payloadOrEpisode;
@@ -222,9 +278,29 @@ function registerExportHandlers(getData, mainWindow) {
     const projectsData = await getData('projects.json');
     const participantsData = await getData('participants.json');
 
+    const shouldUploadToYandex = Boolean(uploadToYandex);
+    const emitYandexProgress = (stagePayload) => {
+      const win = getWin();
+      if (win && !win.isDestroyed()) {
+        win.webContents.send('export-yandex-progress', stagePayload);
+      }
+    };
+
     const onProgress = (p) => {
       const win = getWin();
-      if (win && !win.isDestroyed()) win.webContents.send('ffmpeg-progress', p.percent);
+      const rawPct = typeof p === 'number' ? p : Number(p?.percent || 0);
+      const pct = shouldUploadToYandex ? Math.min(60, Math.round(rawPct * 0.6)) : rawPct;
+      if (win && !win.isDestroyed()) win.webContents.send('ffmpeg-progress', pct);
+      if (shouldUploadToYandex && (typeof p === 'number' || p?.percent !== undefined)) {
+        emitYandexProgress({
+          stage: 'building',
+          role: 'SOUND_ENGINEER',
+          episodeId: episode?.id,
+          episodeNumber: episode?.number,
+          percent: pct,
+          message: p?.message || 'Сборка материалов для звукорежиссёра...'
+        });
+      }
     };
 
     // If exporting from Timing with timed tracks & audioClips, render clean timed tracks with stitched fixes!
@@ -736,14 +812,51 @@ function registerExportHandlers(getData, mainWindow) {
       }
 
       onProgress({ percent: 100 });
-      return {
+      const timingRes = {
         success: true,
         targetDir: exportDir,
-        exportedTracksCount: renderedTracks.length
+        exportedTracksCount: renderedTracks.length,
+        yandexUrl: null
+      };
+
+      if (!shouldUploadToYandex) {
+        return timingRes;
+      }
+
+      const { uploadExportAndResolveLink } = require('../services/ExportYandexUploadService.cjs');
+      const yandexRes = await uploadExportAndResolveLink({
+        episode,
+        exportDir,
+        role: 'SOUND_ENGINEER',
+        config,
+        getData,
+        saveData: persistSaveData,
+        projectsData,
+        onStageProgress: (st) => {
+          const overallPct = Math.min(100, 60 + Math.round((Number(st.percent || 0) / 100) * 40));
+          const win = getWin();
+          if (win && !win.isDestroyed()) win.webContents.send('ffmpeg-progress', overallPct);
+          emitYandexProgress({ ...st, percent: overallPct });
+        }
+      });
+
+      const win = getWin();
+      if (win && !win.isDestroyed() && yandexRes.episode) {
+        win.webContents.send('episode-updated', yandexRes.episode);
+      }
+
+      return {
+        ...timingRes,
+        yandexUrl: yandexRes.yandexUrl,
+        remoteFolder: yandexRes.remoteFolder,
+        uploadedFiles: yandexRes.uploadedFiles,
+        uploadedCount: yandexRes.uploadedCount,
+        role: 'SOUND_ENGINEER',
+        episode: yandexRes.episode
       };
     }
 
-    return await ExportService.exportSoundEngineerFiles({
+    const stdRes = await ExportService.exportSoundEngineerFiles({
       episode,
       targetDir: exportDir,
       options: {
@@ -763,6 +876,40 @@ function registerExportHandlers(getData, mainWindow) {
       participantsData,
       onProgress
     });
+
+    if (!shouldUploadToYandex) return stdRes;
+
+    const { uploadExportAndResolveLink } = require('../services/ExportYandexUploadService.cjs');
+    const yandexRes = await uploadExportAndResolveLink({
+      episode,
+      exportDir: stdRes?.targetDir || exportDir,
+      role: 'SOUND_ENGINEER',
+      config,
+      getData,
+      saveData: persistSaveData,
+      projectsData,
+      onStageProgress: (st) => {
+        const overallPct = Math.min(100, 60 + Math.round((Number(st.percent || 0) / 100) * 40));
+        const win = getWin();
+        if (win && !win.isDestroyed()) win.webContents.send('ffmpeg-progress', overallPct);
+        emitYandexProgress({ ...st, percent: overallPct });
+      }
+    });
+
+    const win = getWin();
+    if (win && !win.isDestroyed() && yandexRes.episode) {
+      win.webContents.send('episode-updated', yandexRes.episode);
+    }
+
+    return {
+      ...stdRes,
+      yandexUrl: yandexRes.yandexUrl,
+      remoteFolder: yandexRes.remoteFolder,
+      uploadedFiles: yandexRes.uploadedFiles,
+      uploadedCount: yandexRes.uploadedCount,
+      role: 'SOUND_ENGINEER',
+      episode: yandexRes.episode
+    };
   }));
 
   ipcMain.handle('export-get-default-dir', wrapIpcHandler(async (event, { episode, role } = {}) => {

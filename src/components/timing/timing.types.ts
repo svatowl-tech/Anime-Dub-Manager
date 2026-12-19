@@ -80,6 +80,37 @@ export interface AudioClip {
   overlapRoleDisabled?: boolean; // Explicitly disabled intentional overlap mode by user
   timingNotRequired?: boolean;   // Phrase within subtitle bounds or tail <= 30% of sub duration
   timingNotRequiredReason?: string;
+  // Precision Timing Engine metadata (optional, backwards-compatible)
+  coverageGroupId?: string;
+  globalTrackOffsetSec?: number;
+  edgeAutoExtended?: {
+    leftMs: number;
+    rightMs: number;
+    antiClickFadeMs?: number;
+  };
+  edgeCutoffWarning?: {
+    side: 'left' | 'right' | 'both';
+    leftEdgeDb?: number;
+    rightEdgeDb?: number;
+    reason: string;
+    clampedByNeighbor?: boolean;
+  };
+}
+
+export interface TrackOffsetMetadata {
+  detectedTrackOffsetSec: number;
+  originalRawOffsetSec: number;
+  confidence: number;
+  matchedCount: number;
+  method: 'vocals_xcorr' | 'onset_consensus' | 'combined' | 'none';
+}
+
+export interface StitchIntegrityErrorState {
+  message: string;
+  reasons: string[];
+  tracksBefore: number;
+  tracksAfter: number;
+  timestamp: string;
 }
 
 export interface IntentionalOverlapTrackEntry {
@@ -106,7 +137,7 @@ export interface IntentionalOverlapMoment {
   tracks: IntentionalOverlapTrackEntry[];
 }
 
-export type TimingIssueType = 'overlap' | 'desync' | 'missing' | 'orphan';
+export type TimingIssueType = 'overlap' | 'desync' | 'missing' | 'orphan' | 'cutoff';
 
 export interface TimingIssue {
   id: string;
@@ -239,7 +270,7 @@ export interface OperationLogEntry {
 
 export type TrackHeightMode = 'standard' | 'compact' | 'fit';
 export type VideoWindowSize = 'S' | 'M' | 'L';
-export type IssueFilterType = 'all' | 'overlap' | 'desync' | 'missing' | 'orphan';
+export type IssueFilterType = 'all' | 'overlap' | 'desync' | 'missing' | 'orphan' | 'cutoff';
 
 export interface DraggingClipState {
   clipId: string;

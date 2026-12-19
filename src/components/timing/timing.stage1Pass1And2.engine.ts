@@ -30,6 +30,9 @@ import {
   rescueCrossRoleMissingSubtitles,
 } from './timing.edgeRules.service';
 import { ensureOriginalVocalsBuffer } from './timing.waveform';
+import { applyGlobalOffsetToClips, detectGlobalTrackOffset } from './timing.globalOffset';
+import { isSubtitleCoveredInTrackGroup } from './timing.splitTrackPool';
+import { analyzeAndHealClipEdgeCutoffs, collectEdgeCutoffIssues } from './timing.edgeCutoff';
 
 export interface Stage1Pass1And2Params {
   tracks: Track[];
@@ -133,6 +136,33 @@ export async function runStage1Pass1And2Engine({
       }
     }
     setIsSilenceRemoved(true);
+  }
+
+  // Global Track Offset Alignment: if a dubber recorded against a different video cut,
+  // detect the constant track-wide offset (±60s) and shift the entire track before matching.
+  for (const track of tracks) {
+    if (isFixTrack(track)) continue;
+    const tClips = currentClips[track.id] || [];
+    if (tClips.length < TIMING_RULES.GLOBAL_OFFSET_MIN_MATCHED_PHRASES) continue;
+    if (tClips.some(c => typeof c.globalTrackOffsetSec === 'number' && Math.abs(c.globalTrackOffsetSec) >= 0.1)) continue;
+    const trSubs = trackSubLinesMap[track.id] || [];
+    if (trSubs.length < TIMING_RULES.GLOBAL_OFFSET_MIN_MATCHED_PHRASES) continue;
+
+    const offsetRes = detectGlobalTrackOffset({
+      audioBuffer: audioBuffersRef.current[track.id],
+      vocalsBuffer: vocalsBuf ?? undefined,
+      phraseStartsSec: tClips.map(c => c.clipStartSec + (c.offsetSec || 0)),
+      subLines: trSubs,
+    });
+
+    if (offsetRes.shouldApply) {
+      currentClips[track.id] = applyGlobalOffsetToClips(tClips, offsetRes.offsetSec);
+      const sign = offsetRes.offsetSec >= 0 ? '+' : '';
+      addLog(
+        `🧭 [Общий сдвиг дорожки] «${track.participant || track.dubberName}»: ${sign}${offsetRes.offsetSec.toFixed(2)}с (${offsetRes.reason}) — вся дорожка сдвинута до точной подгонки.`,
+        'info'
+      );
+    }
   }
 
   const updatedClips: Record<string, AudioClip[]> = {};
@@ -653,7 +683,6 @@ export async function runStage1Pass1And2Engine({
     const dubberName = track.participant || track.dubberName || 'Даббер';
     const characterName = track.character || track.characterName || 'Персонаж';
     const trSubs = [...(trackSubLinesMap[track.id] || [])].sort((a, b) => a.startSec - b.startSec);
-    const mappedClips = updatedClips[track.id] || [];
 
     for (let sIdx = 0; sIdx < trSubs.length; sIdx++) {
       const sub = trSubs[sIdx];
@@ -661,15 +690,16 @@ export async function runStage1Pass1And2Engine({
       if (rescuedSubKeys.has(`${track.id}_${subIdStr}`)) continue;
 
       const subDur = Math.max(0.25, sub.endSec - sub.startSec);
-      const hasAudioCover = mappedClips.some(c => {
-        if (c.coveredSubIds?.includes(subIdStr) || c.matchedSubId === subIdStr) return true;
-        if (c.isPhysics) return false;
-        const cStart = c.clipStartSec + (c.offsetSec || 0);
-        const cEnd = cStart + c.durationSec;
-        const ov = Math.min(cEnd, sub.endSec + 0.25) - Math.max(cStart, sub.startSec - 0.25);
-        return ov >= Math.min(0.28, subDur * 0.35);
+      const groupCoverage = isSubtitleCoveredInTrackGroup({
+        trackId: track.id,
+        subIdStr,
+        sub,
+        tracks,
+        clipsMap: updatedClips,
+        rescuedSubKeys,
+        toleranceSec: 0.25,
       });
-      if (hasAudioCover) continue;
+      if (groupCoverage.covered) continue;
 
       const voicedByOtherDubber = tracks.some(otherTr => {
         if (otherTr.id === track.id || isFixTrack(otherTr)) return false;
@@ -713,6 +743,30 @@ export async function runStage1Pass1And2Engine({
         });
       }
     }
+  }
+
+  // Edge Cutoff Detection & Safe Auto-Extension (for clipped ends and fix splices)
+  let totalAutoExtended = 0;
+  let totalRemainingCutoffs = 0;
+  for (const track of tracks) {
+    const healed = analyzeAndHealClipEdgeCutoffs({
+      clips: updatedClips[track.id] || [],
+      audioBuffers: audioBuffersRef.current,
+      defaultTrackId: track.id,
+    });
+    updatedClips[track.id] = healed.clips;
+    totalAutoExtended += healed.autoExtendedCount;
+    totalRemainingCutoffs += healed.remainingCutoffCount;
+  }
+  const cutoffIssues = collectEdgeCutoffIssues(updatedClips);
+  if (cutoffIssues.length > 0) {
+    newIssues.push(...cutoffIssues);
+  }
+  if (totalAutoExtended > 0 || totalRemainingCutoffs > 0) {
+    addLog(
+      `🎚 [Проверка краёв громкости] Автодотянуто клипов: ${totalAutoExtended}, невылеченных обрывов подсвечено: ${totalRemainingCutoffs}.`,
+      totalRemainingCutoffs > 0 ? 'warn' : 'info'
+    );
   }
 
   return {

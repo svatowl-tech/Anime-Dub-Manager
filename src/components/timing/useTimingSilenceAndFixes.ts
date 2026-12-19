@@ -8,6 +8,7 @@ import { TimingSettings } from '../TimingSettingsModal';
 import {
   AudioClip,
   NoiseCalibration,
+  StitchIntegrityErrorState,
 } from './timing.types';
 import {
   calculateTextSimilarity,
@@ -20,6 +21,11 @@ import {
   detectSpeechIntervals,
   detectClipSpeechBounds,
 } from './timing.dsp';
+import {
+  matchFixTrackToMainTrack,
+  validatePostStitchIntegrity,
+} from './timing.stitchIntegrity';
+import { analyzeAndHealClipEdgeCutoffs } from './timing.edgeCutoff';
 
 export interface UseTimingSilenceAndFixesParams {
   tracks: Track[];
@@ -42,6 +48,7 @@ export interface UseTimingSilenceAndFixesParams {
   updateProcess: (title: string, detail: string, progress: number, stepCurrent?: number, stepTotal?: number) => void;
   clearProcess: () => void;
   addLog: (msg: string, level?: 'info' | 'success' | 'warn' | 'error') => void;
+  onStitchIntegrityError?: (err: StitchIntegrityErrorState | null) => void;
 }
 
 export function useTimingSilenceAndFixes({
@@ -65,6 +72,7 @@ export function useTimingSilenceAndFixes({
   updateProcess,
   clearProcess,
   addLog,
+  onStitchIntegrityError,
 }: UseTimingSilenceAndFixesParams) {
   // PIPELINE STEP 3: "Удалить тишину" — Real VAD Silence Cutting with Noise Floor Auto-Calibration on ALL tracks
   const handleCutSilence = async () => {
@@ -231,12 +239,49 @@ export function useTimingSilenceAndFixes({
 
   // PIPELINE STEP 4: "Применить фиксы" — Two-Scenario Fix Stitching (Full Replacement vs Targeted Splicing with Boundary Protection)
   const handleStitchFixes = async () => {
+    // Atomic Pre-Stitch Snapshot (for guaranteed lossless rollback on any integrity violation)
+    const snapshotTracks: Track[] = tracks.map(t => ({ ...t }));
+    const snapshotClips: Record<string, AudioClip[]> = {};
+    for (const [k, list] of Object.entries(audioClips)) {
+      snapshotClips[k] = (list || []).map(c => ({ ...c }));
+    }
+    const snapshotBuffers: Record<string, AudioBuffer> = { ...audioBuffersRef.current };
+    const snapshotElements: Record<string, HTMLAudioElement> = { ...audioElementsRef.current };
+    const snapshotNormMetrics: Record<string, NormalizationMetrics> = { ...normalizationMetrics };
+
+    const rollbackWithError = (reasons: string[], tracksAfterCount: number) => {
+      audioBuffersRef.current = snapshotBuffers;
+      audioElementsRef.current = snapshotElements;
+      setTracks(snapshotTracks);
+      setAudioClips(snapshotClips);
+      setNormalizationMetrics(snapshotNormMetrics);
+      setIsFixesStitched(false);
+
+      const errorState: StitchIntegrityErrorState = {
+        message: 'Вшитие фиксов заблокировано и отменено — исходные дорожки полностью сохранены.',
+        reasons,
+        tracksBefore: snapshotTracks.filter(t => !isFixTrack(t)).length,
+        tracksAfter: tracksAfterCount,
+        timestamp: new Date().toLocaleTimeString(),
+      };
+      onStitchIntegrityError?.(errorState);
+      reasons.forEach(r => addLog(`🛑 [Откат вшития фиксов] ${r}`, 'error'));
+      toast.error(`${errorState.message} ${reasons[0] || ''}`, { duration: 7000 });
+    };
+
     try {
+      onStitchIntegrityError?.(null);
       setIsLoading(true);
       updateProcess('3. Вшитие фиксов', 'Анализ дорожек фиксов и классификация (полный перезапис / точечный фикс)...', 10);
-      addLog('Запуск вшивания фиксов: проверка типа фикса (полная замена или точечное вшивание с защитой концов фраз)...', 'info');
+      addLog('Запуск вшивания фиксов с защитой целостности и снимком отката...', 'info');
 
-      const updatedClips = { ...audioClips };
+      const updatedClips: Record<string, AudioClip[]> = {};
+      for (const [k, list] of Object.entries(snapshotClips)) {
+        updatedClips[k] = (list || []).map(c => ({ ...c }));
+      }
+      const nextTrackFilePaths: Record<string, string> = {};
+      const mergedFixTrackIds = new Set<string>();
+      const replacedFullTrackIds = new Set<string>();
       let appliedCount = 0;
 
       // Group tracks by actor
@@ -379,28 +424,20 @@ export function useTimingSilenceAndFixes({
 
           const fixDuration = fixBuf ? fixBuf.duration : (fixClips[fixClips.length - 1]?.clipStartSec || 0);
 
-          const strippedId = fixTrack.id.replace(/_fix(?:_\d+)?$/, '');
-          const fixIdxMatch = fixTrack.id.match(/_fix_(\d+)$/);
-          const fixTrackNum = fixIdxMatch ? parseInt(fixIdxMatch[1], 10) : (fixTrack as any).subTrackIndex;
-
-          let bestMainTrackForFull =
-            mainTracks.find(mt => mt.id === (fixTrack as any).targetMainTrackId) ||
-            (fixTrackNum ? mainTracks.find(mt => (mt as any).subTrackIndex === fixTrackNum) : null) ||
-            mainTracks.find(mt => mt.id === strippedId) ||
-            mainTracks[0];
-          if (!mainTracks.some(mt => mt.id === (fixTrack as any).targetMainTrackId || mt.id === strippedId || (fixTrackNum && (mt as any).subTrackIndex === fixTrackNum))) {
-            let bestDurDiff = Infinity;
-            for (const mt of mainTracks) {
-              const buf = audioBuffersRef.current[mt.id];
-              const mtClips = updatedClips[mt.id] || [];
-              const dur = buf ? buf.duration : (mtClips[mtClips.length - 1]?.clipStartSec || 0);
-              const diff = Math.abs(dur - fixDuration);
-              if (diff < bestDurDiff) {
-                bestDurDiff = diff;
-                bestMainTrackForFull = mt;
-              }
-            }
+          const matchRes = matchFixTrackToMainTrack({
+            fixTrack,
+            mainTracks,
+            audioBuffers: audioBuffersRef.current,
+            clipsMap: updatedClips,
+          });
+          if (!matchRes.mainTrack) {
+            addLog(
+              `⚠️ [Пропущен фикс] ${matchRes.matchReason} — дорожка фикса сохранена без удаления.`,
+              'warn'
+            );
+            continue;
           }
+          const bestMainTrackForFull = matchRes.mainTrack;
 
           const targetClips = updatedClips[bestMainTrackForFull.id] || [];
           const mainSubs = trackSubLinesMap[bestMainTrackForFull.id] || [];
@@ -457,7 +494,9 @@ export function useTimingSilenceAndFixes({
                 [bestMainTrackForFull.id]: prev[fixTrack.id] || normalizationMetrics[fixTrack.id]
               }));
             }
-            bestMainTrackForFull.filePath = fixTrack.filePath || bestMainTrackForFull.filePath;
+            if (fixTrack.filePath) {
+              nextTrackFilePaths[bestMainTrackForFull.id] = fixTrack.filePath;
+            }
             const replacedClips = fixClips.map((fc, idx) => {
               const nearSub = mainSubs.find(s => Math.abs(s.startSec - fc.clipStartSec) <= 2.2) || mainSubs[idx];
               return {
@@ -473,6 +512,8 @@ export function useTimingSilenceAndFixes({
             });
             updatedClips[bestMainTrackForFull.id] = replacedClips;
             delete updatedClips[fixTrack.id];
+            mergedFixTrackIds.add(fixTrack.id);
+            replacedFullTrackIds.add(bestMainTrackForFull.id);
             appliedCount += fixClips.length;
           } else {
             // SCENARIO 2: Targeted Fix Splicing
@@ -675,34 +716,82 @@ export function useTimingSilenceAndFixes({
               );
             }
 
-            delete updatedClips[fixTrack.id];
-            addLog(`⚡ Вшито ${fixAppliedOnTrack} точечных фраз фикса для даббера «${actorNick}» строго по таймкодам.`, 'success');
+            if (fixAppliedOnTrack > 0) {
+              delete updatedClips[fixTrack.id];
+              mergedFixTrackIds.add(fixTrack.id);
+              addLog(`⚡ Вшито ${fixAppliedOnTrack} точечных фраз фикса для даббера «${actorNick}» строго по таймкодам.`, 'success');
+            } else {
+              addLog(`⚠️ Фикс-дорожка «${fixTrack.participant || fixTrack.id}» не дала совпадений — сохранена без удаления.`, 'warn');
+            }
           }
         }
       }
 
-      setTracks(prev =>
-        prev
-          .filter(t => !isFixTrack(t))
-          .map(t => {
-            const firstFixClip = (updatedClips[t.id] || []).find(c => c.isFix && c.sourceAudioPath && c.id.includes('_fullfix_'));
-            if (firstFixClip && firstFixClip.sourceAudioPath) {
-              return { ...t, filePath: firstFixClip.sourceAudioPath };
-            }
-            return t;
-          })
-      );
-      setAudioClips(updatedClips);
-      setIsFixesStitched(true);
+      // Build candidate post-stitch tracks: remove ONLY fix tracks that were explicitly merged successfully
+      const nextTracks: Track[] = snapshotTracks
+        .filter(t => !(isFixTrack(t) && mergedFixTrackIds.has(t.id)))
+        .map(t => {
+          const overridePath = nextTrackFilePaths[t.id];
+          if (overridePath) {
+            return { ...t, filePath: overridePath };
+          }
+          const firstFixClip = (updatedClips[t.id] || []).find(c => c.isFix && c.sourceAudioPath && c.id.includes('_fullfix_'));
+          if (firstFixClip && firstFixClip.sourceAudioPath) {
+            return { ...t, filePath: firstFixClip.sourceAudioPath };
+          }
+          return t;
+        });
 
-      if (appliedCount > 0) {
-        toast.success(`Применено фиксов: ${appliedCount}! Концы фраз и полнота субтитров проверены и защищены.`);
+      // Run Post-Stitch Integrity Gate BEFORE committing any state!
+      const integrity = validatePostStitchIntegrity({
+        tracksBefore: snapshotTracks,
+        clipsBefore: snapshotClips,
+        tracksAfter: nextTracks,
+        clipsAfter: updatedClips,
+        replacedFullTrackIds,
+      });
+
+      if (!integrity.ok) {
+        rollbackWithError(integrity.reasons, nextTracks.filter(t => !isFixTrack(t)).length);
+        return;
+      }
+
+      // Edge Cutoff Detection & Safe Auto-Extension on stitched splices and main tracks
+      let extendedAfterStitch = 0;
+      let remainingCutoffs = 0;
+      for (const tr of nextTracks) {
+        if (isFixTrack(tr)) continue;
+        const healed = analyzeAndHealClipEdgeCutoffs({
+          clips: updatedClips[tr.id] || [],
+          audioBuffers: audioBuffersRef.current,
+          defaultTrackId: tr.id,
+        });
+        updatedClips[tr.id] = healed.clips;
+        extendedAfterStitch += healed.autoExtendedCount;
+        remainingCutoffs += healed.remainingCutoffCount;
+      }
+
+      setTracks(nextTracks);
+      setAudioClips(updatedClips);
+      setIsFixesStitched(mergedFixTrackIds.size > 0);
+
+      if (extendedAfterStitch > 0 || remainingCutoffs > 0) {
+        addLog(
+          `🎚 [Проверка стыков фиксов] Автодотянуто краёв: ${extendedAfterStitch}, резких обрывов подсвечено: ${remainingCutoffs}.`,
+          remainingCutoffs > 0 ? 'warn' : 'info'
+        );
+      }
+
+      const unmergedFixCount = snapshotTracks.filter(t => isFixTrack(t) && !mergedFixTrackIds.has(t.id)).length;
+      if (unmergedFixCount > 0) {
+        toast.warning(`Вшито фраз: ${appliedCount}. Несопоставленных фикс-дорожек сохранено: ${unmergedFixCount} — проверьте вручную.`);
+      } else if (appliedCount > 0) {
+        toast.success(`Применено фиксов: ${appliedCount}! Целостность всех ${integrity.details.mainTracksAfter} дорожек подтверждена.`);
       } else {
         toast.info('Все актуальные фиксы уже вшиты.');
       }
     } catch (err: any) {
-      addLog(`❌ Ошибка применения фиксов: ${err.message}`, 'error');
-      toast.error(`Ошибка применения фиксов: ${err.message}`);
+      rollbackWithError([err?.message || 'Непредвиденная ошибка вшития фиксов'], tracks.filter(t => !isFixTrack(t)).length);
     } finally {
       setIsLoading(false);
       clearProcess();

@@ -701,6 +701,7 @@ export const useAssEditorActions = (
           targetDir, 
           skipConversion, 
           smartExport,
+          uploadToYandex: Boolean(uploadToYandex),
           additionalProcessing,
           autoApplyFixes,
           includeSubtitles: includeSubtitles ?? true,
@@ -708,7 +709,11 @@ export const useAssEditorActions = (
           selectedTrackIds: Array.isArray(selectedTrackIds) ? selectedTrackIds : undefined
         },
         metadata: {
-          title: `Экспорт ${roleName}: ${currentEpisode.project?.title} - Серия ${currentEpisode.number}`
+          title: `Экспорт ${roleName}: ${currentEpisode.project?.title} - Серия ${currentEpisode.number}`,
+          episodeId: currentEpisode.id,
+          roleName: state.exportRole,
+          projectId: currentEpisode.projectId,
+          targetDir
         }
       });
       

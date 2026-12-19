@@ -18,6 +18,16 @@ on:
         type: boolean
         required: false
         default: false
+      macos_runner:
+        description: 'Preferred macOS desktop build runner (auto tries macos-15-intel with macos-15 fallback)'
+        type: choice
+        required: false
+        default: 'auto'
+        options:
+          - auto
+          - macos-15-intel
+          - macos-15
+          - macos-latest
 
 permissions:
   contents: write
@@ -296,7 +306,7 @@ jobs:
               out/ai_env.zip
             artifact_name: AI_env-Windows-x64
           - name: macOS (Apple Silicon arm64)
-            os: macos-latest
+            os: macos-15
             tag: macos_arm64
             release_files: |
               out/ai_env_macos_arm64.zip
@@ -355,8 +365,9 @@ jobs:
           node-version: 22
 
       - name: Build Portable AI Environment
-        run: python scripts/build-ai-env.py --tag ${{ matrix.platform.tag }}
+        run: python scripts/build-ai-env.py --tag ${{ matrix.platform.tag }} --skip-system-deps
         env:
+          PYTHONUNBUFFERED: "1"
           PYTHONIOENCODING: "utf-8"
           PYTHONUTF8: "1"
           AENEAS_WITH_CEW: "False"
@@ -364,8 +375,9 @@ jobs:
 
       - name: Build CUDA Addon Package (cu121 — Windows & Linux x64)
         if: matrix.platform.tag == 'windows_x64' || matrix.platform.tag == 'linux_x64'
-        run: python scripts/build-ai-env.py --tag ${{ matrix.platform.tag }} --cuda-addon --cuda-variant cu121
+        run: python scripts/build-ai-env.py --tag ${{ matrix.platform.tag }} --cuda-addon --cuda-variant cu121 --skip-system-deps
         env:
+          PYTHONUNBUFFERED: "1"
           PYTHONIOENCODING: "utf-8"
           PYTHONUTF8: "1"
           AENEAS_WITH_CEW: "False"
@@ -373,8 +385,9 @@ jobs:
 
       - name: Build CUDA Pascal Addon Package (cu118 — P104-100 / sm_61 & Legacy Drivers)
         if: matrix.platform.tag == 'windows_x64' || matrix.platform.tag == 'linux_x64'
-        run: python scripts/build-ai-env.py --tag ${{ matrix.platform.tag }} --cuda-addon --cuda-variant pascal
+        run: python scripts/build-ai-env.py --tag ${{ matrix.platform.tag }} --cuda-addon --cuda-variant pascal --skip-system-deps
         env:
+          PYTHONUNBUFFERED: "1"
           PYTHONIOENCODING: "utf-8"
           PYTHONUTF8: "1"
           AENEAS_WITH_CEW: "False"
@@ -668,7 +681,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-  # 5. Build Desktop Application Binaries for Windows, macOS, and Linux
+  # 5. Build Desktop Application Binaries for Windows and Linux
   build_binaries:
     name: Build Desktop (${{ matrix.platform.name }})
     needs: prepare_release
@@ -685,14 +698,6 @@ jobs:
               out/*.blockmap
               out/latest.yml
             artifact_name: AnimeDubManager-Windows-binaries
-          - name: macOS (x64 / Universal)
-            os: macos-latest
-            release_files: |
-              out/*.dmg
-              out/*.zip
-              out/*.blockmap
-              out/latest-mac.yml
-            artifact_name: AnimeDubManager-macOS-binaries
           - name: Linux (AppImage / DEB)
             os: ubuntu-latest
             release_files: |
@@ -746,9 +751,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: assets/bin
-          key: ${{ runner.os }}-ffmpeg-${{ hashFiles('scripts/download-ffmpeg.js') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-ffmpeg-v2-${{ hashFiles('scripts/download-ffmpeg.js') }}
           restore-keys: |
-            ${{ runner.os }}-ffmpeg-
+            ${{ runner.os }}-${{ runner.arch }}-ffmpeg-v2-
 
       - name: Download & Setup FFmpeg Binaries
         run: node scripts/download-ffmpeg.js
@@ -785,11 +790,58 @@ jobs:
           name: ${{ matrix.platform.artifact_name }}
           path: |
             out/*.exe
-            out/*.dmg
-            out/*.zip
             out/*.AppImage
             out/*.deb
           if-no-files-found: warn
+
+  # 5b. Build macOS Desktop Binaries (x64 + arm64) on Intel pool first to avoid macOS arm64 queue timeouts,
+  #     with automatic fallback to macos-15 (Apple Silicon) if primary runner acquisition or build fails.
+  build_macos_primary:
+    name: Build Desktop (macOS x64 / arm64)
+    needs: prepare_release
+    runs-on: ${{ inputs.macos_runner == 'macos-15' && 'macos-15' || (inputs.macos_runner == 'macos-latest' && 'macos-latest' || 'macos-15-intel') }}
+    timeout-minutes: 60
+    steps:
+      - name: Checkout release commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare_release.outputs.tag_name }}
+          sparse-checkout: |
+            /*
+            !*.mp4
+            !*.mkv
+            !*.avi
+          sparse-checkout-cone-mode: false
+
+      - name: Build & Publish macOS Desktop Installers
+        uses: ./.github/actions/build-macos-desktop
+        with:
+          tag_name: ${{ needs.prepare_release.outputs.tag_name }}
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+
+  build_macos_fallback:
+    name: Build Desktop (macOS Fallback Runner)
+    needs: [prepare_release, build_macos_primary]
+    if: ${{ !cancelled() && needs.prepare_release.result == 'success' && needs.build_macos_primary.result == 'failure' }}
+    runs-on: ${{ (inputs.macos_runner == 'macos-15' || inputs.macos_runner == 'macos-latest') && 'macos-15-intel' || 'macos-15' }}
+    timeout-minutes: 60
+    steps:
+      - name: Checkout release commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare_release.outputs.tag_name }}
+          sparse-checkout: |
+            /*
+            !*.mp4
+            !*.mkv
+            !*.avi
+          sparse-checkout-cone-mode: false
+
+      - name: Build & Publish macOS Desktop Installers (Fallback)
+        uses: ./.github/actions/build-macos-desktop
+        with:
+          tag_name: ${{ needs.prepare_release.outputs.tag_name }}
+          github_token: ${{ secrets.GITHUB_TOKEN }}
 
   # 6. Build & Push Multi-Arch Docker Image (amd64 + arm64) to GHCR for Umbrel OS
   build_umbrel_docker:

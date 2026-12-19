@@ -127,8 +127,34 @@ const TombstoneSchema = z.object({
   deletedAt: z.string(),
 }).passthrough();
 
+const ProjectDomainRecordSchema = z.object({
+  id: z.string(),
+  projectId: z.string().optional(),
+  projectTitle: z.string().optional().nullable(),
+  normalizedTitle: z.string().optional().nullable(),
+  createdAt: z.string().optional().nullable(),
+  updatedAt: z.string().optional().nullable(),
+}).passthrough();
+
+const ALL_MANAGED_FILES = [
+  'deleted_projects.json',
+  'deleted_episodes.json',
+  'participants.json',
+  'project_states.json',
+  'project_aliases.json',
+  'project_templates.json',
+  'project_links.json',
+  'projects.json',
+  'episodes.json',
+  'config.json',
+];
+
 const Schemas = {
   'participants.json': z.array(ParticipantSchema),
+  'project_states.json': z.array(ProjectDomainRecordSchema),
+  'project_aliases.json': z.array(ProjectDomainRecordSchema),
+  'project_templates.json': z.array(ProjectDomainRecordSchema),
+  'project_links.json': z.array(ProjectDomainRecordSchema),
   'projects.json': z.array(ProjectSchema),
   'episodes.json': z.array(EpisodeSchema),
   'deleted_episodes.json': z.array(TombstoneSchema),
@@ -176,7 +202,7 @@ class DataManager {
     if (!this.baseDir) return;
     try {
       await fs.mkdir(this.baseDir, { recursive: true });
-      const files = ['deleted_projects.json', 'deleted_episodes.json', 'participants.json', 'projects.json', 'episodes.json', 'config.json'];
+      const files = ALL_MANAGED_FILES;
       
       for (const file of files) {
         const localPath = path.join(this.userDataPath, file);
@@ -341,6 +367,22 @@ class DataManager {
     return newQueue;
   }
 
+  /**
+   * Wait for all pending serialized save operations across all files to settle.
+   */
+  async flushAllSaveQueues() {
+    const pending = Array.from(this.saveQueues.values());
+    if (pending.length === 0) return;
+    await Promise.allSettled(pending);
+  }
+
+  /**
+   * Clear in-memory JSON cache (e.g. after restoring from a snapshot).
+   */
+  clearCache() {
+    this.cache.clear();
+  }
+
   async _performSave(filename, data) {
     const filePath = path.join(this.userDataPath, filename);
 
@@ -492,4 +534,5 @@ class DataManager {
   }
 }
 
+DataManager.ALL_MANAGED_FILES = ALL_MANAGED_FILES;
 module.exports = DataManager;

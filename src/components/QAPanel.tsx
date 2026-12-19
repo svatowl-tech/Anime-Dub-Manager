@@ -2,8 +2,10 @@ import { useEffect, useState, useCallback, useMemo } from 'react';
 import { toast } from 'sonner';
 import { Episode, Participant, Track } from '../types';
 import { TrackSidebar } from './qa/TrackSidebar';
-import { generateFixesIssuedMessage } from '../lib/templates';
+import { generateFixesIssuedMessage, generateSoundEngineerMessage } from '../lib/templates';
 import { getParticipants } from '../services/dbService';
+import { ipcSafe } from '../lib/ipcSafe';
+import { TelegramMessageModal } from './TelegramMessageModal';
 import { NormalizationMetrics } from '../lib/qa/audioNormalizer';
 import { detectEpisodeGaps, MissingLineDetection, GapDetectionOptions, QAScanReport } from '../lib/qa/missingLinesDetector';
 import { DEFAULT_QA_DETECTION_SETTINGS } from '../lib/qa/detector/missingLinesTypes';
@@ -36,6 +38,11 @@ export default function QAPanel({ currentEpisode, onRefresh, onNavigate }: QAPan
   const [isMessageModalOpen, setIsMessageModalOpen] = useState(false);
   const [isMessageCopied, setIsMessageCopied] = useState(false);
   const [isExportModalOpen, setIsExportModalOpen] = useState(false);
+  const [seMessageModal, setSeMessageModal] = useState<{
+    isOpen: boolean;
+    message: string;
+    yandexUrl: string | null;
+  }>({ isOpen: false, message: '', yandexUrl: null });
   const [isUploading] = useState(false);
   const [isBaking, setIsBaking] = useState(false);
   const [bakeProgress, setBakeProgress] = useState(0);
@@ -105,6 +112,38 @@ export default function QAPanel({ currentEpisode, onRefresh, onNavigate }: QAPan
       }
     }).catch(() => {});
   }, []);
+
+  useEffect(() => {
+    const unsubCompleted = ipcSafe.on('task-completed', async (data: any) => {
+      const { task, result } = data || {};
+      if (task?.type !== 'export-sound-engineer-files' || !currentEpisode) return;
+      const taskEpId = task?.metadata?.episodeId || result?.episode?.id;
+      if (taskEpId && taskEpId !== currentEpisode.id) return;
+
+      const epMerged = {
+        ...currentEpisode,
+        ...(result?.episode || {}),
+      };
+      const resolvedUrl =
+        result?.yandexUrl ||
+        epMerged.yandexUrlSoundEngineer ||
+        epMerged.yandexUrl ||
+        '';
+      if (!resolvedUrl && !task?.payload?.uploadToYandex) return;
+
+      const parts = participants.length > 0 ? participants : await getParticipants().catch(() => []);
+      const msg = generateSoundEngineerMessage(epMerged as any, resolvedUrl, parts);
+      setSeMessageModal({
+        isOpen: true,
+        message: msg,
+        yandexUrl: resolvedUrl || null,
+      });
+      onRefresh();
+    });
+    return () => {
+      if (typeof unsubCompleted === 'function') unsubCompleted();
+    };
+  }, [currentEpisode, onRefresh, participants]);
 
   // Restore persisted QA results for current episode
   useEffect(() => {
@@ -554,6 +593,18 @@ export default function QAPanel({ currentEpisode, onRefresh, onNavigate }: QAPan
         bakeStatus={bakeStatus}
         confirmState={confirmState}
         setConfirmState={setConfirmState}
+      />
+
+      <TelegramMessageModal
+        isOpen={seMessageModal.isOpen}
+        onClose={() => setSeMessageModal(prev => ({ ...prev, isOpen: false }))}
+        message={seMessageModal.message}
+        onChangeMessage={(val) => setSeMessageModal(prev => ({ ...prev, message: val }))}
+        yandexUrl={seMessageModal.yandexUrl}
+        role="SOUND_ENGINEER"
+        episode={currentEpisode}
+        project={currentEpisode?.project}
+        participants={participants}
       />
     </div>
   );

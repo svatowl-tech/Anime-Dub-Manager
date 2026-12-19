@@ -177,6 +177,13 @@ async function startServer() {
   });
   taskQueue.on('task-completed', async (data: any) => {
     broadcastIpcEvent('task-completed', data);
+    if (
+      data.task &&
+      (data.task.type === 'export-dabber-files' || data.task.type === 'export-sound-engineer-files') &&
+      data.result?.episode
+    ) {
+      broadcastIpcEvent('episode-updated', data.result.episode);
+    }
     if (data.task && data.task.type === 'transcode-video' && data.task.metadata && data.task.metadata.episodeId) {
       try {
         const episodes = await getData('episodes.json');
@@ -209,8 +216,8 @@ async function startServer() {
   ApiController.registerApiHandlers(getData, saveData, getMainWindow, taskQueue);
   SyncController.registerSyncHandlers(getData, saveData, runtimeConfig.dataDir);
   MediaController.registerMediaHandlers(getData, getMainWindow, taskQueue, saveData);
-  ExportController.registerExportHandlers(getData, getMainWindow);
-  SystemController.registerSystemHandlers(getData, saveData, getMainWindow, taskQueue);
+  ExportController.registerExportHandlers(getData, getMainWindow, saveData);
+  SystemController.registerSystemHandlers(getData, saveData, getMainWindow, taskQueue, dataManager);
   SubtitleController.registerSubtitleHandlers(getData);
   WhisperController.registerWhisperHandlers(getData);
   LocalTranslateController.registerLocalTranslateHandlers();
@@ -692,14 +699,39 @@ async function startServer() {
     serveStaticDist();
   }
 
-  const shutdown = () => {
+  let serverShuttingDown = false;
+  const shutdown = async () => {
+    if (serverShuttingDown) return;
+    serverShuttingDown = true;
     inboxService.stopTelegramBotPoller();
     updateService.stopScheduler();
+    try {
+      const ShutdownSnapshotService = require('./electron/services/ShutdownSnapshotService.cjs');
+      const cfg = await dataManager.getData('config.json').catch(() => ({}));
+      await Promise.race([
+        ShutdownSnapshotService.createSnapshot({
+          dataManager,
+          getData,
+          userDataPath: runtimeConfig.dataDir,
+          baseDir: cfg?.baseDir || dataManager.baseDir || null,
+          trigger: 'shutdown',
+        }),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('Server shutdown snapshot timeout')), 4000)),
+      ]);
+    } catch (snapErr) {
+      console.error('[Server] Pre-shutdown snapshot error:', snapErr);
+    }
+    try {
+      await new Promise<void>((resolve) => {
+        httpServer.close(() => resolve());
+        setTimeout(resolve, 1000);
+      });
+    } catch {}
     killAllTrackedProcesses();
     process.exit(0);
   };
-  process.on('SIGINT', shutdown);
-  process.on('SIGTERM', shutdown);
+  process.on('SIGINT', () => { void shutdown(); });
+  process.on('SIGTERM', () => { void shutdown(); });
   process.on('exit', () => {
     inboxService.stopTelegramBotPoller();
     updateService.stopScheduler();

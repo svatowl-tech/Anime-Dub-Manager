@@ -741,6 +741,7 @@ export function useQAGapFixApplier({
           targetDir,
           skipConversion,
           smartExport,
+          uploadToYandex: Boolean(uploadToYandex),
           additionalProcessing,
           autoApplyFixes,
           includeSubtitles: includeSubtitles ?? true,
@@ -749,6 +750,9 @@ export function useQAGapFixApplier({
         },
         metadata: {
           title: `Экспорт Звукорежиссеру: ${currentEpisode.project?.title || 'Проект'} - Серия ${currentEpisode.number}`,
+          episodeId: currentEpisode.id,
+          roleName: 'SOUND_ENGINEER',
+          projectId: currentEpisode.projectId,
           targetDir
         }
       });

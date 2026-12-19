@@ -19,13 +19,13 @@ import argparse
 from datetime import datetime, timezone
 from pathlib import Path
 
-# Ensure UTF-8 stdout/stderr on Windows runners to prevent cp1252 encoding errors
-if hasattr(sys.stdout, 'reconfigure'):
-    try:
-        sys.stdout.reconfigure(encoding='utf-8', errors='replace')
-        sys.stderr.reconfigure(encoding='utf-8', errors='replace')
-    except Exception:
-        pass
+# Ensure UTF-8 line-buffered stdout/stderr on CI and Windows runners
+for _stream in (sys.stdout, sys.stderr):
+    if hasattr(_stream, 'reconfigure'):
+        try:
+            _stream.reconfigure(encoding='utf-8', errors='replace', line_buffering=True)
+        except Exception:
+            pass
 
 
 def clear_linux_elf_execstack(target_dir):
@@ -565,16 +565,34 @@ def build_ai_env(
     # System Dependencies for Aeneas Forced Alignment (espeak / espeak-ng)
     print("\n[STEP 4.1] Checking system dependencies for Aeneas (espeak / espeak-ng / ffmpeg)...")
     try:
+        is_ci_env = str(os.environ.get("CI", "")).lower() in ("1", "true", "yes") or str(os.environ.get("GITHUB_ACTIONS", "")).lower() in ("1", "true", "yes")
         has_espeak = bool(shutil.which("espeak-ng") or shutil.which("espeak"))
         has_ffmpeg = bool(shutil.which("ffmpeg"))
-        if skip_system_deps or (has_espeak and has_ffmpeg):
-            print("  [INFO] System dependencies already available or skipped.")
+        if skip_system_deps or (is_ci_env and not install_dir) or (has_espeak and has_ffmpeg):
+            print("  [INFO] System dependencies already available or skipped (portable CI build bundles FFmpeg separately).")
         elif is_linux:
             sudo_prefix = ["sudo", "-n"] if (hasattr(os, "geteuid") and os.geteuid() != 0 and shutil.which("sudo")) else []
             run_cmd(sudo_prefix + ["apt-get", "update"], check=False)
-            run_cmd(sudo_prefix + ["apt-get", "install", "-y", "--no-install-recommends", "espeak", "espeak-ng", "ffmpeg"], check=False)
+            missing_linux = []
+            if not has_espeak:
+                missing_linux.extend(["espeak", "espeak-ng"])
+            if not has_ffmpeg:
+                missing_linux.append("ffmpeg")
+            if missing_linux:
+                run_cmd(sudo_prefix + ["apt-get", "install", "-y", "--no-install-recommends"] + missing_linux, check=False)
         elif is_mac:
-            run_cmd(["brew", "install", "espeak", "ffmpeg"], check=False)
+            missing_mac = []
+            if not has_espeak:
+                missing_mac.append("espeak")
+            if not has_ffmpeg:
+                missing_mac.append("ffmpeg")
+            if missing_mac:
+                brew_env = {
+                    "HOMEBREW_NO_AUTO_UPDATE": "1",
+                    "HOMEBREW_NO_INSTALL_UPGRADE": "1",
+                    "HOMEBREW_NO_INSTALL_CLEANUP": "1",
+                }
+                run_cmd(["brew", "install"] + missing_mac, env=brew_env, check=False)
         elif is_win:
             print("  [INFO] Windows: Ensure eSpeak / eSpeak-NG binary is available in PATH or ai_env.")
     except Exception as espeak_err:

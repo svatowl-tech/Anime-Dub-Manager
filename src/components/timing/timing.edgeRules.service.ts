@@ -192,7 +192,7 @@ export function applyAdaptiveInternalPauseRuleOnTrack(params: {
       clip.internalPauseEdit ||
       clip.overlapResolvedLock ||
       (clip.coveredSubIds && clip.coveredSubIds.length > 1) ||
-      clip.durationSec < 0.70
+      clip.durationSec < TIMING_RULES.MIN_INTRA_SUB_SPLIT_PAUSE_SEC + 0.45
     ) {
       nextClips.push(clip);
       continue;
@@ -201,7 +201,7 @@ export function applyAdaptiveInternalPauseRuleOnTrack(params: {
     const sub = clip.matchedSubId
       ? trSubs.find(s => String(s.id) === String(clip.matchedSubId))
       : undefined;
-    if (!sub || (sub.endSec - sub.startSec) < 0.85) {
+    if (!sub || (sub.endSec - sub.startSec) < TIMING_RULES.MIN_INTRA_SUB_SPLIT_PAUSE_SEC + 0.45) {
       nextClips.push(clip);
       continue;
     }
@@ -210,18 +210,20 @@ export function applyAdaptiveInternalPauseRuleOnTrack(params: {
       audioBuffer,
       clip.sourceStartSec,
       clip.sourceEndSec,
-      TIMING_RULES.INTERNAL_PAUSE_MIN_SEC,
+      TIMING_RULES.MIN_INTRA_SUB_SPLIT_PAUSE_SEC,
       TIMING_RULES.INTERNAL_PAUSE_MAX_SEC,
       trackNoiseDb
     );
-    if (pauses.length === 0) {
+    // Strict rule: never split a phrase inside a subtitle unless internal pause is strictly > 2.0s
+    const validPauses = pauses.filter(p => p.pauseDurationSec > TIMING_RULES.MIN_INTRA_SUB_SPLIT_PAUSE_SEC);
+    if (validPauses.length === 0) {
       nextClips.push(clip);
       continue;
     }
 
-    // Analyze the most prominent internal pause
-    pauses.sort((a, b) => b.pauseDurationSec - a.pauseDurationSec);
-    const mainPause = pauses[0];
+    // Analyze the most prominent internal pause (> 2.0s)
+    validPauses.sort((a, b) => b.pauseDurationSec - a.pauseDurationSec);
+    const mainPause = validPauses[0];
     const relFrac = (mainPause.valleyCenterSec - clip.sourceStartSec) / Math.max(0.2, clip.sourceEndSec - clip.sourceStartSec);
 
     const origCheck = checkOriginalVocalsPauseInWindow(

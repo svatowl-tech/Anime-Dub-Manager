@@ -12,6 +12,11 @@ const {
   readJsonSafe,
   writeFileAtomic,
 } = require('./dataMerge.cjs');
+const {
+  hydrateProjectsWithDomainStores,
+  protectProjectFromDomainStores,
+  upsertProjectDomainStores,
+} = require('../services/ProjectDomainStoreService.cjs');
 
 function sanitizeFolderName(name) {
   return safeSanitizeFolder(name, 'Project');
@@ -22,6 +27,7 @@ const HARD_SKIP_DIR_NAMES = new Set([
   'torrents_temp',
   'torrents_meta',
   'backups',
+  '_adm_snapshots',
   'models',
   'temp',
   'cache',
@@ -1058,6 +1064,14 @@ async function scanAndRecoverAllProjects(getData, saveData, userDataPath, baseDi
     let projects = await getData('projects.json');
     if (!Array.isArray(projects)) projects = [];
 
+    // Hydrate DB projects from protected domain stores BEFORE disk reconciliation
+    const initialHydrated = await hydrateProjectsWithDomainStores(getData, saveData, projects, {
+      persistProjectsIfChanged: false,
+      protectArchiveStatus: true,
+    });
+    projects = initialHydrated.projects;
+    let initialDomainHydrated = initialHydrated.projectsChanged;
+
     let episodes = await getData('episodes.json');
     if (!Array.isArray(episodes)) episodes = [];
 
@@ -1095,7 +1109,8 @@ async function scanAndRecoverAllProjects(getData, saveData, userDataPath, baseDi
       summary.errors.push(`${re.dirPath}: ${re.error}`);
     }
 
-    let projectsChanged = false;
+    let projectsChanged = Boolean(initialDomainHydrated);
+    const knownClaimedIds = new Set(projects.map((p) => p && p.id).filter(Boolean));
     const projectDirMap = new Map(); // resolvedDirPath -> project object
     const projectById = new Map();
     const projectByNormTitle = new Map();
@@ -1152,16 +1167,22 @@ async function scanAndRecoverAllProjects(getData, saveData, userDataPath, baseDi
         const { episodes: _e, soundEngineer: _s, assignedDubbers: _a, ...cleanDiskProj } = diskProj;
         const prevStatus = projects[existingIdx].status;
         const mergeRes = mergeEntityRecord(projects[existingIdx], cleanDiskProj, { preserveId: true });
-        if (mergeRes.changed) {
-          projects[existingIdx] = mergeRes.merged;
-          projectsChanged = true;
-          summary.projectsUpdated++;
-          if (prevStatus !== mergeRes.merged.status) {
+        let candidateProj = mergeRes.changed ? mergeRes.merged : projects[existingIdx];
+
+        // Ensure an overwritten/stale project.json on disk never wipes protected domain store fields
+        const protectedRes = await protectProjectFromDomainStores(getData, candidateProj, knownClaimedIds);
+        if (protectedRes.restoredFromDomain || mergeRes.changed) {
+          projects[existingIdx] = protectedRes.project;
+          if (!isDeepEqualJson(candidateProj, protectedRes.project) || mergeRes.changed) {
+            projectsChanged = true;
+            summary.projectsUpdated++;
+          }
+          if (prevStatus !== projects[existingIdx].status) {
             summary.statusChanges.push({
-              projectTitle: mergeRes.merged.title || dirName,
+              projectTitle: projects[existingIdx].title || dirName,
               episodeNumber: null,
               from: prevStatus,
-              to: mergeRes.merged.status,
+              to: projects[existingIdx].status,
             });
           }
         }
@@ -1177,7 +1198,7 @@ async function scanAndRecoverAllProjects(getData, saveData, userDataPath, baseDi
       log.info(`[ProjectScanner] Discovered unindexed project from project.json at ${folderPath}`);
       const nowIso = new Date().toISOString();
       const { episodes: _e, soundEngineer: _s, assignedDubbers: _a, ...cleanDiskProj } = diskProj;
-      const newProj = {
+      const baseNewProj = {
         ...cleanDiskProj,
         id: cleanDiskProj.id || `proj_${Date.now()}_${Math.floor(Math.random() * 10000)}`,
         title: cleanDiskProj.title || dirName,
@@ -1187,6 +1208,9 @@ async function scanAndRecoverAllProjects(getData, saveData, userDataPath, baseDi
         createdAt: cleanDiskProj.createdAt || nowIso,
         updatedAt: cleanDiskProj.updatedAt || cleanDiskProj.createdAt || nowIso,
       };
+      const protectedNew = await protectProjectFromDomainStores(getData, baseNewProj, knownClaimedIds);
+      const newProj = protectedNew.project;
+      knownClaimedIds.add(newProj.id);
       projects.push(newProj);
       projectsChanged = true;
       summary.projectsDiscovered++;
@@ -1287,7 +1311,7 @@ async function scanAndRecoverAllProjects(getData, saveData, userDataPath, baseDi
           }
 
           const nowIso = new Date().toISOString();
-          const newProj = {
+          const rawRecoveredProj = {
             id: epData.projectId || `proj_${Date.now()}_${Math.floor(Math.random() * 10000)}`,
             title: inferredTitle,
             status: 'IN_PROGRESS',
@@ -1296,6 +1320,9 @@ async function scanAndRecoverAllProjects(getData, saveData, userDataPath, baseDi
             createdAt: epData.createdAt || nowIso,
             updatedAt: epData.updatedAt || epData.createdAt || nowIso,
           };
+          const protectedRecovered = await protectProjectFromDomainStores(getData, rawRecoveredProj, knownClaimedIds);
+          const newProj = protectedRecovered.project;
+          knownClaimedIds.add(newProj.id);
           projects.push(newProj);
           projectsChanged = true;
           summary.projectsDiscovered++;
@@ -1408,7 +1435,7 @@ async function scanAndRecoverAllProjects(getData, saveData, userDataPath, baseDi
         if (epNumCheck === null) continue;
 
         const nowIso = new Date().toISOString();
-        proj = {
+        const rawMediaProj = {
           id: `proj_${Date.now()}_${Math.floor(Math.random() * 10000)}`,
           title: inferredName,
           status: 'IN_PROGRESS',
@@ -1417,6 +1444,9 @@ async function scanAndRecoverAllProjects(getData, saveData, userDataPath, baseDi
           createdAt: nowIso,
           updatedAt: nowIso,
         };
+        const protectedMedia = await protectProjectFromDomainStores(getData, rawMediaProj, knownClaimedIds);
+        proj = protectedMedia.project;
+        knownClaimedIds.add(proj.id);
         projects.push(proj);
         projectsChanged = true;
         summary.projectsDiscovered++;
@@ -1441,6 +1471,9 @@ async function scanAndRecoverAllProjects(getData, saveData, userDataPath, baseDi
     if (projectsChanged) {
       log.info('[ProjectScanner] Saving newly discovered/updated projects to projects.json...');
       await saveData('projects.json', projects);
+    }
+    for (const p of projects) {
+      await upsertProjectDomainStores(getData, saveData, p, { forceOverwrite: false });
     }
 
     // Reconcile every project's merged diskMap back into episodes.json (strictly newest-wins!)

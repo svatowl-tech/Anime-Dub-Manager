@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { X, FolderOpen, FileAudio, Clock, HardDrive, CheckSquare, Square, Loader2 } from 'lucide-react';
+import { X, FolderOpen, FileAudio, Clock, HardDrive, CheckSquare, Square, Loader2, CloudUpload } from 'lucide-react';
 import { Episode } from '../types';
 import { ipcSafe, isWeb } from '../lib/ipcSafe';
 import { DesktopRequiredMessage } from './DesktopRequiredMessage';
@@ -81,6 +81,16 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   const [autoApplyFixes, setAutoApplyFixes] = useState(false);
   const [includeSubtitles, setIncludeSubtitles] = useState(true);
   const [autoTiming, setAutoTiming] = useState(false);
+  const [uploadToYandex, setUploadToYandex] = useState(false);
+  const [yandexConnected, setYandexConnected] = useState(false);
+  const [yandexStageInfo, setYandexStageInfo] = useState<{
+    stage?: string;
+    percent?: number;
+    message?: string;
+    currentFileIndex?: number;
+    totalFiles?: number;
+    currentFileName?: string;
+  } | null>(null);
   const [snippetFixInfo, setSnippetFixInfo] = useState<{ hasSnippetFixes: boolean; count: number; loading: boolean }>({
     hasSnippetFixes: false,
     count: 0,
@@ -93,8 +103,32 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   useEffect(() => {
     if (isOpen && episode) {
       setIncludeSubtitles(Boolean(episode.subPath));
+      setYandexStageInfo(null);
+      ipcSafe
+        .invoke('cloud-sync-status')
+        .then((res: any) => {
+          const connected = Boolean(res?.connected);
+          setYandexConnected(connected);
+          setUploadToYandex(connected);
+        })
+        .catch(() => {
+          setYandexConnected(false);
+          setUploadToYandex(false);
+        });
     }
   }, [isOpen, episode]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const unsub = ipcSafe.on('export-yandex-progress', (data: any) => {
+      if (data && (!data.episodeId || data.episodeId === episode?.id)) {
+        setYandexStageInfo(data);
+      }
+    });
+    return () => {
+      if (typeof unsub === 'function') unsub();
+    };
+  }, [isOpen, episode?.id]);
 
   // Compute recommended track IDs when smartExport is toggled or catalog loads
   const computeRecommendedSelection = (tracks: SoundEngineerCatalogTrack[], useSmartFilter: boolean): Set<string> => {
@@ -748,18 +782,72 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                 </p>
               </div>
 
+              <div className="p-3.5 bg-neutral-950 border border-neutral-800 rounded-xl space-y-2">
+                <label className={`flex items-start gap-3 ${yandexConnected && !isExporting ? 'cursor-pointer group' : 'cursor-not-allowed opacity-65'}`}>
+                  <div className="relative flex items-center mt-0.5">
+                    <input
+                      type="checkbox"
+                      checked={uploadToYandex}
+                      onChange={(e) => setUploadToYandex(e.target.checked)}
+                      disabled={isExporting || !yandexConnected}
+                      className="peer sr-only"
+                    />
+                    <div className={`w-5 h-5 border-2 rounded bg-neutral-950 transition-all duration-200 ${yandexConnected ? 'border-neutral-700 peer-checked:bg-yellow-500 peer-checked:border-yellow-500 group-hover:border-neutral-500' : 'border-neutral-800'}`} />
+                    <svg
+                      className="absolute w-3.5 h-3.5 text-neutral-950 opacity-0 peer-checked:opacity-100 transition-opacity duration-200 left-0.5 pointer-events-none"
+                      fill="none"
+                      viewBox="0 0 24 24"
+                      stroke="currentColor"
+                      strokeWidth="3"
+                    >
+                      <path strokeLinecap="round" strokeLinejoin="round" d="M5 13l4 4L19 7" />
+                    </svg>
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <CloudUpload className="w-4 h-4 text-yellow-400 shrink-0" />
+                      <span className="text-sm font-medium text-neutral-200 group-hover:text-white transition-colors">
+                        Загрузить на Яндекс.Диск и сформировать ссылку
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-neutral-400 mt-1">
+                      {yandexConnected
+                        ? `Папка: AnimeDubManagerExports / ${sanitizeFolderName(episode.project?.title || 'Проект')} / Серия_${episode.number || 1} / ${role === 'DABBER' ? 'для озвучки' : 'для звукаря'} (только чистые файлы, без «бэкап» и временных файлов).`
+                        : 'Яндекс.Диск не подключен — подключите аккаунт в разделе «Настройки», чтобы автоматически публиковать ссылку.'}
+                    </p>
+                  </div>
+                </label>
+              </div>
+
               {isExporting && (
-                <div className="space-y-2">
-                  <div className="flex justify-between text-xs text-neutral-400">
-                    <span>Прогресс экспорта...</span>
-                    <span>{progress}%</span>
+                <div className="space-y-2 p-3 bg-neutral-950 border border-neutral-800 rounded-xl">
+                  <div className="flex justify-between items-center text-xs text-neutral-300 gap-2">
+                    <span className="truncate">
+                      {yandexStageInfo?.message || 'Экспорт и подготовка материалов...'}
+                    </span>
+                    <span className="font-mono tabular-nums font-semibold text-white shrink-0">
+                      {yandexStageInfo?.percent ?? progress}%
+                    </span>
                   </div>
                   <div className="w-full bg-neutral-800 rounded-full h-2 overflow-hidden">
                     <div 
                       className="bg-indigo-500 h-full transition-all duration-300 ease-out"
-                      style={{ width: `${progress}%` }}
+                      style={{ width: `${yandexStageInfo?.percent ?? progress}%` }}
                     />
                   </div>
+                  {uploadToYandex && (
+                    <div className="flex items-center justify-between text-[11px] text-neutral-400 font-mono tabular-nums pt-0.5">
+                      <span className={yandexStageInfo?.stage === 'building' ? 'text-indigo-300 font-semibold' : ''}>
+                        1. Сборка
+                      </span>
+                      <span className={yandexStageInfo?.stage === 'preparing' || yandexStageInfo?.stage === 'uploading' ? 'text-yellow-300 font-semibold' : ''}>
+                        2. Загрузка на Я.Диск{yandexStageInfo?.totalFiles ? ` (${yandexStageInfo.currentFileIndex || 0}/${yandexStageInfo.totalFiles})` : ''}
+                      </span>
+                      <span className={yandexStageInfo?.stage === 'publishing' || yandexStageInfo?.stage === 'done' ? 'text-emerald-300 font-semibold' : ''}>
+                        3. Ссылка и текст
+                      </span>
+                    </div>
+                  )}
                 </div>
               )}
             </>
@@ -781,7 +869,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                 targetDir,
                 skipConversion,
                 smartExport,
-                false,
+                uploadToYandex,
                 additionalProcessing,
                 autoApplyFixes,
                 includeSubtitles,

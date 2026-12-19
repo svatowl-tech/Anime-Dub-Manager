@@ -2,6 +2,7 @@ import fs from 'fs';
 import path from 'path';
 import axios from 'axios';
 import { fileURLToPath } from 'url';
+import { execFileSync } from 'child_process';
 import os from 'os';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -10,9 +11,8 @@ const __dirname = path.dirname(__filename);
 const BIN_DIR = path.join(__dirname, '..', 'assets', 'bin');
 const RELEASE_BASE = 'https://github.com/descriptinc/ffmpeg-ffprobe-static/releases/download/b6.1.2-rc.1';
 
-function getBinaryUrls() {
+function getBinaryUrls(targetArch = os.arch()) {
   const platform = os.platform();
-  const arch = os.arch();
 
   let ffmpegBinaryName = '';
   let ffprobeBinaryName = '';
@@ -21,11 +21,11 @@ function getBinaryUrls() {
     ffmpegBinaryName = 'ffmpeg-win32-x64';
     ffprobeBinaryName = 'ffprobe-win32-x64';
   } else if (platform === 'darwin') {
-    const suffix = arch === 'arm64' ? 'darwin-arm64' : 'darwin-x64';
+    const suffix = targetArch === 'arm64' ? 'darwin-arm64' : 'darwin-x64';
     ffmpegBinaryName = `ffmpeg-${suffix}`;
     ffprobeBinaryName = `ffprobe-${suffix}`;
   } else if (platform === 'linux') {
-    const suffix = arch === 'arm64' ? 'linux-arm64' : 'linux-x64';
+    const suffix = targetArch === 'arm64' ? 'linux-arm64' : 'linux-x64';
     ffmpegBinaryName = `ffmpeg-${suffix}`;
     ffprobeBinaryName = `ffprobe-${suffix}`;
   }
@@ -38,6 +38,37 @@ function getBinaryUrls() {
     ffmpegUrl: `${RELEASE_BASE}/${ffmpegBinaryName}`,
     ffprobeUrl: `${RELEASE_BASE}/${ffprobeBinaryName}`
   };
+}
+
+function canRunLipo() {
+  if (os.platform() !== 'darwin') return false;
+  try {
+    execFileSync('lipo', ['-help'], { stdio: 'ignore' });
+    return true;
+  } catch (err) {
+    // lipo -help may exit non-zero on some macOS versions while still existing; check xcrun -f lipo
+    try {
+      execFileSync('xcrun', ['-f', 'lipo'], { stdio: 'ignore' });
+      return true;
+    } catch {
+      return err && err.code !== 'ENOENT';
+    }
+  }
+}
+
+function isUniversalMachO(filePath) {
+  if (!fs.existsSync(filePath) || fs.statSync(filePath).size <= 1000000) return false;
+  try {
+    const out = execFileSync('lipo', ['-archs', filePath], { encoding: 'utf8' });
+    return out.includes('x86_64') && out.includes('arm64');
+  } catch {
+    try {
+      const info = execFileSync('lipo', ['-info', filePath], { encoding: 'utf8' });
+      return info.includes('x86_64') && info.includes('arm64');
+    } catch {
+      return false;
+    }
+  }
 }
 
 async function downloadWithRetry(url, destPath, retries = 3) {
@@ -65,7 +96,6 @@ async function downloadWithRetry(url, destPath, retries = 3) {
         writer.on('error', reject);
       });
 
-      // Переименование после полной загрузки
       if (fs.existsSync(destPath)) {
         fs.unlinkSync(destPath);
       }
@@ -87,14 +117,67 @@ async function downloadWithRetry(url, destPath, retries = 3) {
   }
 }
 
+async function buildUniversalDarwinBinary(toolName, targetPath) {
+  const x64Urls = getBinaryUrls('x64');
+  const armUrls = getBinaryUrls('arm64');
+  const x64Url = toolName === 'ffmpeg' ? x64Urls.ffmpegUrl : x64Urls.ffprobeUrl;
+  const armUrl = toolName === 'ffmpeg' ? armUrls.ffmpegUrl : armUrls.ffprobeUrl;
+
+  const tmpX64 = path.join(BIN_DIR, `${toolName}-darwin-x64.tmpbin`);
+  const tmpArm = path.join(BIN_DIR, `${toolName}-darwin-arm64.tmpbin`);
+  const tmpUni = path.join(BIN_DIR, `${toolName}-darwin-universal.tmpbin`);
+
+  try {
+    await downloadWithRetry(x64Url, tmpX64);
+    await downloadWithRetry(armUrl, tmpArm);
+    execFileSync('lipo', ['-create', tmpX64, tmpArm, '-output', tmpUni], { stdio: 'inherit' });
+    fs.chmodSync(tmpUni, 0o755);
+    if (fs.existsSync(targetPath)) fs.unlinkSync(targetPath);
+    fs.renameSync(tmpUni, targetPath);
+    console.log(`[FFmpeg] Собран Universal (x86_64 + arm64) бинарник: ${path.basename(targetPath)} (${(fs.statSync(targetPath).size / 1024 / 1024).toFixed(2)} MB)`);
+  } finally {
+    for (const p of [tmpX64, tmpArm, tmpUni]) {
+      if (fs.existsSync(p)) {
+        try { fs.unlinkSync(p); } catch {}
+      }
+    }
+  }
+}
+
 async function downloadFFmpeg() {
   if (!fs.existsSync(BIN_DIR)) {
     fs.mkdirSync(BIN_DIR, { recursive: true });
   }
 
   const isWin = os.platform() === 'win32';
+  const isMac = os.platform() === 'darwin';
   const ffmpegTarget = path.join(BIN_DIR, isWin ? 'ffmpeg.exe' : 'ffmpeg');
   const ffprobeTarget = path.join(BIN_DIR, isWin ? 'ffprobe.exe' : 'ffprobe');
+
+  const wantsUniversalMac = isMac && process.env.ADM_FFMPEG_SINGLE_ARCH !== '1' && canRunLipo();
+
+  if (wantsUniversalMac) {
+    const ffmpegUniValid = isUniversalMachO(ffmpegTarget);
+    const ffprobeUniValid = isUniversalMachO(ffprobeTarget);
+
+    if (ffmpegUniValid && ffprobeUniValid) {
+      console.log(`[FFmpeg] Universal macOS FFmpeg и FFprobe (x86_64 + arm64) уже присутствуют в ${BIN_DIR}`);
+      return;
+    }
+
+    try {
+      if (!ffmpegUniValid) {
+        await buildUniversalDarwinBinary('ffmpeg', ffmpegTarget);
+      }
+      if (!ffprobeUniValid) {
+        await buildUniversalDarwinBinary('ffprobe', ffprobeTarget);
+      }
+      console.log('[FFmpeg] Все Universal macOS бинарные файлы FFmpeg и FFprobe готовы.');
+      return;
+    } catch (uniErr) {
+      console.warn(`[FFmpeg] Не удалось собрать Universal бинарник (${uniErr.message}), откат на архитектуру хоста (${os.arch()})...`);
+    }
+  }
 
   const ffmpegValid = fs.existsSync(ffmpegTarget) && fs.statSync(ffmpegTarget).size > 1000000;
   const ffprobeValid = fs.existsSync(ffprobeTarget) && fs.statSync(ffprobeTarget).size > 1000000;

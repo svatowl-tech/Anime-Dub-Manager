@@ -128,33 +128,149 @@ function registerMediaHandlers(getData, mainWindow, taskQueue, saveData) {
         break;
       }
       case 'export-dabber-files': {
-        const { episode, targetDir, skipConversion, additionalProcessing, options } = payload;
-        taskFn = async (id, ep, tDir, sConv, addProc, onProgress, onCommand) => {
-          return await ExportService.exportDabberFiles({
+        const { episode, targetDir, skipConversion, additionalProcessing, uploadToYandex, options } = payload;
+        const shouldUpload = Boolean(uploadToYandex ?? options?.uploadToYandex);
+        taskFn = async (id, ep, tDir, sConv, addProc, doYandex, onProgress, onCommand) => {
+          const freshConfig = await getData('config.json').catch(() => config || {});
+          const freshParticipants = await getData('participants.json').catch(() => participantsData || []);
+          const freshProjects = await getData('projects.json').catch(() => projectsData || []);
+          const win = getWin();
+
+          const emitYandexProgress = (stagePayload) => {
+            if (win && !win.isDestroyed()) {
+              win.webContents.send('export-yandex-progress', { taskId: id, ...stagePayload });
+            }
+          };
+
+          if (doYandex) {
+            emitYandexProgress({
+              stage: 'building',
+              role: 'DABBER',
+              episodeId: ep?.id,
+              episodeNumber: ep?.number,
+              percent: 0,
+              message: 'Сборка файлов для озвучки...'
+            });
+          }
+
+          const wrappedProgress = (p) => {
+            const rawPct = typeof p === 'number' ? p : Number(p?.percent || 0);
+            if (doYandex) {
+              const scaled = Math.min(60, Math.round(rawPct * 0.6));
+              onProgress(typeof p === 'object' && p !== null ? { ...p, percent: scaled } : scaled);
+              emitYandexProgress({
+                stage: 'building',
+                role: 'DABBER',
+                episodeId: ep?.id,
+                episodeNumber: ep?.number,
+                percent: scaled,
+                message: p?.message || 'Подготовка видео и субтитров для озвучки...'
+              });
+            } else {
+              onProgress(p);
+            }
+          };
+
+          const exportRes = await ExportService.exportDabberFiles({
             episode: ep,
             targetDir: tDir,
             options: {
               skipConversion: sConv ?? options?.skipConversion ?? false,
               additionalProcessing: addProc ?? options?.additionalProcessing ?? false
             },
-            config,
-            participantsData,
-            projectsData,
-            onProgress,
+            config: freshConfig,
+            participantsData: freshParticipants,
+            projectsData: freshProjects,
+            onProgress: wrappedProgress,
             onCommand
           });
+
+          if (!doYandex) return exportRes;
+
+          const { uploadExportAndResolveLink } = require('../services/ExportYandexUploadService.cjs');
+          const yandexRes = await uploadExportAndResolveLink({
+            episode: ep,
+            exportDir: exportRes?.targetDir || tDir,
+            role: 'DABBER',
+            config: freshConfig,
+            getData,
+            saveData,
+            projectsData: freshProjects,
+            onStageProgress: (st) => {
+              const overallPct = Math.min(100, 60 + Math.round((Number(st.percent || 0) / 100) * 40));
+              onProgress({ percent: overallPct, message: st.message });
+              emitYandexProgress({ ...st, percent: overallPct });
+            }
+          });
+
+          if (win && !win.isDestroyed() && yandexRes.episode) {
+            win.webContents.send('episode-updated', yandexRes.episode);
+          }
+
+          return {
+            ...exportRes,
+            yandexUrl: yandexRes.yandexUrl,
+            remoteFolder: yandexRes.remoteFolder,
+            uploadedFiles: yandexRes.uploadedFiles,
+            uploadedCount: yandexRes.uploadedCount,
+            role: 'DABBER',
+            episode: yandexRes.episode
+          };
         };
-        args = [episode, targetDir, skipConversion, additionalProcessing];
+        args = [episode, targetDir, skipConversion, additionalProcessing, shouldUpload];
         break;
       }
       case 'export-sound-engineer-files': {
-        const { episode, targetDir, skipConversion, smartExport, additionalProcessing, autoApplyFixes, includeSubtitles, autoTiming, originalStems, selectedTrackIds, options } = payload;
+        const { episode, targetDir, skipConversion, smartExport, additionalProcessing, autoApplyFixes, includeSubtitles, autoTiming, originalStems, selectedTrackIds, uploadToYandex, options } = payload;
         const resolvedSelectedTrackIds = Array.isArray(selectedTrackIds)
           ? selectedTrackIds
           : (Array.isArray(options?.selectedTrackIds) ? options.selectedTrackIds : null);
         const resolvedOriginalStems = originalStems || options?.originalStems || null;
-        taskFn = async (id, ep, tDir, sConv, sExp, addProc, autoFix, incSubs, aTiming, selIds, origStems, onProgress, onCommand) => {
-          return await ExportService.exportSoundEngineerFiles({
+        const shouldUpload = Boolean(uploadToYandex ?? options?.uploadToYandex);
+        taskFn = async (id, ep, tDir, sConv, sExp, addProc, autoFix, incSubs, aTiming, selIds, origStems, doYandex, onProgress, onCommand) => {
+          const freshConfig = await getData('config.json').catch(() => config || {});
+          const freshParticipants = await getData('participants.json').catch(() => participantsData || []);
+          const freshProjects = await getData('projects.json').catch(() => projectsData || []);
+          const win = getWin();
+
+          const emitYandexProgress = (stagePayload) => {
+            if (win && !win.isDestroyed()) {
+              win.webContents.send('export-yandex-progress', { taskId: id, ...stagePayload });
+            }
+          };
+
+          if (doYandex) {
+            emitYandexProgress({
+              stage: 'building',
+              role: 'SOUND_ENGINEER',
+              episodeId: ep?.id,
+              episodeNumber: ep?.number,
+              percent: 0,
+              message: 'Сборка дорожек и материалов для звукорежиссёра...'
+            });
+          }
+
+          const wrappedProgress = (p) => {
+            const rawPct = typeof p === 'number' ? p : Number(p?.percent || 0);
+            if (doYandex) {
+              const scaled = Math.min(60, Math.round(rawPct * 0.6));
+              onProgress(typeof p === 'object' && p !== null ? { ...p, percent: scaled } : scaled);
+              if (p?.percent !== undefined) {
+                emitYandexProgress({
+                  stage: 'building',
+                  role: 'SOUND_ENGINEER',
+                  episodeId: ep?.id,
+                  episodeNumber: ep?.number,
+                  percent: scaled,
+                  message: p?.message || 'Экспорт материалов для звукорежиссёра...'
+                });
+              }
+            } else {
+              onProgress(p);
+            }
+          };
+
+          const exportRes = await ExportService.exportSoundEngineerFiles({
             episode: ep,
             targetDir: tDir,
             options: {
@@ -169,14 +285,46 @@ function registerMediaHandlers(getData, mainWindow, taskQueue, saveData) {
             },
             originalStems: origStems,
             selectedTrackIds: selIds,
-            config,
-            projectsData,
-            participantsData,
-            onProgress,
+            config: freshConfig,
+            projectsData: freshProjects,
+            participantsData: freshParticipants,
+            onProgress: wrappedProgress,
             onCommand
           });
+
+          if (!doYandex) return exportRes;
+
+          const { uploadExportAndResolveLink } = require('../services/ExportYandexUploadService.cjs');
+          const yandexRes = await uploadExportAndResolveLink({
+            episode: ep,
+            exportDir: exportRes?.targetDir || tDir,
+            role: 'SOUND_ENGINEER',
+            config: freshConfig,
+            getData,
+            saveData,
+            projectsData: freshProjects,
+            onStageProgress: (st) => {
+              const overallPct = Math.min(100, 60 + Math.round((Number(st.percent || 0) / 100) * 40));
+              onProgress({ percent: overallPct, message: st.message });
+              emitYandexProgress({ ...st, percent: overallPct });
+            }
+          });
+
+          if (win && !win.isDestroyed() && yandexRes.episode) {
+            win.webContents.send('episode-updated', yandexRes.episode);
+          }
+
+          return {
+            ...exportRes,
+            yandexUrl: yandexRes.yandexUrl,
+            remoteFolder: yandexRes.remoteFolder,
+            uploadedFiles: yandexRes.uploadedFiles,
+            uploadedCount: yandexRes.uploadedCount,
+            role: 'SOUND_ENGINEER',
+            episode: yandexRes.episode
+          };
         };
-        args = [episode, targetDir, skipConversion, smartExport, additionalProcessing, autoApplyFixes, includeSubtitles !== false, autoTiming === true, resolvedSelectedTrackIds, resolvedOriginalStems];
+        args = [episode, targetDir, skipConversion, smartExport, additionalProcessing, autoApplyFixes, includeSubtitles !== false, autoTiming === true, resolvedSelectedTrackIds, resolvedOriginalStems, shouldUpload];
         break;
       }
       default: throw new Error('Unknown task type');

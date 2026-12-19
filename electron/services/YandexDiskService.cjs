@@ -107,29 +107,111 @@ class YandexDiskService {
     }
   }
 
-  async uploadFile(token, localPath, remotePath) {
+  async listFolder(token, remotePath) {
+    try {
+      const response = await axios.get(this.baseUrl, {
+        params: { path: remotePath, limit: 1000 },
+        headers: { Authorization: `OAuth ${token}` },
+        timeout: 20000,
+      });
+      return Array.isArray(response.data?._embedded?.items) ? response.data._embedded.items : [];
+    } catch (error) {
+      if (error.response?.status === 404) {
+        return [];
+      }
+      log.error(`YandexDisk: Failed to list folder ${remotePath}`, error.response?.data || error.message);
+      throw error;
+    }
+  }
+
+  async cleanFolderExcept(token, remoteFolder, allowedFileNames = []) {
+    await this.ensureFolder(token, remoteFolder);
+    const items = await this.listFolder(token, remoteFolder);
+    const allowedSet = new Set((allowedFileNames || []).map(name => String(name)));
+    const deleted = [];
+    for (const item of items) {
+      if (!item || !item.name) continue;
+      if (!allowedSet.has(item.name)) {
+        const itemPath = item.path || `${remoteFolder.replace(/\/+$/, '')}/${item.name}`;
+        try {
+          await this.deleteResource(token, itemPath, true);
+          deleted.push(item.name);
+        } catch (err) {
+          if (err.response?.status !== 404) {
+            log.warn(`YandexDisk: Could not delete stale item ${itemPath}:`, err.response?.data || err.message);
+          }
+        }
+      }
+    }
+    return deleted;
+  }
+
+  async publishAndGetPublicUrl(token, remotePath, retries = 5) {
+    const pubData = await this.publishResource(token, remotePath);
+    if (pubData && pubData.public_url) {
+      return { publicUrl: pubData.public_url, meta: pubData };
+    }
+
+    for (let attempt = 0; attempt < retries; attempt++) {
+      if (attempt > 0) {
+        await new Promise((resolve) => setTimeout(resolve, 350));
+      }
+      const meta = await this.getFileMeta(token, remotePath);
+      if (meta && meta.public_url) {
+        return { publicUrl: meta.public_url, meta };
+      }
+    }
+
+    throw new Error('Яндекс.Диск не вернул публичную ссылку после публикации папки');
+  }
+
+  async uploadFile(token, localPath, remotePath, options = {}) {
     try {
       log.info(`YandexDisk: Requesting upload URL for ${remotePath}`);
       // 1. Get upload URL
       const { data } = await axios.get(`${this.baseUrl}/upload`, {
         params: { path: remotePath, overwrite: true },
         headers: { Authorization: `OAuth ${token}` },
-        timeout: 15000,
+        timeout: 20000,
+        signal: options.signal,
       });
 
       log.info(`YandexDisk: Upload URL received, starting upload of ${localPath}`);
-      // 2. Upload file
+      // 2. Upload file with streaming byte progress
       const stat = await fs.stat(localPath);
+      const totalBytes = stat.size || 0;
       const readStream = fsSync.createReadStream(localPath);
+      const onUploadProgress = typeof options.onUploadProgress === 'function' ? options.onUploadProgress : null;
+      let uploadedBytes = 0;
+      let lastReportAt = 0;
+
+      if (onUploadProgress) {
+        onUploadProgress(0, totalBytes);
+        readStream.on('data', (chunk) => {
+          uploadedBytes += chunk.length;
+          const now = Date.now();
+          if (now - lastReportAt >= 150) {
+            lastReportAt = now;
+            onUploadProgress(Math.min(uploadedBytes, totalBytes), totalBytes);
+          }
+        });
+      }
+
+      const timeoutMs = options.timeoutMs !== undefined ? options.timeoutMs : 600000;
       await axios.put(data.href, readStream, {
-        headers: { 
+        headers: {
           'Content-Type': 'application/octet-stream',
           'Content-Length': stat.size
         },
         maxBodyLength: Infinity,
         maxContentLength: Infinity,
-        timeout: 30000,
+        timeout: timeoutMs,
+        signal: options.signal,
       });
+
+      if (onUploadProgress) {
+        onUploadProgress(totalBytes, totalBytes);
+      }
 
       log.info(`YandexDisk: Successfully uploaded ${localPath} to ${remotePath}`);
       return true;

@@ -4,6 +4,7 @@ import { toast } from 'sonner';
 import { Track, SubtitleLine } from '../../types';
 import { TimingSettings } from '../TimingSettingsModal';
 import { isPhraseTimingNotRequired } from './timingAudioUtils';
+import { isSubtitleCoveredInTrackGroup } from './timing.splitTrackPool';
 import {
   AudioClip,
   IntentionalOverlapMoment,
@@ -752,14 +753,17 @@ export function useTimingSelfHealingAndOverlaps({
         totalSubs++;
         const sub = trSubs[sIdx];
         const subIdStr = String(sub.id ?? sIdx);
-        const isCoveredOnOwnTrack = rescuedSubKeys.has(`${track.id}_${subIdStr}`) || trClips.some(c => {
-          if (c.matchedSubId === subIdStr || c.coveredSubIds?.includes(subIdStr)) return true;
-          const cs = c.clipStartSec + (c.offsetSec || 0);
-          const ce = cs + c.durationSec;
-          return cs <= sub.endSec + 0.55 && ce >= sub.startSec - 0.55;
+        const groupCoverage = isSubtitleCoveredInTrackGroup({
+          trackId: track.id,
+          subIdStr,
+          sub,
+          tracks,
+          clipsMap: workingClips,
+          rescuedSubKeys,
+          toleranceSec: 0.55,
         });
 
-        if (isCoveredOnOwnTrack) {
+        if (groupCoverage.covered) {
           voicedSubs++;
         } else {
           // Cross-dubber check: if another dubber voiced this subtitle window, it's NOT a missing phrase!

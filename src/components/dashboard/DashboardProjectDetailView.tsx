@@ -53,6 +53,15 @@ export const DashboardProjectDetailView: React.FC<{
   isUploading: boolean;
   transcodingProgress: number | null;
   transcodingTasks: Record<string, { id: string; progress: number; eta: number | null; title?: string; episodeId?: string }>;
+  yandexExportProgress?: {
+    stage?: string;
+    role?: string;
+    episodeId?: string;
+    percent?: number;
+    message?: string;
+    currentFileIndex?: number;
+    totalFiles?: number;
+  } | null;
   status: string;
   isHardsubEnabled: boolean;
   setIsHardsubEnabled: React.Dispatch<React.SetStateAction<boolean>>;
@@ -111,6 +120,7 @@ export const DashboardProjectDetailView: React.FC<{
     isUploading,
     transcodingProgress,
     transcodingTasks,
+    yandexExportProgress,
     status,
     isHardsubEnabled,
     setIsHardsubEnabled,
@@ -475,6 +485,7 @@ export const DashboardProjectDetailView: React.FC<{
               isUploading={isUploading}
               transcodingProgress={transcodingProgress}
               transcodingTasks={transcodingTasks}
+              yandexExportProgress={yandexExportProgress}
               status={status}
               isHardsubEnabled={isHardsubEnabled}
               setIsHardsubEnabled={setIsHardsubEnabled}

@@ -8,6 +8,7 @@ import { TimingProjectData } from '../../lib/qa/timingSyncService';
 import {
   AudioClip,
   IntentionalOverlapMoment,
+  IssueFilterType,
   MissingSubtitleMarker,
   NoiseCalibration,
   OriginalStemsState,
@@ -41,7 +42,7 @@ export function useTimingStateController() {
   const [missingSubtitles, setMissingSubtitles] = useState<MissingSubtitleMarker[]>([]);
   const [isTimingAnalyzed, setIsTimingAnalyzed] = useState<boolean>(false);
   const [isIssuesDrawerOpen, setIsIssuesDrawerOpen] = useState<boolean>(false);
-  const [activeIssueFilter, setActiveIssueFilter] = useState<'all' | 'overlap' | 'desync' | 'missing' | 'orphan'>('all');
+  const [activeIssueFilter, setActiveIssueFilter] = useState<IssueFilterType>('all');
   const [isLoading, setIsLoading] = useState<boolean>(false);
   const [isImporting, setIsImporting] = useState<boolean>(false);
   const [importProgress, setImportProgress] = useState<number>(0);
@@ -52,6 +53,9 @@ export function useTimingStateController() {
   const [isExportModalOpen, setIsExportModalOpen] = useState<boolean>(false);
   const [isExportingSE, setIsExportingSE] = useState<boolean>(false);
   const [exportProgress, setExportProgress] = useState<number>(0);
+  const [isMessageModalOpen, setIsMessageModalOpen] = useState<boolean>(false);
+  const [generatedMessage, setGeneratedMessage] = useState<string>('');
+  const [lastExportYandexUrl, setLastExportYandexUrl] = useState<string | null>(null);
   const [isLogDrawerOpen, setIsLogDrawerOpen] = useState<boolean>(false);
   const [operationLogs, setOperationLogs] = useState<Array<{ time: string; msg: string; level: 'info' | 'success' | 'warn' | 'error' }>>([]);
   const [rawSubtitles, setRawSubtitles] = useState<SubtitleLine[]>([]);
@@ -399,6 +403,9 @@ export function useTimingStateController() {
     isExportModalOpen, setIsExportModalOpen,
     isExportingSE, setIsExportingSE,
     exportProgress, setExportProgress,
+    isMessageModalOpen, setIsMessageModalOpen,
+    generatedMessage, setGeneratedMessage,
+    lastExportYandexUrl, setLastExportYandexUrl,
     isLogDrawerOpen, setIsLogDrawerOpen,
     operationLogs, setOperationLogs,
     rawSubtitles, setRawSubtitles,

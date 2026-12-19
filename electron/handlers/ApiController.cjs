@@ -199,6 +199,10 @@ function registerApiHandlers(getData, saveData, mainWindow, taskQueue) {
     project.updatedAt = new Date().toISOString();
     projects[projectIndex] = project;
     await saveData('projects.json', projects);
+    try {
+      const { upsertProjectDomainStores } = require('../services/ProjectDomainStoreService.cjs');
+      await upsertProjectDomainStores(getData, saveData, project, { forceOverwrite: true });
+    } catch (_) {}
     
     return project;
   }));

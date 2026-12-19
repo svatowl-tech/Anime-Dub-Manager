@@ -366,7 +366,8 @@ export function detectSpeechIntervals(
     }
   }
 
-  // Merge intervals only if the gap between them is smaller than effectiveMinSilenceSec
+  // Merge intervals if gap is smaller than effectiveMinSilenceSec OR if the gap sits inside the same subtitle and is <= 2.0s
+  const minIntraSubSplitSec = TIMING_RULES.MIN_INTRA_SUB_SPLIT_PAUSE_SEC;
   const mergedIntervals: Array<{ startSec: number; endSec: number; durationSec: number }> = [];
   for (const interval of rawIntervals) {
     if (mergedIntervals.length === 0) {
@@ -374,7 +375,13 @@ export function detectSpeechIntervals(
     } else {
       const last = mergedIntervals[mergedIntervals.length - 1];
       const gap = interval.startSec - last.endSec;
-      if (gap < effectiveMinSilenceSec) {
+      const isInsideSameSub = Boolean(
+        subLines &&
+        subLines.length > 0 &&
+        subLines.some(sub => last.endSec >= sub.startSec - 0.15 && interval.startSec <= sub.endSec + 0.15)
+      );
+      const shouldMerge = gap < effectiveMinSilenceSec || (isInsideSameSub && gap <= minIntraSubSplitSec);
+      if (shouldMerge) {
         last.endSec = Math.max(last.endSec, interval.endSec);
         last.durationSec = Number((last.endSec - last.startSec).toFixed(2));
       } else {
@@ -476,9 +483,13 @@ export function detectSpeechIntervals(
         }
       }
 
+      // Only split between two distinct subtitles if there is a genuine silent pause valley
+      // (never cut through voiced consonants or dramatic micro-pauses inside misaligned subtitle timing)
       const isGenuinePauseValley =
         minValleyChunk !== -1 &&
-        (minValleyRms <= triggerThresholdAmp * 1.45 || minValleyRms <= localPhrasePeakRms * 0.32);
+        (subB.startSec - subA.endSec) >= 0.05 &&
+        minValleyRms <= triggerThresholdAmp * 0.95 &&
+        minValleyRms <= localPhrasePeakRms * 0.18;
 
       if (isGenuinePauseValley) {
         const splitSec = Number(((minValleyChunk * chunkSize) / sampleRate).toFixed(2));

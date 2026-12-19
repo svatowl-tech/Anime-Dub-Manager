@@ -3,7 +3,8 @@ import { Episode, Participant, RoleAssignment } from "../../types";
 import { sanitizeFolderName } from "../../lib/pathUtils";
 import { exportMappingToJson, importMappingFromJson } from "../../lib/mappingExport";
 import { ipcSafe } from "../../lib/ipcSafe";
-import { generateStartEpisodeMessage } from "../../lib/templates";
+import { getParticipants } from "../../services/dbService";
+import { generateStartEpisodeMessage, generateSoundEngineerMessage } from "../../lib/templates";
 import { toast } from 'sonner';
 import { isStandaloneEpisodeClient } from "../../lib/standalone/standaloneSessionManager";
 
@@ -36,6 +37,8 @@ export function useAssSplitter({
   const [isSplitting, setIsSplitting] = useState(false);
   const [isMessageModalOpen, setIsMessageModalOpen] = useState(false);
   const [generatedMessage, setGeneratedMessage] = useState("");
+  const [lastExportYandexUrl, setLastExportYandexUrl] = useState<string | null>(null);
+  const [lastExportRole, setLastExportRole] = useState<'DABBER' | 'SOUND_ENGINEER' | null>(null);
   const [isExportModalOpen, setIsExportModalOpen] = useState(false);
   const [isExporting, setIsExporting] = useState(false);
   const [exportProgress, setExportProgress] = useState(0);
@@ -47,8 +50,50 @@ export function useAssSplitter({
     const removeListener = ipcSafe.on('ffmpeg-progress', (progress: number) => {
       setExportProgress(progress);
     });
-    return () => removeListener();
-  }, []);
+    const removeCompletedListener = ipcSafe.on('task-completed', async (data: any) => {
+      const { task, result } = data || {};
+      const isExportTask =
+        task?.type === 'export-dabber-files' ||
+        task?.type === 'export-sound-engineer-files';
+      if (!isExportTask || !currentEpisode) return;
+
+      const taskEpId = task?.metadata?.episodeId || result?.episode?.id;
+      if (taskEpId && taskEpId !== currentEpisode.id) return;
+
+      const resolvedRole: 'DABBER' | 'SOUND_ENGINEER' =
+        task?.metadata?.roleName === 'SOUND_ENGINEER' || task?.type === 'export-sound-engineer-files'
+          ? 'SOUND_ENGINEER'
+          : 'DABBER';
+
+      const epMerged = {
+        ...currentEpisode,
+        ...(result?.episode || {}),
+        assignments: currentEpisode.assignments || result?.episode?.assignments || [],
+      };
+      const resolvedUrl =
+        result?.yandexUrl ||
+        (resolvedRole === 'DABBER'
+          ? epMerged.yandexUrlDubbers || epMerged.yandexUrl
+          : epMerged.yandexUrlSoundEngineer || epMerged.yandexUrl) ||
+        '';
+
+      const parts = participants.length > 0 ? participants : await getParticipants().catch(() => []);
+      const msg =
+        resolvedRole === 'DABBER'
+          ? generateStartEpisodeMessage(epMerged as any, parts, resolvedUrl)
+          : generateSoundEngineerMessage(epMerged as any, resolvedUrl, parts);
+
+      setLastExportYandexUrl(resolvedUrl || null);
+      setLastExportRole(resolvedRole);
+      setGeneratedMessage(msg);
+      setIsMessageModalOpen(true);
+      onRefresh();
+    });
+    return () => {
+      if (typeof removeListener === 'function') removeListener();
+      if (typeof removeCompletedListener === 'function') removeCompletedListener();
+    };
+  }, [currentEpisode, onRefresh, participants]);
 
   const handleExportMapping = useCallback(() => {
     const mapping: Record<string, string> = assignments.reduce(
@@ -138,7 +183,7 @@ export function useAssSplitter({
           targetDir,
           skipConversion,
           smartExport,
-          uploadToYandex,
+          uploadToYandex: Boolean(uploadToYandex),
           additionalProcessing,
           autoApplyFixes,
           includeSubtitles,
@@ -146,7 +191,11 @@ export function useAssSplitter({
           selectedTrackIds
         },
         metadata: {
-          title: `Экспорт ${roleName}: ${currentEpisode.project?.title} - Серия ${currentEpisode.number}`
+          title: `Экспорт ${roleName}: ${currentEpisode.project?.title} - Серия ${currentEpisode.number}`,
+          episodeId: currentEpisode.id,
+          roleName: exportRole,
+          projectId: currentEpisode.projectId,
+          targetDir
         }
       });
 
@@ -217,7 +266,14 @@ export function useAssSplitter({
       currentAssignments = await handleAnalyzeExisting();
     }
 
-    const msg = generateStartEpisodeMessage({ ...currentEpisode, assignments: currentAssignments }, participants);
+    const resolvedUrl = currentEpisode.yandexUrlDubbers || currentEpisode.yandexUrl || '';
+    const msg = generateStartEpisodeMessage(
+      { ...currentEpisode, assignments: currentAssignments },
+      participants,
+      resolvedUrl
+    );
+    setLastExportYandexUrl(resolvedUrl || null);
+    setLastExportRole('DABBER');
     setGeneratedMessage(msg);
     setIsMessageModalOpen(true);
   }, [assignments, currentEpisode, handleAnalyzeExisting, participants]);
@@ -405,6 +461,8 @@ export function useAssSplitter({
     setIsMessageModalOpen,
     generatedMessage,
     setGeneratedMessage,
+    lastExportYandexUrl,
+    lastExportRole,
     isExportModalOpen,
     setIsExportModalOpen,
     isExporting,

@@ -1,6 +1,10 @@
 const { ipcMain, dialog } = require('electron');
 const fs = require('fs');
 const { wrapIpcHandler } = require('../lib/IpcWrapper.cjs');
+const {
+  upsertProjectDomainStores,
+  hydrateProjectsWithDomainStores,
+} = require('../services/ProjectDomainStoreService.cjs');
 
 function registerProjectHandlers(getData, saveData, mainWindow) {
   // Generic CRUD handlers
@@ -138,6 +142,8 @@ function registerProjectHandlers(getData, saveData, mainWindow) {
       await saveData(filename, items);
 
       if (name === 'project') {
+        await upsertProjectDomainStores(getData, saveData, dataToSave, { forceOverwrite: true });
+
         try {
           const deletedProjects = await getData('deleted_projects.json');
           if (Array.isArray(deletedProjects) && deletedProjects.length > 0) {
@@ -240,11 +246,16 @@ function registerProjectHandlers(getData, saveData, mainWindow) {
     }
 
     getProjectsInFlight = (async () => {
-      const [projects, episodes, participants] = await Promise.all([
+      const [rawProjects, episodes, participants] = await Promise.all([
         getData('projects.json'),
         getData('episodes.json'),
         getData('participants.json')
       ]);
+
+      const { projects } = await hydrateProjectsWithDomainStores(getData, saveData, rawProjects, {
+        persistProjectsIfChanged: true,
+        protectArchiveStatus: true,
+      });
 
       const participantMap = new Map();
       if (Array.isArray(participants)) {
@@ -329,11 +340,16 @@ function registerProjectHandlers(getData, saveData, mainWindow) {
 
   // Custom get-project handler by ID with O(1) indexing
   ipcMain.handle('get-project', wrapIpcHandler(async (event, projectId) => {
-    const [projects, episodes, participants] = await Promise.all([
+    const [rawProjects, episodes, participants] = await Promise.all([
       getData('projects.json'),
       getData('episodes.json'),
       getData('participants.json')
     ]);
+
+    const { projects } = await hydrateProjectsWithDomainStores(getData, saveData, rawProjects, {
+      persistProjectsIfChanged: true,
+      protectArchiveStatus: true,
+    });
 
     const project = (projects || []).find(p => p.id === projectId);
     if (!project) throw new Error('Project not found');

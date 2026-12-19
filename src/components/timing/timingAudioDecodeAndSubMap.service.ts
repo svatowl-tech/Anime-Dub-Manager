@@ -5,6 +5,7 @@ import { analyzeAudioBufferForPreview, analyzeAudioForPreview, NormalizationMetr
 import { AudioClip } from './timing.types';
 import { isFixTrack, normalizeName, isSubtitleForCharacter, getPlayableAudioUrl } from './timing.utils';
 import { detectSpeechIntervals } from './timing.dsp';
+import { assignSubtitlesAcrossSplitTracks } from './timing.splitTrackPool';
 
 export async function decodeSavedStateAudioSources({
   catalogTracks,
@@ -305,20 +306,14 @@ export function mapSubtitlesAndBuildInitialClips({
     const fixTracks = actorTrks.filter(t => isFixTrack(t));
 
     if (mainTracks.length >= 2) {
-      const primaryLines: SubtitleLine[] = [];
-      const overlapLines: SubtitleLine[] = [];
-
-      matchedLines.forEach((line) => {
-        const prevPrimary = primaryLines[primaryLines.length - 1];
-        if (prevPrimary && line.startSec < prevPrimary.endSec) {
-          overlapLines.push(line);
-        } else {
-          primaryLines.push(line);
-        }
+      const distributed = assignSubtitlesAcrossSplitTracks(
+        mainTracks,
+        matchedLines,
+        audioBuffersRef.current
+      );
+      mainTracks.forEach(mt => {
+        trackSubMap[mt.id] = distributed[mt.id] || [];
       });
-
-      trackSubMap[mainTracks[0].id] = primaryLines;
-      trackSubMap[mainTracks[1].id] = overlapLines;
     } else if (mainTracks.length === 1) {
       trackSubMap[mainTracks[0].id] = matchedLines;
     } else if (mainTracks.length === 0 && fixTracks.length > 0) {

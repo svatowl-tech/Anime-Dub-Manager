@@ -34,6 +34,7 @@ import {
 import { requestServerFilePicker } from './files/serverFilePickerBridge';
 import { TelegramClientPanel } from './TelegramClientPanel';
 import { SystemUpdatesCard } from './updates/SystemUpdatesCard';
+import { ShutdownSnapshotsSection } from './settings/ShutdownSnapshotsSection';
 import { Project } from '../types';
 
 export default function SettingsPanel() {
@@ -797,6 +798,9 @@ export default function SettingsPanel() {
             )}
           </div>
         </section>
+
+        {/* Снимки бэкапа базы перед выключением */}
+        <ShutdownSnapshotsSection onRestored={loadProjects} />
 
         {/* Telegram MTProto Client Section */}
         <section className="bg-neutral-900 border border-neutral-800 rounded-xl p-6 space-y-4">

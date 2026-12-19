@@ -227,8 +227,8 @@ export function detectInternalPausesInClip(
   audioBuffer: AudioBuffer | undefined,
   sourceStartSec: number,
   sourceEndSec: number,
-  minPauseSec = 0.20,
-  maxPauseSec = 0.55,
+  minPauseSec = 2.0,
+  maxPauseSec = 8.0,
   roomNoiseDbHint?: number
 ): ClipInternalPause[] {
   const clipDur = (sourceEndSec || 0) - (sourceStartSec || 0);
@@ -321,7 +321,7 @@ export function checkOriginalVocalsPauseInWindow(
   subEndSec: number,
   approxRelFrac: number,
   searchRadiusSec = 0.45,
-  minOrigPauseSec = 0.18,
+  minOrigPauseSec = 2.0,
   vocalsNoiseDbHint?: number
 ): OriginalVocalsPauseCheckResult {
   const fallback: OriginalVocalsPauseCheckResult = {

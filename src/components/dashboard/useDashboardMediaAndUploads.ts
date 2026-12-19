@@ -45,6 +45,20 @@ export function useDashboardMediaAndUploads({
   const [exportRole, setExportRole] = useState<'DABBER' | 'SOUND_ENGINEER'>('DABBER');
 
   const [generatedMessage, setGeneratedMessage] = useState<string | null>(null);
+  const [lastExportYandexUrl, setLastExportYandexUrl] = useState<string | null>(null);
+  const [lastExportRole, setLastExportRole] = useState<'DABBER' | 'SOUND_ENGINEER' | null>(null);
+  const [yandexExportProgress, setYandexExportProgress] = useState<{
+    stage?: string;
+    role?: string;
+    episodeId?: string;
+    episodeNumber?: number;
+    percent?: number;
+    message?: string;
+    currentFileIndex?: number;
+    totalFiles?: number;
+    currentFileName?: string;
+    yandexUrl?: string;
+  } | null>(null);
   const [isMessageModalOpen, setIsMessageModalOpen] = useState(false);
   const [isMessageCopied, setIsMessageCopied] = useState(false);
   const [isHardsubEnabled, setIsHardsubEnabled] = useState(false);
@@ -73,33 +87,71 @@ export function useDashboardMediaAndUploads({
   }, [currentEpisode]);
 
   useEffect(() => {
+    const removeYandexProgressListener = ipcSafe.on('export-yandex-progress', (data: any) => {
+      if (!data) return;
+      setYandexExportProgress(data);
+    });
+
     const removeCompletedListener = ipcSafe.on('task-completed', async (data: any) => {
-      const { task } = data;
-      if (task?.metadata?.roleName) {
+      const { task, result } = data || {};
+      const isExportTask =
+        task?.type === 'export-dabber-files' ||
+        task?.type === 'export-sound-engineer-files' ||
+        Boolean(task?.metadata?.roleName);
+
+      if (isExportTask) {
+        const resolvedRole: 'DABBER' | 'SOUND_ENGINEER' =
+          task?.metadata?.roleName === 'SOUND_ENGINEER' || task?.type === 'export-sound-engineer-files'
+            ? 'SOUND_ENGINEER'
+            : 'DABBER';
+
+        setYandexExportProgress(null);
+
         const currentProjects = projectsRef.current;
         const allEpisodes = currentProjects.flatMap(p => p.episodes || []);
-        const epMatch = allEpisodes.find((e: any) => e.id === task.metadata.episodeId);
-        if (epMatch) {
-          const epWithProj = { ...epMatch, project: currentProjects.find(p => p.id === epMatch.projectId) };
+        const baseMatch =
+          result?.episode ||
+          allEpisodes.find((e: any) => e.id === task?.metadata?.episodeId) ||
+          null;
+
+        if (baseMatch) {
+          const epMerged = {
+            ...baseMatch,
+            ...(result?.episode || {}),
+            project: currentProjects.find(p => p.id === baseMatch.projectId) || baseMatch.project,
+          };
+          const resolvedYandexUrl =
+            result?.yandexUrl ||
+            (resolvedRole === 'DABBER'
+              ? epMerged.yandexUrlDubbers || epMerged.yandexUrl
+              : epMerged.yandexUrlSoundEngineer || epMerged.yandexUrl) ||
+            '';
+
           const parts = await getParticipants();
-          let msg = '';
-          if (task.metadata.roleName === 'DABBER') {
-            msg = generateStartEpisodeMessage(epWithProj as any, parts);
-          } else if (task.metadata.roleName === 'SOUND_ENGINEER') {
-            msg = generateSoundEngineerMessage(epWithProj as any, '', parts);
-          }
-          if (msg) {
-            setGeneratedMessage(msg);
-            setIsMessageModalOpen(true);
-            toast.success('Экспорт завершен!');
-          }
+          const msg =
+            resolvedRole === 'DABBER'
+              ? generateStartEpisodeMessage(epMerged as any, parts, resolvedYandexUrl)
+              : generateSoundEngineerMessage(epMerged as any, resolvedYandexUrl, parts);
+
+          setLastExportYandexUrl(resolvedYandexUrl || null);
+          setLastExportRole(resolvedRole);
+          setGeneratedMessage(msg);
+          setIsMessageCopied(false);
+          setIsMessageModalOpen(true);
+          toast.success(
+            resolvedYandexUrl
+              ? 'Экспорт и загрузка на Яндекс.Диск завершены!'
+              : 'Экспорт завершен!'
+          );
+          onRefresh();
         }
       }
     });
     return () => {
-      removeCompletedListener();
+      if (typeof removeYandexProgressListener === 'function') removeYandexProgressListener();
+      if (typeof removeCompletedListener === 'function') removeCompletedListener();
     };
-  }, []);
+  }, [onRefresh]);
 
   useEffect(() => {
     getParticipants().then(setParticipants);
@@ -219,7 +271,7 @@ export function useDashboardMediaAndUploads({
     targetDir: string,
     skipConversion: boolean,
     smartExport?: boolean,
-    _uploadToYandex?: boolean,
+    uploadToYandex?: boolean,
     additionalProcessing?: boolean,
     autoApplyFixes?: boolean,
     includeSubtitles?: boolean,
@@ -247,6 +299,7 @@ export function useDashboardMediaAndUploads({
           targetDir,
           skipConversion,
           smartExport,
+          uploadToYandex: Boolean(uploadToYandex),
           additionalProcessing,
           autoApplyFixes,
           includeSubtitles: includeSubtitles ?? true,
@@ -263,7 +316,11 @@ export function useDashboardMediaAndUploads({
       });
 
       setIsExportModalOpen(false);
-      toast.success(`Экспорт ${roleName} успешно поставлен в фоновую очередь!`);
+      toast.success(
+        uploadToYandex
+          ? `Экспорт ${roleName} и загрузка на Яндекс.Диск поставлены в очередь!`
+          : `Экспорт ${roleName} успешно поставлен в фоновую очередь!`
+      );
       onRefresh();
     } catch (error: any) {
       console.error('Export enqueue error:', error);
@@ -275,6 +332,8 @@ export function useDashboardMediaAndUploads({
     if (!currentEpisode) return;
     try {
       const msg = generateStatusMessage(currentEpisode, participants);
+      setLastExportYandexUrl(currentEpisode.yandexUrl || null);
+      setLastExportRole(null);
       setGeneratedMessage(msg);
       setIsMessageCopied(false);
       setIsMessageModalOpen(true);
@@ -735,6 +794,10 @@ export function useDashboardMediaAndUploads({
     exportRole,
     setExportRole,
     generatedMessage,
+    setGeneratedMessage,
+    lastExportYandexUrl,
+    lastExportRole,
+    yandexExportProgress,
     isMessageModalOpen,
     setIsMessageModalOpen,
     isMessageCopied,

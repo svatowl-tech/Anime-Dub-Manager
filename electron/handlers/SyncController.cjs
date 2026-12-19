@@ -24,6 +24,10 @@ const SYNC_JSON_FILES = [
   'deleted_projects.json',
   'deleted_episodes.json',
   'participants.json',
+  'project_states.json',
+  'project_aliases.json',
+  'project_templates.json',
+  'project_links.json',
   'projects.json',
   'episodes.json',
   'config.json',
@@ -104,6 +108,7 @@ function createSyncOperations({ getData, saveData, dataPath, getYandexService })
       const remotePath = `${remoteDir}/${item.name}`;
 
       if (item.isDirectory()) {
+        if (item.name.toLowerCase() === '_adm_snapshots') continue;
         await pushDirSafe(yandexService, token, localPath, remotePath, deadlineTs, stats);
       } else if (item.isFile()) {
         const ext = path.extname(item.name).toLowerCase();
@@ -349,6 +354,7 @@ function createSyncOperations({ getData, saveData, dataPath, getYandexService })
             const itemLocalPath = path.join(localPath, item.name);
 
             if (item.type === 'dir') {
+              if (item.name && item.name.toLowerCase() === '_adm_snapshots') continue;
               await fs.mkdir(itemLocalPath, { recursive: true });
               await pullDirRecursive(itemRemotePath, itemLocalPath);
             } else {

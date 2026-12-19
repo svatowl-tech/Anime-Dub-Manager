@@ -1,5 +1,8 @@
-import React, { useState, useEffect, useMemo } from 'react';
-import { Participant, Project, Episode, EpisodeStatus, ReleaseType } from '../types';
+import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import { AlertTriangle, RotateCcw, X, Loader2 } from 'lucide-react';
+import { toast } from 'sonner';
+import { Participant, Project, Episode, EpisodeStatus, ReleaseType, StartupAnomalyResult } from '../types';
+import { ipcSafe } from '../lib/ipcSafe';
 import { useEpisodeSync } from './dashboard/useEpisodeSync';
 import { useProjectAutoUpdate } from '../hooks/useProjectAutoUpdate';
 import GettingStartedGuide from './GettingStartedGuide';
@@ -99,6 +102,56 @@ export default function Dashboard({
     targetEpisode?: Episode;
   } | null>(null);
 
+  const [startupAnomaly, setStartupAnomaly] = useState<StartupAnomalyResult | null>(null);
+  const [isRestoringAnomaly, setIsRestoringAnomaly] = useState(false);
+
+  const checkStartupSnapshots = useCallback(async () => {
+    try {
+      const res: any = await ipcSafe.invoke('snapshots-check-startup');
+      if (res?.hasAnomaly && res?.recommendedSnapshot) {
+        setStartupAnomaly(res);
+      } else {
+        setStartupAnomaly(null);
+      }
+    } catch {
+      // Ignore if running in browser preview without backend
+    }
+  }, []);
+
+  useEffect(() => {
+    void checkStartupSnapshots();
+  }, [checkStartupSnapshots, projects.length]);
+
+  const handleRestoreFromStartupAnomaly = async () => {
+    const snapDir = startupAnomaly?.recommendedSnapshot?.snapshotDir;
+    if (!snapDir) return;
+    setIsRestoringAnomaly(true);
+    try {
+      const res: any = await ipcSafe.invoke('snapshots-restore', { snapshotDir: snapDir });
+      if (res?.success) {
+        setStartupAnomaly(null);
+        await onRefresh();
+        toast.success('Данные, статусы, архив и алиасы восстановлены из последнего снимка!');
+      } else {
+        toast.error(res?.error || 'Не удалось восстановить снимок');
+      }
+    } catch (err: any) {
+      toast.error('Ошибка восстановления: ' + (err?.message || String(err)));
+    } finally {
+      setIsRestoringAnomaly(false);
+    }
+  };
+
+  const handleDismissStartupAnomaly = async () => {
+    const snapId = startupAnomaly?.recommendedSnapshot?.id || 'latest';
+    setStartupAnomaly(null);
+    try {
+      await ipcSafe.invoke('snapshots-dismiss-alert', { snapshotId: snapId });
+    } catch {
+      // Safe to ignore
+    }
+  };
+
   const [confirmState, setConfirmState] = useState<{
     isOpen: boolean;
     title: string;
@@ -194,6 +247,10 @@ export default function Dashboard({
     exportRole,
     setExportRole,
     generatedMessage,
+    setGeneratedMessage,
+    lastExportYandexUrl,
+    lastExportRole,
+    yandexExportProgress,
     isMessageModalOpen,
     setIsMessageModalOpen,
     isMessageCopied,
@@ -278,6 +335,41 @@ export default function Dashboard({
 
   return (
     <div className="p-8 w-full max-w-none mx-auto space-y-8">
+      {startupAnomaly?.hasAnomaly && startupAnomaly?.recommendedSnapshot && (
+        <div className="bg-amber-950/30 border border-amber-500/40 rounded-xl p-4 flex flex-col md:flex-row md:items-center justify-between gap-4">
+          <div className="flex items-start gap-3 min-w-0">
+            <AlertTriangle className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
+            <div className="min-w-0 space-y-1">
+              <div className="text-sm font-semibold text-amber-200">
+                Обнаружена потеря или сброс данных относительно предыдущего снимка перед выключением
+              </div>
+              <div className="text-xs text-amber-100/80 font-mono tabular-nums">
+                Снимок: проекты {startupAnomaly.snapshotCounts?.projects ?? 0} (в архиве {startupAnomaly.snapshotCounts?.archivedProjects ?? 0}), серий {startupAnomaly.snapshotCounts?.episodes ?? 0}, алиасов {startupAnomaly.snapshotCounts?.aliasesCount ?? 0} · Сейчас: проекты {startupAnomaly.currentCounts?.projects ?? 0} (в архиве {startupAnomaly.currentCounts?.archivedProjects ?? 0}), серий {startupAnomaly.currentCounts?.episodes ?? 0}, алиасов {startupAnomaly.currentCounts?.aliasesCount ?? 0}
+              </div>
+            </div>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              disabled={isRestoringAnomaly}
+              onClick={handleRestoreFromStartupAnomaly}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-amber-600 hover:bg-amber-500 text-white text-xs font-semibold transition-colors disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              {isRestoringAnomaly ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RotateCcw className="w-3.5 h-3.5" />}
+              <span>{isRestoringAnomaly ? 'Восстановление...' : 'Восстановить из снимка'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleDismissStartupAnomaly}
+              className="p-2 rounded-lg bg-neutral-900 hover:bg-neutral-800 border border-neutral-800 text-neutral-300 hover:text-white transition-colors cursor-pointer"
+              title="Скрыть уведомление"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+      )}
+
       {projects.length === 0 ? (
         <GettingStartedGuide onStart={() => setIsNewProjectModalOpen(true)} />
       ) : !selectedProjectId ? (
@@ -305,6 +397,7 @@ export default function Dashboard({
           isUploading={isUploading}
           transcodingProgress={transcodingProgress}
           transcodingTasks={transcodingTasks}
+          yandexExportProgress={yandexExportProgress}
           status={status}
           isHardsubEnabled={isHardsubEnabled}
           setIsHardsubEnabled={setIsHardsubEnabled}
@@ -390,9 +483,13 @@ export default function Dashboard({
         isUploading={isUploading}
         setIsUploading={setIsUploading}
         transcodingProgress={transcodingProgress}
+        yandexExportProgress={yandexExportProgress}
         isMessageModalOpen={isMessageModalOpen}
         setIsMessageModalOpen={setIsMessageModalOpen}
         generatedMessage={generatedMessage}
+        setGeneratedMessage={setGeneratedMessage}
+        lastExportYandexUrl={lastExportYandexUrl}
+        lastExportRole={lastExportRole}
         isMessageCopied={isMessageCopied}
         setIsMessageCopied={setIsMessageCopied}
         isSubtitleSelectModalOpen={isSubtitleSelectModalOpen}

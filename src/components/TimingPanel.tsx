@@ -1,6 +1,9 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import { ExportModal } from './ExportModal';
 import { TimingSettingsModal } from './TimingSettingsModal';
+import { TelegramMessageModal } from './TelegramMessageModal';
+import { Participant } from '../types';
+import { getParticipants } from '../services/dbService';
 import {
   AudioClip,
   IntentionalOverlapTrackEntry,
@@ -19,10 +22,13 @@ import {
   TimingQAPassportBanner,
   TimingIssuesDrawer,
   TimingFinalReportBanner,
+  TimingStitchErrorBanner,
   TimingCalibrationBanner,
   TimingTrackNavigationBar,
   TimingSyncQualityBar,
   QuestionableTimingClipItem,
+  StitchIntegrityErrorState,
+  resetGlobalOffsetOnClips,
   TimingOperationLogsDrawer,
   TimingFloatingVideoWindow,
   TimingTimeRulerHeader,
@@ -59,6 +65,12 @@ export { isFixTrack, analyzeTrackAudioNoiseFloor };
 
 export default function TimingPanel({ currentEpisode, onRefresh: _onRefresh, onNavigate }: TimingPanelProps) {
   const s = useTimingStateController();
+  const [participants, setParticipants] = useState<Participant[]>([]);
+  const [stitchError, setStitchError] = useState<StitchIntegrityErrorState | null>(null);
+
+  useEffect(() => {
+    getParticipants().then(setParticipants).catch(() => {});
+  }, []);
 
   // 1. Playback & Original Stems Hook
   const {
@@ -282,6 +294,7 @@ export default function TimingPanel({ currentEpisode, onRefresh: _onRefresh, onN
     updateProcess: s.updateProcess,
     clearProcess: s.clearProcess,
     addLog: s.addLog,
+    onStitchIntegrityError: setStitchError,
   });
 
   // 6. Stage 1 Analysis (Whisper Orphans, Monotonic Matching, Physics & Unison) Hook
@@ -392,6 +405,9 @@ export default function TimingPanel({ currentEpisode, onRefresh: _onRefresh, onN
     setIsExportingSE: s.setIsExportingSE,
     setExportProgress: s.setExportProgress,
     setIsExportModalOpen: s.setIsExportModalOpen,
+    setIsMessageModalOpen: s.setIsMessageModalOpen,
+    setGeneratedMessage: s.setGeneratedMessage,
+    setLastExportYandexUrl: s.setLastExportYandexUrl,
     updateProcess: s.updateProcess,
     clearProcess: s.clearProcess,
     addLog: s.addLog,
@@ -406,6 +422,19 @@ export default function TimingPanel({ currentEpisode, onRefresh: _onRefresh, onN
       trackRowEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
     }
   }, [jumpToTime, setSelectedClipId]);
+
+  const handleResetTrackGlobalOffset = React.useCallback((trackId: string) => {
+    let reverted = 0;
+    s.setAudioClips(prev => {
+      const list = prev[trackId] || [];
+      const res = resetGlobalOffsetOnClips(list);
+      reverted = res.revertedSec;
+      return { ...prev, [trackId]: res.clips };
+    });
+    if (Math.abs(reverted) >= 0.05) {
+      s.addLog(`↩️ Глобальный сдвиг дорожки сброшен (${reverted >= 0 ? '+' : ''}${reverted.toFixed(2)}с → 0.00с).`, 'info');
+    }
+  }, [s]);
 
   return (
     <div className="flex flex-col h-full bg-[#08090d] text-neutral-100 overflow-hidden font-sans">
@@ -485,6 +514,11 @@ export default function TimingPanel({ currentEpisode, onRefresh: _onRefresh, onN
         onResolveSingleOverlap={handleResolveSingleOverlap}
         onTriggerUploadMissing={handleTriggerUploadMissing}
         onCopyMissingTimecode={handleCopyMissingTimecode}
+      />
+
+      <TimingStitchErrorBanner
+        error={stitchError}
+        onDismiss={() => setStitchError(null)}
       />
 
       <TimingFinalReportBanner
@@ -627,6 +661,7 @@ export default function TimingPanel({ currentEpisode, onRefresh: _onRefresh, onN
               handleDismissMissing={handleDismissMissing}
               handleTriggerUploadMissing={handleTriggerUploadMissing}
               handleCopyMissingTimecode={handleCopyMissingTimecode}
+              onResetTrackGlobalOffset={handleResetTrackGlobalOffset}
             />
           </div>
         </div>
@@ -665,6 +700,18 @@ export default function TimingPanel({ currentEpisode, onRefresh: _onRefresh, onN
         onExport={handleExportSoundEngineerFromTiming}
         isExporting={s.isExportingSE}
         progress={s.exportProgress}
+      />
+
+      <TelegramMessageModal
+        isOpen={s.isMessageModalOpen && Boolean(s.generatedMessage)}
+        onClose={() => s.setIsMessageModalOpen(false)}
+        message={s.generatedMessage}
+        onChangeMessage={s.setGeneratedMessage}
+        yandexUrl={s.lastExportYandexUrl}
+        role="SOUND_ENGINEER"
+        episode={currentEpisode}
+        project={currentEpisode?.project}
+        participants={participants}
       />
 
       {/* Timing and Silence Settings Modal */}
