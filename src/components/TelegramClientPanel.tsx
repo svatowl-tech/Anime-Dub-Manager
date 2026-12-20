@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   Send,
   Settings,
@@ -92,20 +92,33 @@ export const TelegramClientPanel: React.FC<TelegramClientPanelProps> = ({
 
   const [isProjectModalOpen, setIsProjectModalOpen] = useState<boolean>(false);
   const [isAuthModalOpen, setIsAuthModalOpen] = useState<boolean>(false);
+  const statusRef = useRef<TelegramMTProtoStatus | null>(null);
+  const loadingStatusRef = useRef<boolean>(false);
+  const loadingDialogsRef = useRef<boolean>(false);
+  const lastRevokedToastAtRef = useRef<number>(0);
+
+  useEffect(() => {
+    statusRef.current = status;
+  }, [status]);
 
   useEffect(() => {
     loadStatus();
 
     const handleAuthInvalidated = () => {
-      setStatus((prev) => {
-        if (prev?.status === 'connected') {
-          toast.error('Сессия Telegram устарела или завершена. Пожалуйста, выполните повторный вход.');
-          setIsAuthModalOpen(true);
-        }
-        return prev ? { ...prev, status: 'disconnected', me: null } : null;
-      });
+      const wasConnected = statusRef.current?.status === 'connected';
+      const now = Date.now();
+      setStatus((prev) =>
+        prev
+          ? { ...prev, status: 'disconnected', me: null }
+          : { status: 'disconnected', me: null, settings: {} as any }
+      );
       setDialogs([]);
-      loadStatus();
+      setIsLoadingDialogs(false);
+      if (wasConnected && now - lastRevokedToastAtRef.current > 3000) {
+        lastRevokedToastAtRef.current = now;
+        toast.error('Сессия Telegram устарела или завершена. Пожалуйста, выполните повторный вход.');
+        setIsAuthModalOpen(true);
+      }
     };
 
     window.addEventListener('telegram-auth-invalidated', handleAuthInvalidated);
@@ -115,10 +128,13 @@ export const TelegramClientPanel: React.FC<TelegramClientPanelProps> = ({
   }, []);
 
   const loadStatus = async () => {
+    if (loadingStatusRef.current) return;
+    loadingStatusRef.current = true;
     setIsLoadingStatus(true);
     try {
       const res = await ipcSafe.invoke('telegram-mtproto-get-status');
       if (res && res.status) {
+        statusRef.current = res;
         setStatus(res);
         if (res.status === 'connected') {
           await loadDialogs();
@@ -129,11 +145,14 @@ export const TelegramClientPanel: React.FC<TelegramClientPanelProps> = ({
     } catch (e: any) {
       console.warn('Could not load Telegram status:', e);
     } finally {
+      loadingStatusRef.current = false;
       setIsLoadingStatus(false);
     }
   };
 
   const loadDialogs = async () => {
+    if (loadingDialogsRef.current) return;
+    loadingDialogsRef.current = true;
     setIsLoadingDialogs(true);
     try {
       const res = await ipcSafe.invoke('telegram-mtproto-get-dialogs', { limit: 100 });
@@ -150,6 +169,10 @@ export const TelegramClientPanel: React.FC<TelegramClientPanelProps> = ({
       const errStr = String(e?.message || e || '');
       if (
         errStr.includes('AUTH_KEY_UNREGISTERED') ||
+        errStr.includes('AUTH_KEY_INVALID') ||
+        errStr.includes('AUTH_KEY_DUPLICATED') ||
+        errStr.includes('SESSION_REVOKED') ||
+        errStr.includes('SESSION_EXPIRED') ||
         errStr.includes('Сессия Telegram устарела')
       ) {
         setStatus((prev) =>
@@ -163,6 +186,7 @@ export const TelegramClientPanel: React.FC<TelegramClientPanelProps> = ({
         toast.error(`Не удалось загрузить диалоги: ${errStr}`);
       }
     } finally {
+      loadingDialogsRef.current = false;
       setIsLoadingDialogs(false);
     }
   };

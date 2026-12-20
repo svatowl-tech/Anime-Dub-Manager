@@ -1,6 +1,6 @@
 const { Api } = require('telegram');
 const bigInt = require('big-integer');
-const { createTranslatedError, extractTelegramErrorCode } = require('./telegramErrorTranslator.cjs');
+const { createTranslatedError, extractTelegramErrorCode, isSessionRevokedError } = require('./telegramErrorTranslator.cjs');
 
 function toBigInt(value) {
   if (value === undefined || value === null || value === '') return bigInt(0);
@@ -18,10 +18,19 @@ function toBigInt(value) {
 function normalizePeerInput(rawPeer) {
   if (!rawPeer) return '';
   const str = String(rawPeer).trim();
+  const privateChannelMatch = str.match(
+    /(?:https?:\/\/)?(?:www\.)?(?:t\.me|telegram\.me)\/c\/(\d+)(?:\/\d+)*\/?(?:\?.*)?$/i
+  );
+  if (privateChannelMatch && privateChannelMatch[1]) {
+    return `-100${privateChannelMatch[1]}`;
+  }
+  if (/(?:https?:\/\/)?(?:www\.)?(?:t\.me|telegram\.me)\/(?:\+|joinchat\/)/i.test(str)) {
+    return str;
+  }
   const tmeMatch = str.match(/(?:https?:\/\/)?(?:www\.)?(?:t\.me|telegram\.me)\/(?:s\/)?([a-zA-Z0-9_+]+)/i);
   if (tmeMatch && tmeMatch[1]) {
     const slug = tmeMatch[1];
-    if (!slug.startsWith('+')) {
+    if (!slug.startsWith('+') && slug.toLowerCase() !== 'c' && slug.toLowerCase() !== 'joinchat') {
       return `@${slug}`;
     }
   }
@@ -189,6 +198,11 @@ class TelegramEntityResolver {
           return await client.getInputEntity(entity);
         }
       } catch (err) {
+        if (isSessionRevokedError(err)) {
+          throw createTranslatedError(err, {
+            usingProxy: Boolean(this.configStore.settings.proxy?.enabled)
+          });
+        }
         const code = extractTelegramErrorCode(err);
         this.configStore.addLog(
           'warn',
@@ -204,7 +218,12 @@ class TelegramEntityResolver {
         return await client.getInputEntity(toBigInt(peerStr));
       }
       return await client.getInputEntity(peerStr);
-    } catch {
+    } catch (err) {
+      if (isSessionRevokedError(err)) {
+        throw createTranslatedError(err, {
+          usingProxy: Boolean(this.configStore.settings.proxy?.enabled)
+        });
+      }
       // 5. Warm up dialogs cache and retry
       this.configStore.addLog(
         'info',

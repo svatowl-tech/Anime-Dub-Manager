@@ -32,6 +32,9 @@ class TelegramAuthEngine {
     this.phoneCodeHash = null;
     this.pendingPhoneNumber = null;
     this.passwordHint = '';
+    this._connectionGeneration = 0;
+    this._pendingAbortHandlers = new Set();
+    this._handlingRevocation = false;
 
     this.qrState = {
       active: false,
@@ -157,16 +160,129 @@ class TelegramAuthEngine {
     }
   }
 
+  abortPendingOperations(reason = 'Соединение с Telegram было сброшено') {
+    const handlers = Array.from(this._pendingAbortHandlers);
+    this._pendingAbortHandlers.clear();
+    for (const abortFn of handlers) {
+      try {
+        abortFn(reason);
+      } catch {}
+    }
+  }
+
+  async runWithClientGuard(label, fn, timeoutMs = 20000) {
+    if (!this.client || this.status !== 'connected' || this.qrState.active) {
+      const err = new Error('Telegram MTProto не подключен');
+      err.code = 'NOT_CONNECTED';
+      throw err;
+    }
+
+    const client = this.client;
+    const generation = this._connectionGeneration;
+    let timer = null;
+    let abortHandler = null;
+    let settled = false;
+
+    const cleanup = () => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      if (abortHandler) {
+        this._pendingAbortHandlers.delete(abortHandler);
+        abortHandler = null;
+      }
+    };
+
+    try {
+      const result = await new Promise((resolve, reject) => {
+        abortHandler = (reason) => {
+          if (settled) return;
+          settled = true;
+          const abortErr = new Error(reason || `Операция ${label} прервана из-за смены подключения Telegram`);
+          abortErr.code = 'CONNECTION_RESET';
+          reject(abortErr);
+        };
+        this._pendingAbortHandlers.add(abortHandler);
+
+        if (timeoutMs > 0) {
+          timer = setTimeout(() => {
+            if (settled) return;
+            settled = true;
+            reject(
+              this._translate(
+                new Error(`TIMEOUT: операция ${label} не ответила за ${Math.round(timeoutMs / 1000)}с`)
+              )
+            );
+          }, timeoutMs);
+        }
+
+        Promise.resolve()
+          .then(() => fn(client))
+          .then(
+            (res) => {
+              if (settled) return;
+              settled = true;
+              resolve(res);
+            },
+            (err) => {
+              if (settled) return;
+              settled = true;
+              reject(err);
+            }
+          );
+      });
+
+      return result;
+    } catch (err) {
+      if (generation === this._connectionGeneration && isSessionRevokedError(err)) {
+        await this.handleSessionRevoked(err);
+        throw this._translate(err);
+      }
+      throw err;
+    } finally {
+      cleanup();
+    }
+  }
+
+  async handleSessionRevoked(err) {
+    if (this._handlingRevocation) return;
+    this._handlingRevocation = true;
+    try {
+      const translated = this._translate(err);
+      this.configStore.addLog(
+        'warn',
+        'Auth',
+        `Сессия Telegram недействительна — выполняется сброс: ${translated.message}`,
+        { code: translated.code }
+      );
+      this.status = 'disconnected';
+      this.me = null;
+      this.phoneCodeHash = null;
+      this.passwordHint = '';
+      if (this.entityResolver && typeof this.entityResolver.clearCache === 'function') {
+        this.entityResolver.clearCache();
+      }
+      await this.configStore.save({ sessionString: '' });
+      await this.disconnectClient();
+    } finally {
+      this._handlingRevocation = false;
+    }
+  }
+
   async disconnectClient() {
+    this._connectionGeneration += 1;
+    this.abortPendingOperations('Соединение с Telegram было переподключено или закрыто');
     this._cleanupQrHandler();
-    if (this.client) {
+    const clientToClose = this.client;
+    this.client = null;
+    if (clientToClose) {
       try {
-        await this.client.disconnect();
+        await clientToClose.disconnect();
       } catch {}
       try {
-        await this.client.destroy();
+        await clientToClose.destroy();
       } catch {}
-      this.client = null;
     }
     await this._closeHttpProxyBridge();
   }
@@ -277,6 +393,13 @@ class TelegramAuthEngine {
   }
 
   async ensureConnected() {
+    if (
+      this.qrState.active ||
+      this.status === 'password_required' ||
+      this.status === 'code_sent'
+    ) {
+      return false;
+    }
     if (this.client && this.status === 'connected') {
       if (!this.client.connected) {
         try {
@@ -309,6 +432,13 @@ class TelegramAuthEngine {
     }
 
     this.configStore.addLog('info', 'QR', `Запуск авторизации по QR-коду (API ID: ${creds.apiId})...`);
+    this.status = 'disconnected';
+    this.me = null;
+    this.phoneCodeHash = null;
+    this.passwordHint = '';
+    if (this.entityResolver && typeof this.entityResolver.clearCache === 'function') {
+      this.entityResolver.clearCache();
+    }
     await this.disconnectClient();
 
     try {
@@ -621,6 +751,8 @@ class TelegramAuthEngine {
     }
 
     this.cancelQrCodeAuth();
+    this.status = 'disconnected';
+    this.me = null;
     await this.disconnectClient();
 
     try {
@@ -809,6 +941,8 @@ class TelegramAuthEngine {
     await this.configStore.save({ apiId: creds.apiId, apiHash: creds.apiHash });
 
     this.cancelQrCodeAuth();
+    this.status = 'disconnected';
+    this.me = null;
     await this.disconnectClient();
 
     this.configStore.addLog('info', 'Auth', 'Импорт и проверка StringSession...');
@@ -1029,6 +1163,9 @@ class TelegramAuthEngine {
         me: this._formatMe(me)
       };
     } catch (err) {
+      if (isSessionRevokedError(err)) {
+        await this.handleSessionRevoked(err);
+      }
       const translated = this._translate(err);
       return {
         success: false,

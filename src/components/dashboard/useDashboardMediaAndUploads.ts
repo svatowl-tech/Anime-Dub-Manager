@@ -184,9 +184,9 @@ export function useDashboardMediaAndUploads({
     let lastFfmpegTick = 0;
     const progressListener = (percent: number) => {
       const now = Date.now();
-      if (now - lastFfmpegTick > 120 || percent === 100 || percent === 0) {
+      if (now - lastFfmpegTick > 280 || percent === 100 || percent === 0) {
         lastFfmpegTick = now;
-        setTranscodingProgress(percent);
+        setTranscodingProgress(prev => (prev === percent ? prev : percent));
       }
     };
     const unsubFfmpeg = ipcSafe.on('ffmpeg-progress', progressListener);
@@ -197,20 +197,30 @@ export function useDashboardMediaAndUploads({
       (data: { id: string; progress: number; eta: number | null; task?: any }) => {
         if (data && data.id) {
           const now = Date.now();
-          if (now - lastTaskTick > 120 || data.progress === 100 || data.progress === 0) {
+          if (now - lastTaskTick > 280 || data.progress === 100 || data.progress === 0) {
             lastTaskTick = now;
-            setTranscodingProgress(data.progress);
+            setTranscodingProgress(prev => (prev === data.progress ? prev : data.progress));
             setTranscodingTasks(prev => {
-              const existing = prev[data.id] || { id: data.id, progress: 0, eta: null };
+              const existing = prev[data.id];
+              const nextEpisodeId = data.task?.metadata?.episodeId || existing?.episodeId;
+              const nextTitle = data.task?.metadata?.title || existing?.title;
+              if (
+                existing &&
+                Math.round(existing.progress) === Math.round(data.progress) &&
+                existing.eta === data.eta &&
+                existing.episodeId === nextEpisodeId &&
+                existing.title === nextTitle
+              ) {
+                return prev;
+              }
               return {
                 ...prev,
                 [data.id]: {
-                  ...existing,
                   id: data.id,
                   progress: data.progress,
                   eta: data.eta,
-                  episodeId: data.task?.metadata?.episodeId || existing.episodeId,
-                  title: data.task?.metadata?.title || existing.title
+                  episodeId: nextEpisodeId,
+                  title: nextTitle
                 }
               };
             });

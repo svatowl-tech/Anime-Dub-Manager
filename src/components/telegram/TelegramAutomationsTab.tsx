@@ -81,27 +81,33 @@ export const TelegramAutomationsTab: React.FC<TelegramAutomationsTabProps> = ({
   // Load Forum Topics when targetChat changes
   useEffect(() => {
     const peer = targetChat.trim();
-    if (!peer || !isConnected) {
+    const isIncompleteUrl =
+      /^https?:\/\/(?:www\.)?(?:(?:t|telegram)\.me\/?(?:c\/?|s\/?)?)?$/i.test(peer) ||
+      /^https?:\/\/$/i.test(peer);
+    if (!peer || peer.length < 2 || isIncompleteUrl || !isConnected) {
       setTopics([]);
       setSelectedTopicId('');
       return;
     }
 
     let cancelled = false;
-    ipcSafe
-      .invoke('telegram-mtproto-get-forum-topics', { chatId: peer, limit: 100 })
-      .then((res) => {
-        if (!cancelled && res && Array.isArray(res.topics)) {
-          setTopics(res.topics);
-          setSelectedTopicId('');
-        }
-      })
-      .catch(() => {
-        if (!cancelled) setTopics([]);
-      });
+    const timer = setTimeout(() => {
+      ipcSafe
+        .invoke('telegram-mtproto-get-forum-topics', { chatId: peer, limit: 100 })
+        .then((res) => {
+          if (!cancelled && res && Array.isArray(res.topics)) {
+            setTopics(res.topics);
+            setSelectedTopicId('');
+          }
+        })
+        .catch(() => {
+          if (!cancelled) setTopics([]);
+        });
+    }, 400);
 
     return () => {
       cancelled = true;
+      clearTimeout(timer);
     };
   }, [targetChat, isConnected]);
 

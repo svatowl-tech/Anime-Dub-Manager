@@ -58,7 +58,12 @@ class TelegramMTProtoService {
 
   async getStatusAsync() {
     await this.init();
+    const isAuthFlowActive =
+      this.authEngine.qrState.active ||
+      this.authEngine.status === 'password_required' ||
+      this.authEngine.status === 'code_sent';
     if (
+      !isAuthFlowActive &&
       this.authEngine.status === 'disconnected' &&
       this.configStore.settings.sessionString &&
       String(this.configStore.settings.sessionString).trim().length > 10
@@ -84,6 +89,7 @@ class TelegramMTProtoService {
     // If transport or proxy changed and a session exists, reconnect with new network layer
     if (
       (prevProxy !== nextProxy || prevTransport !== nextTransport) &&
+      !this.authEngine.qrState.active &&
       this.authEngine.status === 'connected' &&
       this.configStore.settings.sessionString
     ) {
@@ -164,7 +170,11 @@ class TelegramMTProtoService {
     if (!ok || !this.authEngine.client) {
       return [];
     }
-    return await this.entityResolver.getDialogs(this.authEngine.client, limit);
+    return await this.authEngine.runWithClientGuard(
+      'getDialogs',
+      (client) => this.entityResolver.getDialogs(client, limit),
+      30000
+    );
   }
 
   async getForumTopics(chatPeer, limit = 100) {
@@ -173,13 +183,25 @@ class TelegramMTProtoService {
     if (!ok || !this.authEngine.client) {
       return { success: true, isForum: false, topics: [] };
     }
-    return await this.entityResolver.getForumTopics(this.authEngine.client, chatPeer, limit);
+    return await this.authEngine.runWithClientGuard(
+      'getForumTopics',
+      (client) => this.entityResolver.getForumTopics(client, chatPeer, limit),
+      20000
+    );
   }
 
   // Audio tracks & media downloads
   async getChatAudioFiles(params) {
     await this.init();
-    return await this.mediaTracks.getChatAudioFiles(params);
+    const ok = await this.authEngine.ensureConnected();
+    if (!ok || !this.authEngine.client) {
+      return await this.mediaTracks.getChatAudioFiles(params);
+    }
+    return await this.authEngine.runWithClientGuard(
+      'getChatAudioFiles',
+      () => this.mediaTracks.getChatAudioFiles(params),
+      45000
+    );
   }
 
   async downloadChatAudioFile(params) {
@@ -190,7 +212,15 @@ class TelegramMTProtoService {
   // Messaging, posts, automations, search
   async getChatMessages(params) {
     await this.init();
-    return await this.messaging.getChatMessages(params);
+    const ok = await this.authEngine.ensureConnected();
+    if (!ok || !this.authEngine.client) {
+      return await this.messaging.getChatMessages(params);
+    }
+    return await this.authEngine.runWithClientGuard(
+      'getChatMessages',
+      () => this.messaging.getChatMessages(params),
+      25000
+    );
   }
 
   async sendPost(params) {

@@ -209,23 +209,19 @@ function registerProjectHandlers(getData, saveData, mainWindow) {
   }
 
   const uploadSizeCache = new Map();
-  const UPLOAD_SIZE_TTL_MS = 5 * 60 * 1000;
+  const UPLOAD_SIZE_TTL_MS = 10 * 60 * 1000;
 
-  function resolveUploadSizeCached(upload) {
-    if (typeof upload.size === 'number' && upload.size > 0) {
-      return upload.size;
-    }
-    if (!upload.path) return undefined;
-
+  async function resolveUploadSizeCachedAsync(uploadPath) {
+    if (!uploadPath) return undefined;
     const now = Date.now();
-    const cached = uploadSizeCache.get(upload.path);
+    const cached = uploadSizeCache.get(uploadPath);
     if (cached && now - cached.ts < UPLOAD_SIZE_TTL_MS) {
       return cached.size ?? undefined;
     }
 
     let resolvedSize = null;
     try {
-      const stat = fs.statSync(upload.path);
+      const stat = await fs.promises.stat(uploadPath);
       if (stat && typeof stat.size === 'number') {
         resolvedSize = stat.size;
       }
@@ -233,13 +229,48 @@ function registerProjectHandlers(getData, saveData, mainWindow) {
       resolvedSize = null;
     }
 
-    uploadSizeCache.set(upload.path, { size: resolvedSize, ts: now });
+    uploadSizeCache.set(uploadPath, { size: resolvedSize, ts: now });
     return resolvedSize ?? undefined;
+  }
+
+  async function resolveUploadSizesMap(episodesList) {
+    const missingPaths = new Set();
+    const now = Date.now();
+    const resultMap = new Map();
+    if (!Array.isArray(episodesList)) return resultMap;
+
+    for (const ep of episodesList) {
+      for (const u of (ep && ep.uploads) || []) {
+        if (!u || !u.path || (typeof u.size === 'number' && u.size > 0)) continue;
+        const cached = uploadSizeCache.get(u.path);
+        if (cached && now - cached.ts < UPLOAD_SIZE_TTL_MS) {
+          if (cached.size !== null) resultMap.set(u.path, cached.size);
+        } else {
+          missingPaths.add(u.path);
+        }
+      }
+    }
+
+    const pathsArr = Array.from(missingPaths);
+    const CONCURRENCY = 6;
+    for (let i = 0; i < pathsArr.length; i += CONCURRENCY) {
+      const batch = pathsArr.slice(i, i + CONCURRENCY);
+      const stats = await Promise.all(
+        batch.map(async (p) => [p, await resolveUploadSizeCachedAsync(p)])
+      );
+      for (const [p, sz] of stats) {
+        if (typeof sz === 'number' && sz > 0) {
+          resultMap.set(p, sz);
+        }
+      }
+    }
+
+    return resultMap;
   }
 
   let getProjectsInFlight = null;
 
-  // Optimized get-projects handler with O(1) indexing and upload size caching
+  // Optimized get-projects handler with O(1) indexing and async upload size caching
   ipcMain.handle('get-projects', wrapIpcHandler(async () => {
     if (getProjectsInFlight) {
       return await getProjectsInFlight;
@@ -252,10 +283,13 @@ function registerProjectHandlers(getData, saveData, mainWindow) {
         getData('participants.json')
       ]);
 
-      const { projects } = await hydrateProjectsWithDomainStores(getData, saveData, rawProjects, {
-        persistProjectsIfChanged: true,
-        protectArchiveStatus: true,
-      });
+      const [{ projects }, resolvedSizes] = await Promise.all([
+        hydrateProjectsWithDomainStores(getData, saveData, rawProjects, {
+          persistProjectsIfChanged: true,
+          protectArchiveStatus: true,
+        }),
+        resolveUploadSizesMap(episodes),
+      ]);
 
       const participantMap = new Map();
       if (Array.isArray(participants)) {
@@ -292,9 +326,10 @@ function registerProjectHandlers(getData, saveData, mainWindow) {
             const uploadedBy = upload.uploadedById ? participantMap.get(upload.uploadedById) : undefined;
             let size = upload.size;
             if (!size && upload.path) {
-              size = resolveUploadSizeCached(upload);
-              if (typeof size === 'number' && size > 0) {
-                upload.size = size;
+              const resolved = resolvedSizes.get(upload.path);
+              if (typeof resolved === 'number' && resolved > 0) {
+                size = resolved;
+                upload.size = resolved;
                 episodesNeedPersist = true;
               }
             }
@@ -338,7 +373,7 @@ function registerProjectHandlers(getData, saveData, mainWindow) {
     return await ProjectScanner.scanAndRecoverAllProjects(getData, saveData, userDataPath, baseDir, scanOpts);
   }));
 
-  // Custom get-project handler by ID with O(1) indexing
+  // Custom get-project handler by ID with O(1) indexing and async upload size caching
   ipcMain.handle('get-project', wrapIpcHandler(async (event, projectId) => {
     const [rawProjects, episodes, participants] = await Promise.all([
       getData('projects.json'),
@@ -354,6 +389,12 @@ function registerProjectHandlers(getData, saveData, mainWindow) {
     const project = (projects || []).find(p => p.id === projectId);
     if (!project) throw new Error('Project not found');
 
+    const rawProjectEpisodes = (episodes || [])
+      .filter(ep => ep.projectId === project.id)
+      .sort((a, b) => (a.number || 0) - (b.number || 0));
+
+    const resolvedSizes = await resolveUploadSizesMap(rawProjectEpisodes);
+
     const participantMap = new Map();
     if (Array.isArray(participants)) {
       for (const p of participants) {
@@ -361,22 +402,19 @@ function registerProjectHandlers(getData, saveData, mainWindow) {
       }
     }
 
-    const projectEpisodes = (episodes || [])
-      .filter(ep => ep.projectId === project.id)
-      .sort((a, b) => (a.number || 0) - (b.number || 0))
-      .map(ep => {
-        const assignments = (ep.assignments || []).map(assignment => {
-          const dubber = assignment.dubberId ? participantMap.get(assignment.dubberId) : undefined;
-          const substitute = assignment.substituteId ? participantMap.get(assignment.substituteId) : undefined;
-          return { ...assignment, dubber, substitute };
-        });
-        const uploads = (ep.uploads || []).map(upload => {
-          const uploadedBy = upload.uploadedById ? participantMap.get(upload.uploadedById) : undefined;
-          const size = resolveUploadSizeCached(upload);
-          return { ...upload, uploadedBy, ...(size !== undefined ? { size } : {}) };
-        });
-        return { ...ep, assignments, uploads };
+    const projectEpisodes = rawProjectEpisodes.map(ep => {
+      const assignments = (ep.assignments || []).map(assignment => {
+        const dubber = assignment.dubberId ? participantMap.get(assignment.dubberId) : undefined;
+        const substitute = assignment.substituteId ? participantMap.get(assignment.substituteId) : undefined;
+        return { ...assignment, dubber, substitute };
       });
+      const uploads = (ep.uploads || []).map(upload => {
+        const uploadedBy = upload.uploadedById ? participantMap.get(upload.uploadedById) : undefined;
+        const size = upload.size || (upload.path ? resolvedSizes.get(upload.path) : undefined);
+        return { ...upload, uploadedBy, ...(size !== undefined ? { size } : {}) };
+      });
+      return { ...ep, assignments, uploads };
+    });
 
     const soundEngineer = project.soundEngineerId ? participantMap.get(project.soundEngineerId) : undefined;
     const assignedDubbers = (project.assignedDubberIds || [])

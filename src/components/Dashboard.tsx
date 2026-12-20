@@ -120,7 +120,7 @@ export default function Dashboard({
 
   useEffect(() => {
     void checkStartupSnapshots();
-  }, [checkStartupSnapshots, projects.length]);
+  }, [checkStartupSnapshots]);
 
   const handleRestoreFromStartupAnomaly = async () => {
     const snapDir = startupAnomaly?.recommendedSnapshot?.snapshotDir;

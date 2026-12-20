@@ -97,10 +97,13 @@ export function useQAPanelAudioSync({
     }
   }, []);
 
+  const currentTimeRef = useRef(currentTime);
+  currentTimeRef.current = currentTime;
+
   useEffect(() => {
-    const time = videoRef.current?.currentTime ?? currentTime;
+    const time = videoRef.current?.currentTime ?? currentTimeRef.current;
     syncAudioSources(time, isPlaying);
-  }, [isPlaying, audioRefsUpdated, syncAudioSources, currentTime]);
+  }, [isPlaying, audioRefsUpdated, syncAudioSources]);
 
   const handleVideoPlay = useCallback(() => {
     setIsPlaying(true);

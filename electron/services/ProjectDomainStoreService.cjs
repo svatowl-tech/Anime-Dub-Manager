@@ -221,40 +221,46 @@ async function upsertProjectDomainStores(getData, saveData, project, options = {
   const nowIso = project.updatedAt || new Date().toISOString();
   const forceOverwrite = options.forceOverwrite !== false;
 
-  for (const def of BUCKET_DEFS) {
-    try {
-      const list = await getData(def.filename);
-      const records = Array.isArray(list) ? [...list] : [];
-      const incoming = buildDomainRecordFromProject(project, def.fields, nowIso);
-      if (!incoming) continue;
+  await Promise.all(
+    BUCKET_DEFS.map(async (def) => {
+      try {
+        const list = await getData(def.filename);
+        const records = Array.isArray(list) ? [...list] : [];
+        const incoming = buildDomainRecordFromProject(project, def.fields, nowIso);
+        if (!incoming) return;
 
-      const idx = records.findIndex((r) => r && (r.projectId === project.id || r.id === project.id));
-      if (idx === -1) {
-        records.push(incoming);
-        await saveData(def.filename, records);
-      } else {
-        const existing = records[idx];
-        let updatedRec;
-        if (forceOverwrite) {
-          updatedRec = {
-            ...existing,
-            ...incoming,
-            createdAt: existing.createdAt || incoming.createdAt,
-            updatedAt: nowIso,
-          };
-        } else {
-          const mergedRes = mergeEntityRecord(existing, incoming, { preserveId: true });
-          updatedRec = mergedRes.merged;
-        }
-        if (!isDeepEqualJson(existing, updatedRec)) {
-          records[idx] = updatedRec;
+        const idx = records.findIndex((r) => r && (r.projectId === project.id || r.id === project.id));
+        if (idx === -1) {
+          records.push(incoming);
           await saveData(def.filename, records);
+        } else {
+          const existing = records[idx];
+          let candidateRec;
+          if (forceOverwrite) {
+            // Preserve existing updatedAt during diff check so unchanged buckets are never rewritten
+            candidateRec = {
+              ...existing,
+              ...incoming,
+              createdAt: existing.createdAt || incoming.createdAt,
+              updatedAt: existing.updatedAt || incoming.updatedAt,
+            };
+          } else {
+            const mergedRes = mergeEntityRecord(existing, incoming, { preserveId: true });
+            candidateRec = mergedRes.merged;
+          }
+          if (!isDeepEqualJson(existing, candidateRec)) {
+            records[idx] = {
+              ...candidateRec,
+              updatedAt: forceOverwrite ? nowIso : candidateRec.updatedAt,
+            };
+            await saveData(def.filename, records);
+          }
         }
+      } catch (err) {
+        log.warn(`[ProjectDomainStoreService] Failed upserting ${def.filename}:`, err.message);
       }
-    } catch (err) {
-      log.warn(`[ProjectDomainStoreService] Failed upserting ${def.filename}:`, err.message);
-    }
-  }
+    })
+  );
 }
 
 /**

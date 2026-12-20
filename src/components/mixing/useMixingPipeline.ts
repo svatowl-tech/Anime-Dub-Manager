@@ -56,8 +56,47 @@ export function useMixingPipeline({ currentEpisode, onRefresh }: UseMixingPipeli
   const [unreadLogsCount, setUnreadLogsCount] = useState<number>(0);
 
   const saveDebounceTimerRef = useRef<NodeJS.Timeout | null>(null);
+  const isLogsOpenRef = useRef<boolean>(isLogsOpen);
+  useEffect(() => {
+    isLogsOpenRef.current = isLogsOpen;
+  }, [isLogsOpen]);
 
-  // Logging function
+  const pendingLogsRef = useRef<MixingLogEntry[]>([]);
+  const pendingUnreadRef = useRef<number>(0);
+  const logFlushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const flushPendingLogs = useCallback(() => {
+    if (logFlushTimerRef.current) {
+      clearTimeout(logFlushTimerRef.current);
+      logFlushTimerRef.current = null;
+    }
+    const batch = pendingLogsRef.current;
+    const unreadDelta = pendingUnreadRef.current;
+    if (batch.length === 0 && unreadDelta === 0) return;
+    pendingLogsRef.current = [];
+    pendingUnreadRef.current = 0;
+
+    if (batch.length > 0) {
+      setLogs((prev) => {
+        const updated = prev.concat(batch);
+        return updated.length > 800 ? updated.slice(updated.length - 800) : updated;
+      });
+    }
+    if (unreadDelta > 0 && !isLogsOpenRef.current) {
+      setUnreadLogsCount((prev) => prev + unreadDelta);
+    }
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (logFlushTimerRef.current) {
+        clearTimeout(logFlushTimerRef.current);
+        logFlushTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  // Logging function (batched to avoid re-rendering MixingPanel per log line)
   const mixLog = useCallback((
     level: 'info' | 'warn' | 'error' | 'debug' | 'success',
     tag: string,
@@ -104,34 +143,46 @@ export function useMixingPipeline({ currentEpisode, onRefresh }: UseMixingPipeli
       );
     }
 
-    setLogs(prev => {
-      const entry: MixingLogEntry = {
-        id: `log_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
-        timestamp,
-        fullTime,
-        level,
-        tag,
-        message,
-        stepId,
-        meta
-      };
-      const updated = [...prev, entry];
-      return updated.length > 800 ? updated.slice(updated.length - 800) : updated;
+    pendingLogsRef.current.push({
+      id: `log_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
+      timestamp,
+      fullTime,
+      level,
+      tag,
+      message,
+      stepId,
+      meta
     });
-
-    if (!isLogsOpen) {
-      setUnreadLogsCount(prev => prev + 1);
+    if (!isLogsOpenRef.current) {
+      pendingUnreadRef.current += 1;
     }
-  }, [isLogsOpen]);
+
+    if (level === 'error') {
+      flushPendingLogs();
+    } else if (!logFlushTimerRef.current) {
+      logFlushTimerRef.current = setTimeout(flushPendingLogs, 250);
+    }
+  }, [flushPendingLogs]);
 
   const handleToggleLogs = useCallback(() => {
     setIsLogsOpen(prev => {
-      if (!prev) setUnreadLogsCount(0);
-      return !prev;
+      const next = !prev;
+      isLogsOpenRef.current = next;
+      if (next) {
+        flushPendingLogs();
+        setUnreadLogsCount(0);
+      }
+      return next;
     });
-  }, []);
+  }, [flushPendingLogs]);
 
   const handleClearLogs = useCallback(() => {
+    pendingLogsRef.current = [];
+    pendingUnreadRef.current = 0;
+    if (logFlushTimerRef.current) {
+      clearTimeout(logFlushTimerRef.current);
+      logFlushTimerRef.current = null;
+    }
     setLogs([]);
     setUnreadLogsCount(0);
     mixLog('info', 'Консоль', 'Журнал процесса сведения очищен');

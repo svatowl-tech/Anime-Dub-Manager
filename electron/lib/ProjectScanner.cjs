@@ -46,20 +46,65 @@ const AUXILIARY_DIR_NAMES = new Set([
   'subs',
   'audio',
   'dubs',
+  'dub',
+  'dubber',
+  'dubbers',
   'mix',
   'mixing',
   'renders',
+  'render',
   'covers',
+  'cover',
   'export',
   'exports',
   'sound_engineer',
   'qa',
   'timing',
   'metadata',
+  'clips',
+  'clip',
+  'segments',
+  'segment',
+  'hls',
+  'chunks',
+  'fragments',
+  'parts',
+  'previews',
+  'preview',
+  'samples',
+  'sample',
+  'tmp',
+  'work',
+  'debug',
+  'output',
+  'out',
+  'tracks',
+  'stems',
+  'vocals',
+  'instrumental',
+  'sfx',
+  'bgm',
+  'video_editor',
+  'snapshots',
+  'backup',
+  'fixes',
+  'fix',
+  'screenshots',
+  'frames',
+  'thumbnails',
+  'thumbs',
+  'assets',
+  'logs',
+  'reports',
+  'archive',
+  'old',
 ]);
 
 const VIDEO_EXTS = new Set(['.mp4', '.mkv', '.avi', '.mov', '.webm', '.ts']);
 const SUB_EXTS = new Set(['.ass', '.srt', '.vtt']);
+
+const NON_EPISODE_MEDIA_PREFIX_RE = /^(?:seg|segment|chunk|frag|fragment|hls|part|clip|cut|shot|snippet|sample|preview|teaser|frame|thumb|thumbnail|line|phrase|replica|dub|dubber|voice|vocal|vocals|stem|track|audio|sfx|bgm|mix|mixing|render|export|fix|fixes|qa|tmp|temp|bak|backup|test|draft|take|check|debug|edit|crop|trim)[._\s-]*\d+/i;
+const PURE_SEGMENT_TS_RE = /^(?:index|playlist|stream|media|chunk|seg|segment|frag|fragment|out|part)?[._-]?\d+\.ts$/i;
 
 function normalizeKey(str) {
   return String(str || '')
@@ -171,7 +216,9 @@ function extractEpisodeNumberWithMeta(str, projectTitle, options = {}) {
   }
 
   // 14. Standard anime release format with DASH delimiter: "Title 2 - 05" or "Title — 05" (last match)
-  const dashMatches = Array.from(clean.matchAll(/(?:\s+[-–—_]+\s+|[-–—_]{2,}|\s+[-–—_]+|[-–—_]+\s+)0*([1-9]\d{0,3})(?:v\d+)?(?=[\s._\-\(\[]|$)/gi));
+  // NOTE: Do NOT treat single bare underscores "_" as anime episode separators — filenames like
+  // "video_clip_97.mp4" or "dub_part_100.mp4" must stay weak confidence so they cannot bypass ceilings.
+  const dashMatches = Array.from(clean.matchAll(/(?:\s+[-–—]+\s+|[-–—]{2,}|\s+[-–—]+|[-–—]+\s+|__+)0*([1-9]\d{0,3})(?:v\d+)?(?=[\s._\-\(\[]|$)/gi));
   if (dashMatches.length > 0) {
     const lastMatch = dashMatches[dashMatches.length - 1];
     const num = parseInt(lastMatch[1], 10);
@@ -217,10 +264,15 @@ function extractEpisodeNumber(str, projectTitle, options = {}) {
   if (res.number === null) return null;
   const totalEpisodes = typeof options.totalEpisodes === 'number' && options.totalEpisodes > 0 ? options.totalEpisodes : 0;
   if (totalEpisodes > 0) {
-    const reasonableCeiling = Math.max(totalEpisodes * 2, 120);
-    if (res.number > reasonableCeiling && res.confidence !== 'strong') {
+    // Strictly reject weak/medium inferred numbers that exceed the project's known totalEpisodes
+    if (res.confidence !== 'strong' && res.number > totalEpisodes) {
       return null;
     }
+    if (options.rejectOutOfRangeStrong && res.number > totalEpisodes) {
+      return null;
+    }
+  } else if (options.requireConfidentForDiscovery && res.confidence === 'weak') {
+    return null;
   }
   return res.number;
 }
@@ -230,6 +282,141 @@ function looksLikeEpisodeDirName(dirName) {
   if (!lower) return false;
   if (AUXILIARY_DIR_NAMES.has(lower)) return false;
   return /^(?:episode|ep|серия|эпизод|выпуск)[\s._#-]*\d+/i.test(lower) || /^\d{1,4}$/.test(lower);
+}
+
+function isLikelyNonEpisodeMediaFile(fileName) {
+  const base = path.basename(String(fileName || '')).trim();
+  if (!base) return true;
+  if (PURE_SEGMENT_TS_RE.test(base)) return true;
+  if (NON_EPISODE_MEDIA_PREFIX_RE.test(base)) return true;
+  return false;
+}
+
+function isAuxiliaryPathSegment(dirPath, stopAtDir) {
+  if (!dirPath || !stopAtDir) return false;
+  const resolvedStop = path.resolve(stopAtDir);
+  let cur = path.resolve(dirPath);
+  while (isStrictDescendant(resolvedStop, cur)) {
+    const base = path.basename(cur).toLowerCase();
+    if (AUXILIARY_DIR_NAMES.has(base)) return true;
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return false;
+}
+
+function findEnclosingEpisodeDir(dirPath, stopAtDir, projectTitle, extractOpts = {}) {
+  if (!dirPath || !stopAtDir) return null;
+  const resolvedStop = path.resolve(stopAtDir);
+  let cur = path.resolve(dirPath);
+  while (isStrictDescendant(resolvedStop, cur)) {
+    const base = path.basename(cur);
+    if (looksLikeEpisodeDirName(base)) {
+      const epNum = extractEpisodeNumber(base, projectTitle, { ...extractOpts, strictOnly: true });
+      if (epNum !== null) {
+        return { dirPath: cur, number: epNum };
+      }
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return null;
+}
+
+function resolveBareMediaEpisodeNumber(mf, projectDir, project) {
+  if (!mf || !mf.filePath || !projectDir || !project) return null;
+  const ext = String(mf.ext || path.extname(mf.name || '')).toLowerCase();
+
+  // Never infer episodes from files inside auxiliary/working folders (renders, timing, qa, dubs, mix, etc.)
+  if (isAuxiliaryPathSegment(mf.dirPath, projectDir)) {
+    return null;
+  }
+
+  const totalEpisodes = typeof project.totalEpisodes === 'number' && project.totalEpisodes > 0 ? project.totalEpisodes : 0;
+  const extractOpts = { totalEpisodes };
+  const enclosingEp = findEnclosingEpisodeDir(mf.dirPath, projectDir, project.title, extractOpts);
+
+  if (enclosingEp) {
+    // Only attach direct media files sitting inside Episode_N/ — never let nested subfolders
+    // or numbered clip/line/segment filenames inside Episode_N/ spawn phantom episodes.
+    if (path.resolve(mf.dirPath) !== path.resolve(enclosingEp.dirPath)) {
+      return null;
+    }
+    if (isLikelyNonEpisodeMediaFile(mf.name)) {
+      return null;
+    }
+    return { epNum: enclosingEp.number, folderPath: enclosingEp.dirPath };
+  }
+
+  if (isLikelyNonEpisodeMediaFile(mf.name)) {
+    return null;
+  }
+
+  // For .ts files outside an Episode_N directory, require strong/medium anime release pattern
+  // so HLS/MPEG-TS fragments never fabricate phantom episodes.
+  const meta = extractEpisodeNumberWithMeta(mf.name, project.title, {
+    totalEpisodes,
+    strictOnly: ext === '.ts',
+  });
+  let epNum = null;
+  if (meta.number !== null) {
+    const allowedByCeiling = totalEpisodes > 0
+      ? (meta.confidence === 'strong' || meta.number <= totalEpisodes)
+      : (meta.confidence === 'strong' || meta.confidence === 'medium');
+    if (allowedByCeiling) {
+      epNum = meta.number;
+    }
+  }
+
+  if (epNum === null) return null;
+  const folderPath = path.resolve(mf.dirPath) === path.resolve(projectDir) ? null : mf.dirPath;
+  return { epNum, folderPath };
+}
+
+function isSyntheticPhantomEpisode(ep, project, projectDir) {
+  if (!ep || !project) return false;
+  const totalEpisodes = typeof project.totalEpisodes === 'number' && project.totalEpisodes > 0 ? project.totalEpisodes : 0;
+  if (totalEpisodes <= 0) return false;
+  const epNum = Number(ep.number);
+  if (!Number.isFinite(epNum) || epNum <= totalEpisodes) return false;
+
+  // Only target synthetic records generated by ProjectScanner's bare-media fallback ID format
+  const syntheticPrefix = `ep_${project.id}_${epNum}_`;
+  if (typeof ep.id !== 'string' || !ep.id.startsWith(syntheticPrefix)) return false;
+
+  // Never touch episodes with ANY user work, metadata, deadlines, links, or status progression
+  if (ep.title && String(ep.title).trim()) return false;
+  if (ep.deadline) return false;
+  if (ep.yandexUrl || ep.tgPostLink || ep.vkPostLink || ep.releaseNotes || ep.airingDate) return false;
+  if (ep.status && ep.status !== 'UPLOAD' && ep.status !== 'ROLES') return false;
+  if (Array.isArray(ep.assignments) && ep.assignments.length > 0) return false;
+  if (Array.isArray(ep.uploads) && ep.uploads.length > 0) return false;
+  if (Array.isArray(ep.statusHistory) && ep.statusHistory.length > 1) return false;
+
+  // If rawPath/subPath point to real files directly inside a legitimate Episode_N folder with non-fragment name, keep them
+  const mediaPaths = [ep.rawPath, ep.subPath].filter((p) => typeof p === 'string' && p.trim());
+  for (const mp of mediaPaths) {
+    const base = path.basename(mp);
+    const dir = path.dirname(mp);
+    const inAux = projectDir ? isAuxiliaryPathSegment(dir, projectDir) : AUXILIARY_DIR_NAMES.has(path.basename(dir).toLowerCase());
+    if (inAux || isLikelyNonEpisodeMediaFile(base)) {
+      continue;
+    }
+    const meta = extractEpisodeNumberWithMeta(base, project.title, { totalEpisodes });
+    if (meta.confidence === 'strong' && meta.number === epNum) {
+      return false;
+    }
+    if (looksLikeEpisodeDirName(path.basename(dir))) {
+      const dirNum = extractEpisodeNumber(path.basename(dir), project.title, { strictOnly: true });
+      if (dirNum === epNum) {
+        return false;
+      }
+    }
+  }
+
+  return true;
 }
 
 function looksLikeGenericContainerDirName(dirName) {
@@ -611,7 +798,9 @@ async function removeEpisodeOnDisk(baseDir, project, episode) {
       const lower = entry.name.toLowerCase();
       if (AUXILIARY_DIR_NAMES.has(lower)) continue;
 
-      const epNum = extractEpisodeNumber(entry.name, project.title);
+      const epNum = looksLikeEpisodeDirName(entry.name)
+        ? extractEpisodeNumber(entry.name, project.title, { strictOnly: true })
+        : null;
       if (candidateFolderNames.has(entry.name) || epNum === episode.number) {
         const epFolder = path.join(projectDir, entry.name);
         const files = await fs.readdir(epFolder, { withFileTypes: true }).catch(() => []);
@@ -929,25 +1118,19 @@ async function scanAndRecoverProject(baseDir, project, allEpisodes, deletedEpiso
     });
   }
 
-  // 2. Also discover episodes from bare video/subtitle files inside projectDir & nested non-hard-skipped folders
+  // 2. Also discover episodes from bare video/subtitle files inside projectDir & valid episode folders
+  // (Strictly skip auxiliary/working dirs, HLS/segment/clip fragments, and nested sub-assets.)
   for (const mf of tree.mediaFiles) {
-    const parentName = path.basename(mf.dirPath);
-    const parentIsAux = AUXILIARY_DIR_NAMES.has(parentName.toLowerCase());
-    // Try filename first, then enclosing folder name
-    let epNum = extractEpisodeNumber(mf.name, project.title, extractOpts);
-    if (epNum === null && !parentIsAux && path.resolve(mf.dirPath) !== path.resolve(projectDir)) {
-      epNum = extractEpisodeNumber(parentName, project.title, extractOpts);
-    }
-    if (epNum === null) continue;
+    const resolved = resolveBareMediaEpisodeNumber(mf, projectDir, project);
+    if (!resolved) continue;
 
-    const entry = {
-      folderPath: path.resolve(mf.dirPath) === path.resolve(projectDir) || parentIsAux ? null : mf.dirPath,
+    mergeDiskMapEntry(diskMap, resolved.epNum, {
+      folderPath: resolved.folderPath,
       episodeJson: null,
       episodeJsonPath: null,
       videoPath: VIDEO_EXTS.has(mf.ext) ? mf.filePath : null,
       subPath: SUB_EXTS.has(mf.ext) ? mf.filePath : null,
-    };
-    mergeDiskMapEntry(diskMap, epNum, entry);
+    });
   }
 
   return await reconcileProjectDiskMap(baseDir, project, projectDir, diskMap, allEpisodes, deletedEpisodes, options);
@@ -1018,6 +1201,7 @@ async function scanAndRecoverAllProjects(getData, saveData, userDataPath, baseDi
       episodesUpdated: 0,
       episodeJsonWritten: 0,
       skippedTombstoned: 0,
+      phantomEpisodesCleaned: 0,
       statusChanges: [],
       projectVsEpisodeMismatch: [],
       unmatchedFiles: [],
@@ -1040,6 +1224,7 @@ async function scanAndRecoverAllProjects(getData, saveData, userDataPath, baseDi
     episodesUpdated: 0,
     episodeJsonWritten: 0,
     skippedTombstoned: 0,
+    phantomEpisodesCleaned: 0,
     statusChanges: [],
     projectVsEpisodeMismatch: [],
     unmatchedFiles: [],
@@ -1355,6 +1540,20 @@ async function scanAndRecoverAllProjects(getData, saveData, userDataPath, baseDi
         continue;
       }
 
+      // Do not resurrect unambiguously synthetic empty phantom episode.json records beyond totalEpisodes
+      const targetProjDirForCheck = Array.from(projectDirMap.entries()).find(([, p]) => p.id === targetProj.id)?.[0] || null;
+      if (isSyntheticPhantomEpisode({ ...epData, number: resolvedEpNum }, targetProj, targetProjDirForCheck)) {
+        summary.phantomEpisodesCleaned++;
+        if (!isCustomDir) {
+          await fs.unlink(ej.filePath).catch(() => {});
+          const rem = await fs.readdir(ej.dirPath).catch(() => ['keep']);
+          if (rem.length === 0 && looksLikeEpisodeDirName(path.basename(ej.dirPath))) {
+            await fs.rmdir(ej.dirPath).catch(() => {});
+          }
+        }
+        continue;
+      }
+
       if (ej.depth > 2 || matchSource !== 'projectId') {
         summary.nestedEpisodesMatched++;
       }
@@ -1382,22 +1581,16 @@ async function scanAndRecoverAllProjects(getData, saveData, userDataPath, baseDi
     }
 
     // PASS 2C: Also attach bare media/subtitle files inside matched projects OR discover media-only project folders
+    // (Strictly skip auxiliary/working dirs, HLS/segment/clip fragments, and nested sub-assets.)
     for (const mf of tree.mediaFiles) {
       const ancestorMatch = findNearestAncestorProject(mf.dirPath, projectDirMap);
       if (ancestorMatch) {
         const proj = ancestorMatch.proj;
         const projDir = ancestorMatch.projDir;
-        const parentName = path.basename(mf.dirPath);
-        const parentIsAux = AUXILIARY_DIR_NAMES.has(parentName.toLowerCase());
-        const extractOpts = { totalEpisodes: proj.totalEpisodes || 0 };
-
-        let epNum = extractEpisodeNumber(mf.name, proj.title, extractOpts);
-        if (epNum === null && !parentIsAux && path.resolve(mf.dirPath) !== path.resolve(projDir)) {
-          epNum = extractEpisodeNumber(parentName, proj.title, extractOpts);
-        }
-        if (epNum !== null) {
-          mergeDiskMapEntry(getOrCreateDiskMap(proj.id), epNum, {
-            folderPath: path.resolve(mf.dirPath) === path.resolve(projDir) || parentIsAux ? null : mf.dirPath,
+        const resolved = resolveBareMediaEpisodeNumber(mf, projDir, proj);
+        if (resolved) {
+          mergeDiskMapEntry(getOrCreateDiskMap(proj.id), resolved.epNum, {
+            folderPath: resolved.folderPath,
             episodeJson: null,
             episodeJsonPath: null,
             videoPath: VIDEO_EXTS.has(mf.ext) ? mf.filePath : null,
@@ -1409,6 +1602,9 @@ async function scanAndRecoverAllProjects(getData, saveData, userDataPath, baseDi
 
       // Check if this media file sits inside an unindexed project folder (no project.json, no episode.json)
       if (path.resolve(mf.dirPath) === resolvedScanRoot) continue;
+      if (isAuxiliaryPathSegment(mf.dirPath, resolvedScanRoot) || isLikelyNonEpisodeMediaFile(mf.name)) {
+        continue;
+      }
       const inferredRoot = inferProjectRootForOrphanedEpisode(mf.dirPath, resolvedScanRoot);
       const inferredName = path.basename(inferredRoot);
       if (
@@ -1429,10 +1625,8 @@ async function scanAndRecoverAllProjects(getData, saveData, userDataPath, baseDi
 
       let proj = projectByNormTitle.get(normInferred);
       if (!proj) {
-        const epNumCheck =
-          extractEpisodeNumber(mf.name) ??
-          extractEpisodeNumber(path.basename(mf.dirPath));
-        if (epNumCheck === null) continue;
+        const candidateCheck = resolveBareMediaEpisodeNumber(mf, inferredRoot, { title: inferredName, totalEpisodes: 0 });
+        if (!candidateCheck) continue;
 
         const nowIso = new Date().toISOString();
         const rawMediaProj = {
@@ -1453,13 +1647,10 @@ async function scanAndRecoverAllProjects(getData, saveData, userDataPath, baseDi
         indexProject(proj, inferredRoot);
       }
 
-      const epNum =
-        extractEpisodeNumber(mf.name, proj.title) ??
-        extractEpisodeNumber(path.basename(mf.dirPath), proj.title);
-      if (epNum !== null) {
-        const parentIsAux = AUXILIARY_DIR_NAMES.has(path.basename(mf.dirPath).toLowerCase());
-        mergeDiskMapEntry(getOrCreateDiskMap(proj.id), epNum, {
-          folderPath: path.resolve(mf.dirPath) === path.resolve(inferredRoot) || parentIsAux ? null : mf.dirPath,
+      const resolved = resolveBareMediaEpisodeNumber(mf, inferredRoot, proj);
+      if (resolved) {
+        mergeDiskMapEntry(getOrCreateDiskMap(proj.id), resolved.epNum, {
+          folderPath: resolved.folderPath,
           episodeJson: null,
           episodeJsonPath: null,
           videoPath: VIDEO_EXTS.has(mf.ext) ? mf.filePath : null,
@@ -1487,6 +1678,34 @@ async function scanAndRecoverAllProjects(getData, saveData, userDataPath, baseDi
       try {
         const diskMap = epMapsByProjectId.get(project.id) || new Map();
         const projectDir = projectDirById.get(project.id) || (await findProjectDirectory(resolvedScanRoot, project));
+
+        // Safely prune unambiguously synthetic empty phantom episodes beyond project.totalEpisodes
+        if (project && typeof project.totalEpisodes === 'number' && project.totalEpisodes > 0) {
+          const keptEpisodes = [];
+          const removedPhantoms = [];
+          for (const ep of episodes) {
+            if (ep && ep.projectId === project.id && isSyntheticPhantomEpisode(ep, project, projectDir)) {
+              removedPhantoms.push(ep);
+            } else {
+              keptEpisodes.push(ep);
+            }
+          }
+          if (removedPhantoms.length > 0) {
+            episodes = keptEpisodes;
+            overallEpisodeChanges = true;
+            summary.phantomEpisodesCleaned += removedPhantoms.length;
+            log.info(
+              `[ProjectScanner] Cleaned ${removedPhantoms.length} synthetic phantom episode(s) in "${project.title}" (totalEpisodes=${project.totalEpisodes}).`
+            );
+            if (!isCustomDir && projectDir && (await dirExists(projectDir))) {
+              for (const phantom of removedPhantoms) {
+                diskMap.delete(Number(phantom.number));
+                await removeEpisodeOnDisk(resolvedScanRoot, project, phantom).catch(() => {});
+              }
+            }
+          }
+        }
+
         const { hasChanges, updatedEpisodes, stats } = await reconcileProjectDiskMap(
           resolvedScanRoot,
           project,
@@ -1559,6 +1778,9 @@ module.exports = {
   extractEpisodeNumber,
   isEpisodeJsonFilename,
   isProjectJsonFilename,
+  isLikelyNonEpisodeMediaFile,
+  isAuxiliaryPathSegment,
+  isSyntheticPhantomEpisode,
   collectTreeRecursive,
   findProjectDirectory,
   saveEpisodeJsonOnDisk,

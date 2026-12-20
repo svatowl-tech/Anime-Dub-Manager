@@ -134,7 +134,7 @@ let isQuitting = false;
 
 async function getData(filename) {
   if (!dataManager) {
-    dataManager = new DataManager(app.getPath('userData'));
+    dataManager = new DataManager(app.getPath('userData'), { rollingBackupThrottleMs: 45 * 1000 });
     await dataManager.init();
   }
   return await dataManager.getData(filename);
@@ -142,7 +142,7 @@ async function getData(filename) {
 
 async function saveData(filename, data) {
   if (!dataManager) {
-    dataManager = new DataManager(app.getPath('userData'));
+    dataManager = new DataManager(app.getPath('userData'), { rollingBackupThrottleMs: 45 * 1000 });
     await dataManager.init();
   }
   await dataManager.saveData(filename, data);
@@ -593,7 +593,7 @@ app.whenReady().then(async () => {
 
   // 2. Initialize DataManager and TaskQueue
   try {
-    dataManager = new DataManager(app.getPath('userData'));
+    dataManager = new DataManager(app.getPath('userData'), { rollingBackupThrottleMs: 45 * 1000 });
   } catch (dmErr) {
     log.error('Failed to instantiate DataManager:', dmErr);
   }

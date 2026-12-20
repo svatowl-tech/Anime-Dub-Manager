@@ -36,28 +36,43 @@ function registerEpisodeHandlers(getData, saveData) {
         return rest;
       });
     }
+    const previousItem = index !== -1 ? items[index] : null;
+    const prevUploadPaths = new Set(
+      Array.isArray(previousItem?.uploads)
+        ? previousItem.uploads.map((u) => u && u.path).filter(Boolean)
+        : []
+    );
+    const subPathChanged = Boolean(
+      previousItem && dataToSave.subPath && previousItem.subPath !== dataToSave.subPath
+    );
+
     if (dataToSave.uploads) {
-      dataToSave.uploads = dataToSave.uploads.map(u => {
-        const { uploadedBy, ...rest } = u;
-        if (!rest.size && rest.path) {
-          try {
-            if (fs.existsSync(rest.path)) {
-              rest.size = fs.statSync(rest.path).size;
+      dataToSave.uploads = await Promise.all(
+        dataToSave.uploads.map(async (u) => {
+          const { uploadedBy, ...rest } = u;
+          if (!rest.size && rest.path) {
+            try {
+              const stat = await fs.promises.stat(rest.path);
+              if (stat && typeof stat.size === 'number') {
+                rest.size = stat.size;
+              }
+            } catch (_) {}
+          }
+          if (rest.path && (rest.type === 'DUBBER_FILE' || rest.type === 'FIXES')) {
+            const isNewPath = !prevUploadPaths.has(rest.path);
+            if (isNewPath || subPathChanged) {
+              AudioAnalysisService.getOrRunAnalysis(rest.path, false, {
+                subPath: dataToSave.subPath,
+                isFix: rest.type === 'FIXES'
+              }).catch(() => {});
             }
-          } catch (_) {}
-        }
-        if (rest.path && (rest.type === 'DUBBER_FILE' || rest.type === 'FIXES')) {
-          AudioAnalysisService.getOrRunAnalysis(rest.path, false, {
-            subPath: dataToSave.subPath,
-            isFix: rest.type === 'FIXES'
-          }).catch(() => {});
-        }
-        return rest;
-      });
+          }
+          return rest;
+        })
+      );
     }
 
     // Recalculate deadline if transitioning to RECORDING status (issued to dubbers)
-    const previousItem = index !== -1 ? items[index] : null;
 
     // Server-authoritative status history tracking
     let mergedHistory = previousItem && previousItem.statusHistory ? [...previousItem.statusHistory] : [];

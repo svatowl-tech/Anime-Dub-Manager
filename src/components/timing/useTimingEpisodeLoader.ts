@@ -159,28 +159,52 @@ export function useTimingEpisodeLoader({
             }
           } else if (resolvedVideo) {
             try {
-              const resp = await fetch(resolvedVideo);
-              const arr = await resp.arrayBuffer();
-              const ctx = getSharedAudioContext();
-              if (ctx) {
-                const decoded = await ctx.decodeAudioData(arr);
-                const ch = decoded.getChannelData(0);
-                const ptsPerSec = 25;
-                const totalPts = Math.max(100, Math.floor(decoded.duration * ptsPerSec));
-                const samplesPerPt = Math.max(1, Math.floor(ch.length / totalPts));
-                const webPeaks: number[] = [];
-                for (let i = 0; i < totalPts; i++) {
-                  const start = i * samplesPerPt;
-                  const end = Math.min(ch.length, start + samplesPerPt);
-                  let max = 0;
-                  for (let j = start; j < end; j++) {
-                    const v = Math.abs(ch[j]);
-                    if (v > max) max = v;
+              const MAX_VIDEO_DECODE_BYTES = 80 * 1024 * 1024;
+              let contentLength = 0;
+              try {
+                const headResp = await fetch(resolvedVideo, { method: 'HEAD' });
+                contentLength = Number(headResp.headers.get('content-length') || 0);
+              } catch (_) {}
+
+              if (contentLength > MAX_VIDEO_DECODE_BYTES) {
+                addLog(
+                  `ℹ️ Пропуск резервного декодирования оригинала в памяти (${(contentLength / (1024 * 1024)).toFixed(0)} МБ > 80 МБ).`,
+                  'info'
+                );
+              } else {
+                const resp = await fetch(resolvedVideo);
+                const respLen = Number(resp.headers.get('content-length') || contentLength || 0);
+                if (respLen > MAX_VIDEO_DECODE_BYTES) {
+                  addLog(
+                    `ℹ️ Пропуск резервного декодирования оригинала в памяти (${(respLen / (1024 * 1024)).toFixed(0)} МБ > 80 МБ).`,
+                    'info'
+                  );
+                } else {
+                  const arr = await resp.arrayBuffer();
+                  if (arr.byteLength <= MAX_VIDEO_DECODE_BYTES) {
+                    const ctx = getSharedAudioContext();
+                    if (ctx) {
+                      const decoded = await ctx.decodeAudioData(arr);
+                      const ch = decoded.getChannelData(0);
+                      const ptsPerSec = 25;
+                      const totalPts = Math.max(100, Math.floor(decoded.duration * ptsPerSec));
+                      const samplesPerPt = Math.max(1, Math.floor(ch.length / totalPts));
+                      const webPeaks: number[] = [];
+                      for (let i = 0; i < totalPts; i++) {
+                        const start = i * samplesPerPt;
+                        const end = Math.min(ch.length, start + samplesPerPt);
+                        let max = 0;
+                        for (let j = start; j < end; j++) {
+                          const v = Math.abs(ch[j]);
+                          if (v > max) max = v;
+                        }
+                        webPeaks.push(max);
+                      }
+                      setOriginalPeaks(webPeaks);
+                      setDuration(prev => Math.max(prev, decoded.duration));
+                    }
                   }
-                  webPeaks.push(max);
                 }
-                setOriginalPeaks(webPeaks);
-                setDuration(prev => Math.max(prev, decoded.duration));
               }
             } catch (e) {}
           }

@@ -98,64 +98,7 @@ export function useQAPanelEpisodeData({
   // Track mapping from episode assignments and uploads
   useEffect(() => {
     if (!currentEpisode) return;
-    
-    const dubberTracks: Record<string, Track> = {};
-    
-    currentEpisode.assignments?.forEach(as => {
-      const dubberId = as.substituteId || as.dubberId;
-      const dubberName = as.substitute?.nickname || as.dubber?.nickname || 'Неизвестно';
-      
-      const dubberFiles = currentEpisode.uploads?.filter(u => 
-        (u.type === 'DUBBER_FILE' || u.type === 'FIXES') && 
-        (u.assignmentId === as.id || currentEpisode.assignments?.find(a => a.id === u.assignmentId)?.dubberId === dubberId || currentEpisode.assignments?.find(a => a.id === u.assignmentId)?.substituteId === dubberId)
-      ).map(u => ({ id: u.id, path: u.path, createdAt: u.createdAt, type: u.type, size: u.size })) || [];
-      
-      let comments: Comment[] = [];
-      if (as.comments) {
-        try {
-          comments = JSON.parse(as.comments);
-        } catch (e) {
-          console.error('Failed to parse comments', e);
-        }
-      }
 
-      if (!dubberTracks[dubberId]) {
-        dubberTracks[dubberId] = {
-          id: dubberId,
-          participant: dubberName,
-          character: as.characterName,
-          status: (as.status?.toLowerCase() || 'pending') as Track['status'],
-          files: dubberFiles,
-          selectedFileId: dubberFiles.length > 0 ? dubberFiles[0].id : undefined,
-          comments
-        };
-      } else {
-        if (!dubberTracks[dubberId].character.includes(as.characterName)) {
-          dubberTracks[dubberId].character += `, ${as.characterName}`;
-        }
-        dubberFiles.forEach(f => {
-          if (!dubberTracks[dubberId].files.find(existing => existing.id === f.id)) {
-            dubberTracks[dubberId].files.push(f);
-          }
-        });
-        dubberTracks[dubberId].comments = [...dubberTracks[dubberId].comments, ...comments];
-        
-        const currentStatus = dubberTracks[dubberId].status;
-        const newStatus = as.status?.toLowerCase() as Track['status'];
-        const priorities: Record<string, number> = {
-          'rejected': 4,
-          'fixes_needed': 3,
-          'pending': 2,
-          'approved': 1
-        };
-        const currentPriority = priorities[currentStatus] || 0;
-        const newPriority = priorities[newStatus] || 0;
-        if (newPriority > currentPriority) {
-          dubberTracks[dubberId].status = newStatus;
-        }
-      }
-    });
-    
     let mappedTracks: Track[] = [];
     try {
       mappedTracks = prepareQATracksForTiming(currentEpisode, [], isSplitMultiTracks);
@@ -164,9 +107,83 @@ export function useQAPanelEpisodeData({
     }
 
     if (mappedTracks.length === 0) {
+      const dubberTracks: Record<string, Track> = {};
+      const assignments = currentEpisode.assignments || [];
+      const uploads = currentEpisode.uploads || [];
+
+      const assignmentToDubber = new Map<string, string>();
+      const uploadsByDubber = new Map<string, Array<{ id: string; path: string; createdAt: string; type: 'DUBBER_FILE' | 'FIXES'; size?: number }>>();
+      for (const as of assignments) {
+        const dId = as.substituteId || as.dubberId;
+        if (as.id && dId) assignmentToDubber.set(as.id, dId);
+      }
+      for (const u of uploads) {
+        if (u.type !== 'DUBBER_FILE' && u.type !== 'FIXES') continue;
+        const dId = u.assignmentId ? assignmentToDubber.get(u.assignmentId) : undefined;
+        if (!dId) continue;
+        let list = uploadsByDubber.get(dId);
+        if (!list) {
+          list = [];
+          uploadsByDubber.set(dId, list);
+        }
+        list.push({ id: u.id, path: u.path, createdAt: u.createdAt, type: u.type, size: u.size });
+      }
+
+      const priorities: Record<string, number> = {
+        rejected: 4,
+        fixes_needed: 3,
+        pending: 2,
+        approved: 1
+      };
+
+      for (const as of assignments) {
+        const dubberId = as.substituteId || as.dubberId;
+        const dubberName = as.substitute?.nickname || as.dubber?.nickname || 'Неизвестно';
+        const dubberFiles = uploadsByDubber.get(dubberId) || [];
+
+        let comments: Comment[] = [];
+        if (as.comments) {
+          try {
+            comments = JSON.parse(as.comments);
+          } catch (e) {
+            console.error('Failed to parse comments', e);
+          }
+        }
+
+        if (!dubberTracks[dubberId]) {
+          dubberTracks[dubberId] = {
+            id: dubberId,
+            participant: dubberName,
+            character: as.characterName,
+            status: (as.status?.toLowerCase() || 'pending') as Track['status'],
+            files: [...dubberFiles],
+            selectedFileId: dubberFiles.length > 0 ? dubberFiles[0].id : undefined,
+            comments
+          };
+        } else {
+          if (!dubberTracks[dubberId].character.includes(as.characterName)) {
+            dubberTracks[dubberId].character += `, ${as.characterName}`;
+          }
+          const existingIds = new Set(dubberTracks[dubberId].files.map((ef) => ef.id));
+          for (const f of dubberFiles) {
+            if (!existingIds.has(f.id)) {
+              existingIds.add(f.id);
+              dubberTracks[dubberId].files.push(f);
+            }
+          }
+          dubberTracks[dubberId].comments = [...dubberTracks[dubberId].comments, ...comments];
+
+          const currentStatus = dubberTracks[dubberId].status;
+          const newStatus = as.status?.toLowerCase() as Track['status'];
+          if ((priorities[newStatus] || 0) > (priorities[currentStatus] || 0)) {
+            dubberTracks[dubberId].status = newStatus;
+          }
+        }
+      }
+
       mappedTracks = Object.values(dubberTracks);
     }
-    
+
     const originalTrack: Track = {
       id: 'original',
       participant: 'Оригинал',
@@ -176,12 +193,10 @@ export function useQAPanelEpisodeData({
       selectedFileId: 'orig',
       comments: []
     };
-    
+
     setTracks([originalTrack, ...mappedTracks]);
-    if (mappedTracks.length > 0 && !selectedTrackId) {
-      setSelectedTrackId(mappedTracks[0].id);
-    }
-  }, [currentEpisode, isSplitMultiTracks, selectedTrackId, setSelectedTrackId]);
+    setSelectedTrackId((prev) => (prev || mappedTracks.length === 0 ? prev : mappedTracks[0].id));
+  }, [currentEpisode, isSplitMultiTracks, setSelectedTrackId]);
 
   // Load subtitles for QA
   useEffect(() => {
@@ -211,17 +226,45 @@ export function useQAPanelEpisodeData({
     loadSubs();
   }, [currentEpisode?.subPath]);
 
-  // Track active character and subtitle by current time
+  const parsedCharacterAliases = useMemo<Record<string, string>>(() => {
+    try {
+      const raw = currentEpisode?.project?.characterAliases;
+      if (!raw) return {};
+      return typeof raw === 'string' ? JSON.parse(raw) : raw;
+    } catch {
+      return {};
+    }
+  }, [currentEpisode?.project?.characterAliases]);
+
+  const assignmentByCharLower = useMemo(() => {
+    const map = new Map<string, NonNullable<Episode['assignments']>[number]>();
+    for (const a of currentEpisode?.assignments || []) {
+      const key = (a.characterName || '').toLowerCase();
+      if (key && !map.has(key)) {
+        map.set(key, a);
+      }
+    }
+    return map;
+  }, [currentEpisode?.assignments]);
+
+  // Track active character and subtitle by current time (O(log N) lookup, memoized aliases)
   useEffect(() => {
     if (subLines.length === 0) return;
 
-    let lastStartedSub: SubtitleLine | null = null;
-    for (let i = subLines.length - 1; i >= 0; i--) {
-      if (currentTime >= (subLines[i].startSec ?? 0)) {
-        lastStartedSub = subLines[i];
-        break;
+    let lo = 0;
+    let hi = subLines.length - 1;
+    let foundIdx = -1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if ((subLines[mid].startSec ?? 0) <= currentTime) {
+        foundIdx = mid;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
       }
     }
+
+    const lastStartedSub = foundIdx >= 0 ? subLines[foundIdx] : null;
 
     if (lastStartedSub) {
       const name = (lastStartedSub.name || '').toLowerCase();
@@ -236,17 +279,12 @@ export function useQAPanelEpisodeData({
         return;
       }
 
-      const aliases: Record<string, string> = JSON.parse(currentEpisode?.project?.characterAliases || '{}');
-      const mainName = aliases[lastStartedSub.name] || lastStartedSub.name;
+      const mainName = parsedCharacterAliases[lastStartedSub.name] || lastStartedSub.name;
       setCurrentCharacter(mainName);
       setCurrentSubId(lastStartedSub.id || (lastStartedSub as any).index?.toString() || null);
-      
-      const assignment = currentEpisode?.assignments?.find(a => a.characterName.toLowerCase() === mainName.toLowerCase());
-      if (assignment) {
-        setCurrentDubberNickname(assignment.substitute?.nickname || assignment.dubber?.nickname || null);
-      } else {
-        setCurrentDubberNickname(null);
-      }
+
+      const assignment = assignmentByCharLower.get(mainName.toLowerCase());
+      setCurrentDubberNickname(assignment ? (assignment.substitute?.nickname || assignment.dubber?.nickname || null) : null);
 
       if (currentTime <= (lastStartedSub.endSec ?? 0)) {
         setCurrentSubtitleText(lastStartedSub.text);
@@ -258,7 +296,7 @@ export function useQAPanelEpisodeData({
       setCurrentDubberNickname(null);
       setCurrentSubtitleText(null);
     }
-  }, [currentTime, subLines, currentEpisode?.project?.characterAliases, currentEpisode?.assignments]);
+  }, [currentTime, subLines, parsedCharacterAliases, assignmentByCharLower]);
 
   const handleReassignCharacter = async (newCharacterName: string) => {
     if (!currentEpisode || !currentSubId || !currentEpisode.subPath) return;

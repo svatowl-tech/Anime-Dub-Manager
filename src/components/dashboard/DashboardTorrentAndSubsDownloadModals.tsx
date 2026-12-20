@@ -431,7 +431,14 @@ export const DashboardTorrentAndSubsDownloadModals: React.FC<any> = (props) => {
                     {torrentMetadata?.files?.map((f: any) => {
                       const detectedEp = extractEpisodeNumber(
                         f.name,
-                        [selectedProject?.title, selectedProject?.originalTitle].filter(Boolean) as string[]
+                        [selectedProject?.title, selectedProject?.originalTitle].filter(Boolean) as string[],
+                        undefined,
+                        {
+                          totalEpisodes:
+                            selectedProject?.totalEpisodes && selectedProject.totalEpisodes > 0
+                              ? selectedProject.totalEpisodes
+                              : undefined,
+                        }
                       );
                       const ext = (f.name.split('.').pop() || '').toLowerCase();
                       const isVideo = ['mkv', 'mp4', 'webm', 'avi', 'mov', 'ts'].includes(ext);

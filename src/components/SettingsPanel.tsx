@@ -82,6 +82,7 @@ export default function SettingsPanel() {
     episodesRestored: number;
     episodesUpdated: number;
     skippedTombstoned: number;
+    phantomEpisodesCleaned?: number;
     statusChanges: Array<{ projectTitle: string; episodeNumber: number | null; from: string; to: string }>;
     projectVsEpisodeMismatch?: Array<{
       projectId?: string;
@@ -234,7 +235,12 @@ export default function SettingsPanel() {
           (summary.projectsUpdated || 0) +
           (summary.episodesRestored || 0) +
           (summary.episodesUpdated || 0);
-        if (totalRecovered > 0) {
+        const phantomCleaned = summary.phantomEpisodesCleaned || 0;
+        if (totalRecovered > 0 && phantomCleaned > 0) {
+          toast.success(`Обновлено записей: ${totalRecovered}, удалено фантомных серий: ${phantomCleaned}`);
+        } else if (phantomCleaned > 0) {
+          toast.success(`Удалено фантомных серий: ${phantomCleaned}`);
+        } else if (totalRecovered > 0) {
           toast.success(`Восстановлено и обновлено записей: ${totalRecovered}`);
         } else {
           toast.success('Проверка завершена — все данные уже актуальны');
@@ -429,6 +435,9 @@ export default function SettingsPanel() {
                       <span>Обновлено серий: <strong className="text-sky-400">{scanResult.episodesUpdated}</strong></span>
                       {scanResult.skippedTombstoned > 0 && (
                         <span>Пропущено удалённых: {scanResult.skippedTombstoned}</span>
+                      )}
+                      {(scanResult.phantomEpisodesCleaned ?? 0) > 0 && (
+                        <span>Очищено фантомных: <strong className="text-amber-400">{scanResult.phantomEpisodesCleaned}</strong></span>
                       )}
                     </div>
                     {scanResult.projectVsEpisodeMismatch && scanResult.projectVsEpisodeMismatch.length > 0 && (

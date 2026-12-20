@@ -13,6 +13,9 @@ let cachedAiEnvReadyAt = 0;
 let cachedAiEnvReady = false;
 const AI_ENV_READY_CACHE_MS = 15000;
 
+let lastTelegramAuthInvalidatedAt = 0;
+const TELEGRAM_AUTH_INVALIDATED_COOLDOWN_MS = 2500;
+
 async function ensureDesktopAiEnvReady(channel: string): Promise<void> {
   if (isWeb || !AI_ENV_REQUIRED_CHANNELS[channel]) return;
   if (!isAiEnvModalMounted()) return;
@@ -125,6 +128,7 @@ const HEAVY_CHANNELS: Record<string, number> = {
   'telegram-mtproto-submit-password': 45000,
   'telegram-mtproto-import-session': 45000,
   'telegram-mtproto-get-dialogs': 45000,
+  'telegram-mtproto-get-forum-topics': 25000,
   'telegram-mtproto-get-audio-files': 60000,
   'telegram-mtproto-test-connection': 45000,
   'telegram-mtproto-test-network': 30000,
@@ -145,7 +149,9 @@ const HEAVY_CHANNELS: Record<string, number> = {
 const HARD_TIMEOUT_CHANNELS: Record<string, number> = {
   'mixing-inspect-vst3-plugin': 20000,
   'mixing-scan-vst3-plugins': 30000,
-  'mixing-close-vst3-editor': 15000
+  'mixing-close-vst3-editor': 15000,
+  'telegram-mtproto-get-forum-topics': 25000,
+  'telegram-mtproto-get-dialogs': 35000
 };
 
 // Каналы циклического фонового мониторинга / телеметрии
@@ -272,12 +278,19 @@ export const ipcSafe = {
       // Only treat actual Telegram session revocation / expiration as invalidated!
       const isSessionRevoked = errStr.includes('AUTH_KEY_UNREGISTERED') ||
                                errStr.includes('AUTH_KEY_INVALID') ||
+                               errStr.includes('AUTH_KEY_DUPLICATED') ||
                                errStr.includes('SESSION_REVOKED') ||
                                errStr.includes('SESSION_EXPIRED') ||
+                               errStr.includes('USER_DEACTIVATED') ||
                                errStr.includes('Сессия Telegram устарела');
 
       if (isOperationalTgChannel && isSessionRevoked) {
-        if (typeof window !== 'undefined') {
+        const now = Date.now();
+        if (
+          typeof window !== 'undefined' &&
+          now - lastTelegramAuthInvalidatedAt >= TELEGRAM_AUTH_INVALIDATED_COOLDOWN_MS
+        ) {
+          lastTelegramAuthInvalidatedAt = now;
           window.dispatchEvent(new CustomEvent('telegram-auth-invalidated'));
         }
         appLogger.warn('TELEGRAM', `Auth session revoked on channel "${channel}": ${error.message || errStr}`);

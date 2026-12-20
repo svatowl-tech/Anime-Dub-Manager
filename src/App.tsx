@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useRef } from 'react';
+import { useState, useEffect, useCallback, useRef, lazy, Suspense } from 'react';
 import {
   LayoutDashboard,
   Scissors,
@@ -23,32 +23,38 @@ import {
   ChevronRight,
 } from 'lucide-react';
 import { Toaster, toast } from 'sonner';
-import Dashboard from './components/Dashboard';
-import VideoEditorPanel from './components/VideoEditorPanel';
-import QAPanel from './components/QAPanel';
-import TimingPanel from './components/TimingPanel';
-import MixingPanel from './components/MixingPanel';
-import ReleasePanel from './components/ReleasePanel';
-import AssEditor from './contexts/AssEditor';
-import DatabasePanel from './components/DatabasePanel';
-import SettingsPanel from './components/SettingsPanel';
 import TaskQueuePanel from './components/TaskQueuePanel';
-import CoverGenerator from './components/CoverGenerator';
 import StandaloneMediaSelector from './components/StandaloneMediaSelector';
-import { StatsPanel } from './components/StatsPanel';
 import ActiveDownloadsIndicator from './components/ActiveDownloadsIndicator';
-import ArchivePanel from './components/ArchivePanel';
-import { TelegramClientPanel } from './components/TelegramClientPanel';
 import { UnsavedChangesModal } from './components/ui/UnsavedChangesModal';
 import { ServerAuthGate } from './components/auth/ServerAuthGate';
 import { ServerFilePickerModal } from './components/files/ServerFilePickerModal';
 import { requestServerFilePicker } from './components/files/serverFilePickerBridge';
-import { CuratorInboxPanel } from './components/inbox/CuratorInboxPanel';
 import { UpdateBanner } from './components/updates/UpdateBanner';
 import { AiEnvInstallModal } from './components/updates/AiEnvInstallModal';
 import { StandaloneSessionBar } from './components/standalone/StandaloneSessionBar';
 import { StandaloneConflictModal } from './components/standalone/StandaloneConflictModal';
 import { StandaloneDropOverlay } from './components/standalone/StandaloneDropOverlay';
+import { LogCounterBadge } from './components/app/LogCounterBadge';
+
+const Dashboard = lazy(() => import('./components/Dashboard'));
+const VideoEditorPanel = lazy(() => import('./components/VideoEditorPanel'));
+const QAPanel = lazy(() => import('./components/QAPanel'));
+const TimingPanel = lazy(() => import('./components/TimingPanel'));
+const MixingPanel = lazy(() => import('./components/MixingPanel'));
+const ReleasePanel = lazy(() => import('./components/ReleasePanel'));
+const AssEditor = lazy(() => import('./contexts/AssEditor'));
+const DatabasePanel = lazy(() => import('./components/DatabasePanel'));
+const SettingsPanel = lazy(() => import('./components/SettingsPanel'));
+const CoverGenerator = lazy(() => import('./components/CoverGenerator'));
+const ArchivePanel = lazy(() => import('./components/ArchivePanel'));
+const StatsPanel = lazy(() => import('./components/StatsPanel').then((m) => ({ default: m.StatsPanel })));
+const TelegramClientPanel = lazy(() =>
+  import('./components/TelegramClientPanel').then((m) => ({ default: m.TelegramClientPanel }))
+);
+const CuratorInboxPanel = lazy(() =>
+  import('./components/inbox/CuratorInboxPanel').then((m) => ({ default: m.CuratorInboxPanel }))
+);
 import { Project, Episode, StandaloneTabMode } from './types';
 import { ipcSafe, isWeb } from './lib/ipcSafe';
 import { fetchCuratorInbox, probeServerCapabilities } from './lib/serverClient';
@@ -84,9 +90,12 @@ function AppContent() {
     | 'cover'
     | 'stats'
     | 'archive';
+  const MAX_KEEP_ALIVE_TABS = 4;
   const [activeTab, setActiveTab] = useState<TabType>('dashboard');
+  const [recentTabs, setRecentTabs] = useState<TabType[]>(['dashboard']);
+  const tabPaneRefs = useRef<Partial<Record<TabType, HTMLDivElement | null>>>({});
+  const prevActiveTabRef = useRef<TabType>('dashboard');
   const [savedAudioUrl, setSavedAudioUrl] = useState<string | null>(null);
-  const [logEventCount, setLogEventCount] = useState<number>(() => appLogger.getTimeline().length);
   const [isLiveServer, setIsLiveServer] = useState(false);
   const [inboxPendingCount, setInboxPendingCount] = useState(0);
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
@@ -100,19 +109,33 @@ function AppContent() {
   }, []);
 
   useEffect(() => {
-    let throttleTimer: ReturnType<typeof setTimeout> | null = null;
-    const unsub = appLogger.subscribe('all', () => {
-      if (throttleTimer) return;
-      throttleTimer = setTimeout(() => {
-        throttleTimer = null;
-        setLogEventCount(appLogger.getTimeline().length);
-      }, 1000);
+    const prevTab = prevActiveTabRef.current;
+    if (prevTab !== activeTab) {
+      const prevContainer = tabPaneRefs.current[prevTab];
+      if (prevContainer) {
+        const mediaEls = prevContainer.querySelectorAll('audio, video');
+        mediaEls.forEach((el) => {
+          try {
+            (el as HTMLMediaElement).pause();
+          } catch {}
+        });
+      }
+      window.dispatchEvent(new CustomEvent('adm-tab-hidden', { detail: { tab: prevTab } }));
+      prevActiveTabRef.current = activeTab;
+    }
+
+    setRecentTabs((prev) => {
+      if (prev.length > 0 && prev[prev.length - 1] === activeTab) {
+        return prev;
+      }
+      const next = prev.filter((t) => t !== activeTab);
+      next.push(activeTab);
+      if (next.length > MAX_KEEP_ALIVE_TABS) {
+        return next.slice(next.length - MAX_KEEP_ALIVE_TABS);
+      }
+      return next;
     });
-    return () => {
-      unsub();
-      if (throttleTimer) clearTimeout(throttleTimer);
-    };
-  }, []);
+  }, [activeTab]);
 
   useEffect(() => {
     void probeServerCapabilities().then((caps) => {
@@ -588,8 +611,36 @@ function AppContent() {
     });
   };
 
+  const pendingEpisodeSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingEpisodeSaveProjectRef = useRef<Project | null>(null);
+
+  const flushPendingEpisodeSave = useCallback(() => {
+    if (pendingEpisodeSaveTimerRef.current) {
+      clearTimeout(pendingEpisodeSaveTimerRef.current);
+      pendingEpisodeSaveTimerRef.current = null;
+    }
+    const pendingProject = pendingEpisodeSaveProjectRef.current;
+    pendingEpisodeSaveProjectRef.current = null;
+    if (pendingProject) {
+      const { episodes: _eps, soundEngineer: _se, assignedDubbers: _ad, ...cleanProject } = pendingProject;
+      void ipcSafe.invoke('save-project', cleanProject).catch((err) => {
+        console.error('Failed to persist lastActiveEpisode:', err);
+      });
+    }
+  }, []);
+
+  useEffect(() => {
+    const onBeforeUnload = () => flushPendingEpisodeSave();
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => {
+      window.removeEventListener('beforeunload', onBeforeUnload);
+      flushPendingEpisodeSave();
+    };
+  }, [flushPendingEpisodeSave]);
+
   const handleProjectSelect = (projectId: string) => {
     confirmIfUnsaved(() => {
+      flushPendingEpisodeSave();
       appLogger.info('PROJECT', `Выбор проекта: "${projectId || 'none'}"`);
       const nextId = projectId || null;
       selectedProjectIdRef.current = nextId;
@@ -615,7 +666,7 @@ function AppContent() {
   };
 
   const handleEpisodeSelect = async (episodeNumber: number) => {
-    confirmIfUnsaved(async () => {
+    confirmIfUnsaved(() => {
       const activeProjectId = selectedProjectIdRef.current;
       if (!activeProjectId) return;
       appLogger.info('PROJECT', `Выбор эпизода #${episodeNumber} в проекте "${activeProjectId}"`);
@@ -632,8 +683,13 @@ function AppContent() {
         setCurrentEpisode(ep ? { ...ep, project: updatedProject } : null);
 
         if (project.lastActiveEpisode !== episodeNumber) {
-          const { episodes: _eps, soundEngineer: _se, assignedDubbers: _ad, ...cleanProject } = updatedProject;
-          await ipcSafe.invoke('save-project', cleanProject);
+          pendingEpisodeSaveProjectRef.current = updatedProject;
+          if (pendingEpisodeSaveTimerRef.current) {
+            clearTimeout(pendingEpisodeSaveTimerRef.current);
+          }
+          pendingEpisodeSaveTimerRef.current = setTimeout(() => {
+            flushPendingEpisodeSave();
+          }, 1500);
         }
       }
     });
@@ -981,9 +1037,7 @@ function AppContent() {
                 {!isSidebarCollapsed && <span className="truncate">📋 Логи процессов</span>}
               </div>
               {!isSidebarCollapsed && (
-                <span className="text-[10px] px-1.5 py-0.5 rounded bg-sky-900/80 text-sky-200 border border-sky-700/60">
-                  {logEventCount}
-                </span>
+                <LogCounterBadge className="text-[10px] px-1.5 py-0.5 rounded bg-sky-900/80 text-sky-200 border border-sky-700/60" />
               )}
             </button>
           </div>
@@ -1012,165 +1066,184 @@ function AppContent() {
           />
         )}
 
-        <div
-          className={`flex-1 min-h-0 flex flex-col ${
-            ['subtitles', 'qa', 'timing', 'mixing', 'cover', 'telegram', 'inbox'].includes(activeTab)
-              ? 'overflow-hidden'
-              : 'overflow-y-auto'
-          }`}
-        >
-          {activeTab === 'dashboard' && (
-            <Dashboard 
-              onNavigate={handleNavigate} 
-              projects={projects}
-              selectedProjectId={selectedProjectId}
-              currentEpisode={currentEpisode}
-              onProjectSelect={handleProjectSelect}
-              onEpisodeSelect={handleEpisodeSelect}
-              onRefresh={loadProjects}
-            />
-          )}
-          {activeTab === 'inbox' && (
-            <CuratorInboxPanel
-              onOpenTarget={handleOpenInboxTarget}
-              onOpenSettings={() => handleNavigate('settings')}
-              onSummaryChange={(s) => setInboxPendingCount(s.pendingCount)}
-            />
-          )}
-          {activeTab === 'video-editor' && (
-            !activeEpisodeToPass ? (
-              <StandaloneMediaSelector
-                mode="video-editor"
-                title="Редактирование видео"
-                onApply={setStandaloneEpisode}
-                pendingFiles={pendingDropFiles}
-                onConsumePendingFiles={() => setPendingDropFiles(null)}
-              />
-            ) : (
-              <div className="p-4 sm:p-6">
-                <VideoEditorPanel
-                  currentEpisode={activeEpisodeToPass}
-                  onRefresh={loadProjects}
-                  onOpenAssUtilities={() => handleNavigate('subtitles')}
-                />
-              </div>
-            )
-          )}
-          {activeTab === 'telegram' && (
-            <div className="p-3 sm:p-5 h-full flex flex-col overflow-hidden">
-              <TelegramClientPanel
-                currentEpisode={activeEpisodeToPass}
-                currentProject={currentEpisode?.project || (projects && projects.length > 0 ? projects[0] : null)}
-                allProjects={projects}
-                onRefreshProjects={loadProjects}
-              />
-            </div>
-          )}
-          {activeTab === 'archive' && (
-            <ArchivePanel 
-              projects={projects}
-              onProjectSelect={handleProjectSelect}
-              onNavigate={handleNavigate}
-              onRefresh={loadProjects}
-            />
-          )}
-          {activeTab === 'subtitles' && (
-            !activeEpisodeToPass ? (
-              <StandaloneMediaSelector
-                mode="subtitles"
-                title="Утилиты субтитров"
-                onApply={setStandaloneEpisode}
-                pendingFiles={pendingDropFiles}
-                onConsumePendingFiles={() => setPendingDropFiles(null)}
-              />
-            ) : (
-              <AssEditor
-                currentEpisode={activeEpisodeToPass}
-                onRefresh={loadProjects}
-                onRegisterUnsavedHandler={(h) => { unsavedHandlerRef.current = h; }}
-              />
-            )
-          )}
-          {activeTab === 'release' && (
-            !activeEpisodeToPass ? (
-              <div className="flex-1 flex flex-col items-center justify-center p-8 text-center">
-                <PlaySquare className="w-12 h-12 text-neutral-600 mb-3" />
-                <h2 className="text-lg font-bold text-white mb-1">Сборка релиза</h2>
-                <p className="text-sm text-neutral-400 max-w-md mb-4">
-                  Сборка релиза привязана к структуре проекта. Выберите проект и серию на Дашборде.
-                </p>
-                <button
-                  type="button"
-                  onClick={() => handleNavigate('dashboard')}
-                  className="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-500 text-sm font-semibold text-white transition-colors"
+        <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
+          <Suspense fallback={null}>
+            {recentTabs.map((tab) => {
+              const isActive = activeTab === tab;
+              const isOverflowHidden = ['subtitles', 'qa', 'timing', 'mixing', 'cover', 'telegram', 'inbox'].includes(tab);
+              const paneClass = isActive
+                ? `flex-1 min-h-0 flex flex-col ${isOverflowHidden ? 'overflow-hidden' : 'overflow-y-auto'}`
+                : 'hidden';
+
+              return (
+                <div
+                  key={tab}
+                  ref={(el) => {
+                    tabPaneRefs.current[tab] = el;
+                  }}
+                  className={paneClass}
+                  aria-hidden={!isActive}
                 >
-                  Перейти в Дашборд
-                </button>
-              </div>
-            ) : (
-              <ReleasePanel currentEpisode={activeEpisodeToPass} onRefresh={loadProjects} />
-            )
-          )}
-          {activeTab === 'database' && <DatabasePanel />}
-          {activeTab === 'stats' && <StatsPanel />}
-          {activeTab === 'settings' && <SettingsPanel />}
-          {activeTab === 'qa' && (
-            !activeEpisodeToPass ? (
-              <StandaloneMediaSelector
-                mode="qa"
-                title="QA Проверка"
-                onApply={setStandaloneEpisode}
-                pendingFiles={pendingDropFiles}
-                onConsumePendingFiles={() => setPendingDropFiles(null)}
-              />
-            ) : (
-              <QAPanel currentEpisode={activeEpisodeToPass} onRefresh={loadProjects} onNavigate={handleNavigate} />
-            )
-          )}
-          {activeTab === 'timing' && (
-            !activeEpisodeToPass ? (
-              <StandaloneMediaSelector
-                mode="timing"
-                title="Тайминг видео"
-                onApply={setStandaloneEpisode}
-                pendingFiles={pendingDropFiles}
-                onConsumePendingFiles={() => setPendingDropFiles(null)}
-              />
-            ) : (
-              <TimingPanel
-                currentEpisode={activeEpisodeToPass}
-                onRefresh={loadProjects}
-                onNavigate={handleNavigate}
-              />
-            )
-          )}
-          {activeTab === 'mixing' && (
-            !activeEpisodeToPass ? (
-              <StandaloneMediaSelector
-                mode="mixing"
-                title="Сведение видео"
-                onApply={setStandaloneEpisode}
-                pendingFiles={pendingDropFiles}
-                onConsumePendingFiles={() => setPendingDropFiles(null)}
-              />
-            ) : (
-              <MixingPanel currentEpisode={activeEpisodeToPass} onRefresh={loadProjects} />
-            )
-          )}
-          {activeTab === 'cover' && (
-            !activeEpisodeToPass ? (
-              <StandaloneMediaSelector
-                mode="cover"
-                title="Обложки серии"
-                onApply={setStandaloneEpisode}
-                pendingFiles={pendingDropFiles}
-                onConsumePendingFiles={() => setPendingDropFiles(null)}
-                onOpenBlank={handleOpenBlankCover}
-              />
-            ) : (
-              <CoverGenerator currentEpisode={activeEpisodeToPass} onRefresh={loadProjects} />
-            )
-          )}
+                  {tab === 'dashboard' && (
+                    <Dashboard
+                      onNavigate={handleNavigate}
+                      projects={projects}
+                      selectedProjectId={selectedProjectId}
+                      currentEpisode={currentEpisode}
+                      onProjectSelect={handleProjectSelect}
+                      onEpisodeSelect={handleEpisodeSelect}
+                      onRefresh={loadProjects}
+                    />
+                  )}
+                  {tab === 'inbox' && (
+                    <CuratorInboxPanel
+                      onOpenTarget={handleOpenInboxTarget}
+                      onOpenSettings={() => handleNavigate('settings')}
+                      onSummaryChange={(s) => setInboxPendingCount(s.pendingCount)}
+                    />
+                  )}
+                  {tab === 'video-editor' && (
+                    !activeEpisodeToPass ? (
+                      <StandaloneMediaSelector
+                        mode="video-editor"
+                        title="Редактирование видео"
+                        onApply={setStandaloneEpisode}
+                        pendingFiles={isActive ? pendingDropFiles : null}
+                        onConsumePendingFiles={() => setPendingDropFiles(null)}
+                      />
+                    ) : (
+                      <div className="p-4 sm:p-6">
+                        <VideoEditorPanel
+                          currentEpisode={activeEpisodeToPass}
+                          onRefresh={loadProjects}
+                          onOpenAssUtilities={() => handleNavigate('subtitles')}
+                        />
+                      </div>
+                    )
+                  )}
+                  {tab === 'telegram' && (
+                    <div className="p-3 sm:p-5 h-full flex flex-col overflow-hidden">
+                      <TelegramClientPanel
+                        currentEpisode={activeEpisodeToPass}
+                        currentProject={currentEpisode?.project || (projects && projects.length > 0 ? projects[0] : null)}
+                        allProjects={projects}
+                        onRefreshProjects={loadProjects}
+                      />
+                    </div>
+                  )}
+                  {tab === 'archive' && (
+                    <ArchivePanel
+                      projects={projects}
+                      onProjectSelect={handleProjectSelect}
+                      onNavigate={handleNavigate}
+                      onRefresh={loadProjects}
+                    />
+                  )}
+                  {tab === 'subtitles' && (
+                    !activeEpisodeToPass ? (
+                      <StandaloneMediaSelector
+                        mode="subtitles"
+                        title="Утилиты субтитров"
+                        onApply={setStandaloneEpisode}
+                        pendingFiles={isActive ? pendingDropFiles : null}
+                        onConsumePendingFiles={() => setPendingDropFiles(null)}
+                      />
+                    ) : (
+                      <AssEditor
+                        currentEpisode={activeEpisodeToPass}
+                        onRefresh={loadProjects}
+                        onRegisterUnsavedHandler={(h) => {
+                          if (prevActiveTabRef.current === 'subtitles') {
+                            unsavedHandlerRef.current = h;
+                          }
+                        }}
+                      />
+                    )
+                  )}
+                  {tab === 'release' && (
+                    !activeEpisodeToPass ? (
+                      <div className="flex-1 flex flex-col items-center justify-center p-8 text-center">
+                        <PlaySquare className="w-12 h-12 text-neutral-600 mb-3" />
+                        <h2 className="text-lg font-bold text-white mb-1">Сборка релиза</h2>
+                        <p className="text-sm text-neutral-400 max-w-md mb-4">
+                          Сборка релиза привязана к структуре проекта. Выберите проект и серию на Дашборде.
+                        </p>
+                        <button
+                          type="button"
+                          onClick={() => handleNavigate('dashboard')}
+                          className="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-500 text-sm font-semibold text-white transition-colors"
+                        >
+                          Перейти в Дашборд
+                        </button>
+                      </div>
+                    ) : (
+                      <ReleasePanel currentEpisode={activeEpisodeToPass} onRefresh={loadProjects} />
+                    )
+                  )}
+                  {tab === 'database' && <DatabasePanel />}
+                  {tab === 'stats' && <StatsPanel />}
+                  {tab === 'settings' && <SettingsPanel />}
+                  {tab === 'qa' && (
+                    !activeEpisodeToPass ? (
+                      <StandaloneMediaSelector
+                        mode="qa"
+                        title="QA Проверка"
+                        onApply={setStandaloneEpisode}
+                        pendingFiles={isActive ? pendingDropFiles : null}
+                        onConsumePendingFiles={() => setPendingDropFiles(null)}
+                      />
+                    ) : (
+                      <QAPanel currentEpisode={activeEpisodeToPass} onRefresh={loadProjects} onNavigate={handleNavigate} />
+                    )
+                  )}
+                  {tab === 'timing' && (
+                    !activeEpisodeToPass ? (
+                      <StandaloneMediaSelector
+                        mode="timing"
+                        title="Тайминг видео"
+                        onApply={setStandaloneEpisode}
+                        pendingFiles={isActive ? pendingDropFiles : null}
+                        onConsumePendingFiles={() => setPendingDropFiles(null)}
+                      />
+                    ) : (
+                      <TimingPanel
+                        currentEpisode={activeEpisodeToPass}
+                        onRefresh={loadProjects}
+                        onNavigate={handleNavigate}
+                      />
+                    )
+                  )}
+                  {tab === 'mixing' && (
+                    !activeEpisodeToPass ? (
+                      <StandaloneMediaSelector
+                        mode="mixing"
+                        title="Сведение видео"
+                        onApply={setStandaloneEpisode}
+                        pendingFiles={isActive ? pendingDropFiles : null}
+                        onConsumePendingFiles={() => setPendingDropFiles(null)}
+                      />
+                    ) : (
+                      <MixingPanel currentEpisode={activeEpisodeToPass} onRefresh={loadProjects} />
+                    )
+                  )}
+                  {tab === 'cover' && (
+                    !activeEpisodeToPass ? (
+                      <StandaloneMediaSelector
+                        mode="cover"
+                        title="Обложки серии"
+                        onApply={setStandaloneEpisode}
+                        pendingFiles={isActive ? pendingDropFiles : null}
+                        onConsumePendingFiles={() => setPendingDropFiles(null)}
+                        onOpenBlank={handleOpenBlankCover}
+                      />
+                    ) : (
+                      <CoverGenerator currentEpisode={activeEpisodeToPass} onRefresh={loadProjects} />
+                    )
+                  )}
+                </div>
+              );
+            })}
+          </Suspense>
         </div>
 
         {(!isWeb || isLiveServer) && <TaskQueuePanel />}
@@ -1294,7 +1367,7 @@ function AppContent() {
                   <Terminal className="w-5 h-5 text-sky-400 shrink-0" />
                   <span>Скопировать логи</span>
                 </div>
-                <span className="text-xs font-mono tabular-nums text-neutral-400">{logEventCount}</span>
+                <LogCounterBadge className="text-xs font-mono tabular-nums text-neutral-400" />
               </button>
             </div>
           </div>

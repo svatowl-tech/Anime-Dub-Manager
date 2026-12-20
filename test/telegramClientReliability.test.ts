@@ -341,6 +341,33 @@ describe('TelegramEntityResolver', () => {
     expect(toBigInt('not-a-number').toString()).toBe('0');
     expect(normalizePeerInput('https://t.me/s/AnimeDubChannel')).toBe('@AnimeDubChannel');
     expect(normalizePeerInput('https://t.me/+inviteHash')).toBe('https://t.me/+inviteHash');
+    expect(normalizePeerInput('https://t.me/joinchat/inviteHash')).toBe('https://t.me/joinchat/inviteHash');
+    expect(normalizePeerInput('https://t.me/c/3892260207/2')).toBe('-1003892260207');
+    expect(normalizePeerInput('https://t.me/c/3892260207/2/55?single')).toBe('-1003892260207');
+    expect(normalizePeerInput('https://t.me/c/3892260207')).toBe('-1003892260207');
+  });
+
+  it('propagates AUTH_KEY_UNREGISTERED immediately in resolvePeer without warming dialogs', async () => {
+    const dir = makeTempDir('tg-revoked-');
+    const store = new TelegramConfigStore(null, dir);
+    const resolver = new TelegramEntityResolver(store);
+    const getDialogsSpy = vi.spyOn(resolver, 'getDialogs');
+
+    const revokedClient = {
+      invoke: vi.fn(async () => {
+        const err: any = new Error('AUTH_KEY_UNREGISTERED');
+        err.errorMessage = 'AUTH_KEY_UNREGISTERED';
+        throw err;
+      }),
+      getInputEntity: vi.fn(async () => {
+        const err: any = new Error('AUTH_KEY_UNREGISTERED');
+        err.errorMessage = 'AUTH_KEY_UNREGISTERED';
+        throw err;
+      })
+    };
+
+    await expect(resolver.resolvePeer(revokedClient, '@some_channel')).rejects.toThrow(/Сессия Telegram устарела/);
+    expect(getDialogsSpy).not.toHaveBeenCalled();
   });
 
   it('survives dialogs without messages and malformed items', async () => {
@@ -590,5 +617,63 @@ describe('TelegramAuthEngine QR flow', () => {
     expect(engine.qrState.status).toBe('error');
     expect(engine.qrState.errorCode).toBe('API_ID_PUBLISHED_FLOOD');
     expect(engine.qrState.error).toContain('my.telegram.org');
+  });
+
+  it('aborts hung RPCs on disconnect, enforces timeouts, resets state on revocation, and blocks ensureConnected during QR', async () => {
+    const dir = makeTempDir('tg-guard-');
+    const store = new TelegramConfigStore(null, dir);
+    await store.save({ sessionString: 'STALE_SESSION_STRING_123456789' });
+    const resolver = { clearCache: vi.fn() };
+    const engine = new TelegramAuthEngine(store, resolver);
+
+    // 1. ensureConnected must return false while QR login is active
+    engine.qrState.active = true;
+    engine.status = 'disconnected';
+    expect(await engine.ensureConnected()).toBe(false);
+    engine.qrState.active = false;
+
+    // 2. disconnectClient immediately rejects hung RPCs
+    engine.status = 'connected';
+    engine.client = {
+      connected: true,
+      disconnect: vi.fn(async () => {}),
+      destroy: vi.fn(async () => {}),
+      removeEventHandler: vi.fn()
+    };
+    const hungPromise = engine.runWithClientGuard(
+      'getForumTopics',
+      () => new Promise(() => {}),
+      10000
+    );
+    await engine.disconnectClient();
+    await expect(hungPromise).rejects.toThrow(/переподключено|закрыто/);
+
+    // 3. runWithClientGuard enforces timeout
+    engine.status = 'connected';
+    engine.client = {
+      connected: true,
+      disconnect: vi.fn(async () => {}),
+      destroy: vi.fn(async () => {}),
+      removeEventHandler: vi.fn()
+    };
+    await expect(
+      engine.runWithClientGuard('getForumTopics', () => new Promise(() => {}), 30)
+    ).rejects.toThrow(/TIMEOUT|Не удалось подключиться/);
+
+    // 4. Session revoked resets status, me, cache, and stored sessionString
+    engine.me = { id: '1', firstName: 'Test', lastName: '', username: 'test', phone: '' };
+    await expect(
+      engine.runWithClientGuard('getForumTopics', async () => {
+        const err: any = new Error('AUTH_KEY_UNREGISTERED');
+        err.errorMessage = 'AUTH_KEY_UNREGISTERED';
+        throw err;
+      })
+    ).rejects.toThrow(/Сессия Telegram устарела/);
+
+    expect(engine.status).toBe('disconnected');
+    expect(engine.me).toBeNull();
+    expect(engine.client).toBeNull();
+    expect(store.settings.sessionString).toBe('');
+    expect(resolver.clearCache).toHaveBeenCalled();
   });
 });

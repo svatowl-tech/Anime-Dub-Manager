@@ -7,10 +7,15 @@
  * - Supports project title contextual stripping as well as autonomous prioritized pattern matching.
  */
 
+export interface ExtractEpisodeNumberOptions {
+  totalEpisodes?: number;
+}
+
 export function extractEpisodeNumber(
   fileNameOrTitle: string,
   projectTitleOrTitles?: string | string[] | number,
-  fallbackNumber?: number
+  fallbackNumber?: number,
+  options?: ExtractEpisodeNumberOptions
 ): number {
   if (!fileNameOrTitle || typeof fileNameOrTitle !== 'string') {
     const fb = typeof projectTitleOrTitles === 'number' ? projectTitleOrTitles : fallbackNumber;
@@ -106,13 +111,20 @@ export function extractEpisodeNumber(
   }
 
   // Pattern 5: Standard anime release format with DASH delimiter: "Title 2 - 05 (1080p)" or "Title — 05"
-  // Look for actual dash/hyphen separators (not bare whitespace between words) and pick the LAST dash match
-  const dashMatches = Array.from(clean.matchAll(/(?:\s+[-–—_]+\s+|[-–—_]{2,}|\s+[-–—_]+|[-–—_]+\s+)0*([1-9]\d{0,3})(?:v\d+)?(?=[\s._\-\(\[]|$)/gi));
+  // Look for actual dash/hyphen separators (not bare single underscores like "clip_97") and pick the LAST dash match
+  const dashMatches = Array.from(clean.matchAll(/(?:\s+[-–—]+\s+|[-–—]{2,}|\s+[-–—]+|[-–—]+\s+|__+)0*([1-9]\d{0,3})(?:v\d+)?(?=[\s._\-\(\[]|$)/gi));
   if (dashMatches.length > 0) {
     const lastMatch = dashMatches[dashMatches.length - 1];
     const num = parseInt(lastMatch[1], 10);
-    if (num > 0 && num < 2000) return num;
+    if (num > 0 && num < 2000) {
+      if (options?.totalEpisodes && options.totalEpisodes > 0 && num > options.totalEpisodes) {
+        return fb !== undefined && fb > 0 ? fb : 1;
+      }
+      return num;
+    }
   }
+
+  const ceiling = options?.totalEpisodes && options.totalEpisodes > 0 ? options.totalEpisodes : 0;
 
   // Pattern 6: Standalone number enclosed in brackets (e.g. "[05]", "(05)")
   const bracketMatches = Array.from(clean.matchAll(/\[0*([1-9]\d{0,3})(?:v\d+)?\]|\(0*([1-9]\d{0,3})(?:v\d+)?\)/gi));
@@ -121,7 +133,7 @@ export function extractEpisodeNumber(
       const val = bm[1] || bm[2];
       if (val) {
         const num = parseInt(val, 10);
-        if (num > 0 && num < 2000) return num;
+        if (num > 0 && num < 2000 && (!ceiling || num <= ceiling)) return num;
       }
     }
   }
@@ -130,7 +142,7 @@ export function extractEpisodeNumber(
   const endMatch = clean.match(/[\s._-]+0*([1-9]\d{0,3})(?:v\d+)?$/i);
   if (endMatch && endMatch[1]) {
     const num = parseInt(endMatch[1], 10);
-    if (num > 0 && num < 2000) return num;
+    if (num > 0 && num < 2000 && (!ceiling || num <= ceiling)) return num;
   }
 
   // Pattern 8: Standalone digits surrounded by delimiters (take the last candidate)
@@ -138,7 +150,7 @@ export function extractEpisodeNumber(
   if (standaloneMatches.length > 0) {
     const last = standaloneMatches[standaloneMatches.length - 1];
     const num = parseInt(last[1], 10);
-    if (num > 0 && num < 1000) return num;
+    if (num > 0 && num < 1000 && (!ceiling || num <= ceiling)) return num;
   }
 
   return fb !== undefined && fb > 0 ? fb : 1;

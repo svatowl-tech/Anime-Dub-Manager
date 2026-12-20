@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import { Activity, AlertTriangle, CheckCircle2, ChevronDown, Copy, Download, Loader2, Radio, ShieldCheck, Sliders, Sparkles, Trash2, Volume2, VolumeX, X } from 'lucide-react';
 import { Track, SubtitleLine } from '../../types';
 import { NormalizationMetrics } from '../../lib/qa/audioNormalizer';
@@ -52,7 +52,7 @@ export interface TimingDubberTracksTimelineProps {
   onResetTrackGlobalOffset?: (trackId: string) => void;
 }
 
-export const TimingDubberTracksTimeline: React.FC<TimingDubberTracksTimelineProps> = ({
+export const TimingDubberTracksTimeline: React.FC<TimingDubberTracksTimelineProps> = React.memo(({
   tracks, audioClips, mutedTracks, trackSubLinesMap, trackHeightMode,
   duration, zoomLevel, currentTime, isAutoNormalize, normalizationMetrics,
   volumes, aiProcessingTrackId, activeAiMenuTrackId, selectedClipId,
@@ -65,6 +65,54 @@ export const TimingDubberTracksTimeline: React.FC<TimingDubberTracksTimelineProp
   handleDeleteClip, jumpToTime, handleDismissMissing, handleTriggerUploadMissing,
   handleCopyMissingTimecode, onResetTrackGlobalOffset,
 }) => {
+  const OVERSCAN_PX = 600;
+  const STICKY_HEADER_PX = 256;
+  const [viewportPx, setViewportPx] = useState<{ left: number; right: number } | null>(null);
+
+  useEffect(() => {
+    const el = timelineContainerRef.current;
+    if (!el) return;
+
+    let rafId: number | null = null;
+    const measure = () => {
+      rafId = null;
+      const clientW = el.clientWidth;
+      if (clientW <= 0) return;
+      const nextLeft = Math.max(0, el.scrollLeft - STICKY_HEADER_PX - OVERSCAN_PX);
+      const nextRight = el.scrollLeft + clientW + OVERSCAN_PX;
+      setViewportPx((prev) => {
+        if (prev && Math.abs(prev.left - nextLeft) < 120 && Math.abs(prev.right - nextRight) < 120) {
+          return prev;
+        }
+        return { left: nextLeft, right: nextRight };
+      });
+    };
+
+    const schedule = () => {
+      if (rafId !== null) return;
+      rafId = requestAnimationFrame(measure);
+    };
+
+    measure();
+    el.addEventListener('scroll', schedule, { passive: true });
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver(schedule);
+      ro.observe(el);
+    }
+
+    return () => {
+      if (rafId !== null) cancelAnimationFrame(rafId);
+      el.removeEventListener('scroll', schedule);
+      ro?.disconnect();
+    };
+  }, [timelineContainerRef]);
+
+  const isSpanVisible = (leftPx: number, widthPx: number) => {
+    if (!viewportPx) return true;
+    return leftPx + widthPx >= viewportPx.left && leftPx <= viewportPx.right;
+  };
+
   return (
     <>
       {/* Tracks 2..N: Subtitle Row + Audio Clip Track Row for each track */}
@@ -72,6 +120,21 @@ export const TimingDubberTracksTimeline: React.FC<TimingDubberTracksTimelineProp
         const clips = audioClips[track.id] || [];
         const isMuted = mutedTracks.has(track.id);
         const matchingSubs = trackSubLinesMap[track.id] || [];
+        const visibleSubs = viewportPx
+          ? matchingSubs.filter((sub) => {
+              const l = sub.startSec * zoomLevel;
+              const w = Math.max(24, (sub.endSec - sub.startSec) * zoomLevel);
+              return isSpanVisible(l, w);
+            })
+          : matchingSubs;
+        const visibleClips = viewportPx
+          ? clips.filter((clip) => {
+              if (clip.id === selectedClipId) return true;
+              const l = (clip.clipStartSec + (clip.offsetSec || 0)) * zoomLevel;
+              const w = Math.max(8, Math.round(clip.durationSec * zoomLevel));
+              return isSpanVisible(l, w);
+            })
+          : clips;
         const dubberName = track.participant || track.dubberName || 'Даббер';
         const characterName = track.character || track.characterName || 'Персонаж';
 
@@ -95,7 +158,7 @@ export const TimingDubberTracksTimeline: React.FC<TimingDubberTracksTimelineProp
                   className="absolute top-0 bottom-0 w-0.5 bg-amber-400 z-10 pointer-events-none shadow-[0_0_8px_rgba(251,191,36,0.6)]"
                   style={{ left: `${currentTime * zoomLevel}px` }}
                 />
-                {matchingSubs.map(sub => (
+                {visibleSubs.map(sub => (
                   <div
                     key={sub.id}
                     className="absolute inset-y-0.5 bg-indigo-900/70 border border-indigo-500/60 rounded px-1.5 text-[9px] text-indigo-100 font-mono truncate flex items-center leading-none shadow-sm"
@@ -368,8 +431,8 @@ export const TimingDubberTracksTimeline: React.FC<TimingDubberTracksTimelineProp
                 <div className="absolute inset-0 opacity-10 bg-[linear-gradient(90deg,#3b82f6_1px,transparent_1px)] bg-[size:32px_100%]" />
                 <div className="absolute inset-x-0 top-1/2 h-px bg-neutral-800/40 pointer-events-none" />
 
-                {/* Sliced Real Audio Clips with PCM Waveforms */}
-                {clips.map(clip => {
+                {/* Sliced Real Audio Clips with PCM Waveforms (viewport-culled) */}
+                {visibleClips.map(clip => {
                   const clipLeftPx = (clip.clipStartSec + (clip.offsetSec || 0)) * zoomLevel;
                   const clipWidthPx = Math.max(8, Math.round(clip.durationSec * zoomLevel));
                   const isSelected = selectedClipId === clip.id;
@@ -773,7 +836,12 @@ export const TimingDubberTracksTimeline: React.FC<TimingDubberTracksTimelineProp
 
                 {/* Interactive Missing Subtitle Placeholder Slots on this Track Lane */}
                 {missingSubtitles
-                  .filter(m => m.trackId === track.id)
+                  .filter(m => {
+                    if (m.trackId !== track.id) return false;
+                    const l = m.startSec * zoomLevel;
+                    const w = Math.max(72, (m.endSec - m.startSec) * zoomLevel);
+                    return isSpanVisible(l, w);
+                  })
                   .map(marker => {
                     const markerLeftPx = marker.startSec * zoomLevel;
                     const markerWidthPx = Math.max(72, (marker.endSec - marker.startSec) * zoomLevel);
@@ -851,4 +919,6 @@ export const TimingDubberTracksTimeline: React.FC<TimingDubberTracksTimelineProp
       )}
     </>
   );
-};
+});
+
+TimingDubberTracksTimeline.displayName = 'TimingDubberTracksTimeline';

@@ -1,4 +1,5 @@
 import React, { useEffect, useRef } from 'react';
+import { getCachedWaveformPeaksPyramid } from './audioBufferCache';
 
 export interface ClipWaveformProps {
   audioBuffer: AudioBuffer | null;
@@ -12,9 +13,9 @@ export interface ClipWaveformProps {
 
 /**
  * Real Audio Waveform Canvas Component for Individual Speech Clips
- * Renders real PCM peaks directly from the decoded AudioBuffer between sourceStartSec and sourceEndSec.
+ * Renders real PCM peaks from a WeakMap-cached downsampled peak pyramid between sourceStartSec and sourceEndSec.
  */
-export const ClipWaveform: React.FC<ClipWaveformProps> = ({
+export const ClipWaveform: React.FC<ClipWaveformProps> = React.memo(({
   audioBuffer,
   sourceStartSec,
   sourceEndSec,
@@ -37,27 +38,29 @@ export const ClipWaveform: React.FC<ClipWaveformProps> = ({
     const volMult = Math.min(2.0, Math.max(0.1, (volumePercent || 100) / 100));
 
     if (audioBuffer && typeof audioBuffer.getChannelData === 'function') {
-      const channelData = audioBuffer.getChannelData(0);
-      const sampleRate = audioBuffer.sampleRate;
-      const startSample = Math.max(0, Math.floor(sourceStartSec * sampleRate));
-      const endSample = Math.min(channelData.length, Math.floor(sourceEndSec * sampleRate));
-      const totalSamples = Math.max(1, endSample - startSample);
+      const { peaks, bucketsPerSec } = getCachedWaveformPeaksPyramid(audioBuffer);
+      const totalBuckets = peaks.length >> 1;
+      const startBucket = Math.max(0, Math.floor(sourceStartSec * bucketsPerSec));
+      const endBucket = Math.min(totalBuckets, Math.max(startBucket + 1, Math.ceil(sourceEndSec * bucketsPerSec)));
+      const bucketSpan = Math.max(1, endBucket - startBucket);
 
       const barWidth = 2.0;
       const barGap = 1.2;
       const step = barWidth + barGap;
       const numBars = Math.max(2, Math.floor(width / step));
-      const exactSamplesPerBar = totalSamples / numBars;
+      const bucketsPerBar = bucketSpan / numBars;
 
       ctx.fillStyle = color;
 
       for (let i = 0; i < numBars; i++) {
-        const offset = startSample + Math.floor(i * exactSamplesPerBar);
-        const nextOffset = Math.min(endSample, Math.max(offset + 1, startSample + Math.floor((i + 1) * exactSamplesPerBar)));
+        const bStart = startBucket + Math.floor(i * bucketsPerBar);
+        const bEnd = Math.min(endBucket, Math.max(bStart + 1, startBucket + Math.floor((i + 1) * bucketsPerBar)));
         let maxPeak = 0;
-        for (let j = offset; j < nextOffset; j++) {
-          const val = Math.abs(channelData[j]);
-          if (val > maxPeak) maxPeak = val;
+        for (let b = bStart; b < bEnd; b++) {
+          const minV = peaks[b * 2];
+          const maxV = peaks[b * 2 + 1];
+          const absV = Math.max(Math.abs(minV), Math.abs(maxV));
+          if (absV > maxPeak) maxPeak = absV;
         }
 
         const barHeight = Math.max(1.5, Math.min(centerY - 1, (centerY - 2) * maxPeak * 2.4 * volMult));
@@ -75,4 +78,6 @@ export const ClipWaveform: React.FC<ClipWaveformProps> = ({
   }, [audioBuffer, sourceStartSec, sourceEndSec, width, height, color, volumePercent]);
 
   return <canvas ref={canvasRef} width={width} height={height} className="w-full h-full pointer-events-none" />;
-};
+});
+
+ClipWaveform.displayName = 'ClipWaveform';

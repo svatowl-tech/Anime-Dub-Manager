@@ -51,7 +51,9 @@ export async function linkDownloadedTorrentFile(params: {
     
     // 2. Determine target episode number
     const knownTitles = [proj.title, proj.originalTitle].filter((t): t is string => Boolean(t && t.trim()));
-    let detectedEpNum = extractEpisodeNumber(nameToParse, knownTitles, fallbackEpNumber);
+    let detectedEpNum = extractEpisodeNumber(nameToParse, knownTitles, fallbackEpNumber, {
+      totalEpisodes: proj.totalEpisodes && proj.totalEpisodes > 0 ? proj.totalEpisodes : undefined,
+    });
     if (!detectedEpNum || detectedEpNum <= 0) {
       detectedEpNum = fallbackEpNumber && fallbackEpNumber > 0 ? fallbackEpNumber : Math.max(1, episodes.length + 1);
     }

@@ -162,13 +162,36 @@ const Schemas = {
   'config.json': ConfigSchema,
 };
 
+function cloneFast(value) {
+  if (value === null || value === undefined || typeof value !== 'object') {
+    return value;
+  }
+  if (typeof structuredClone === 'function') {
+    try {
+      return structuredClone(value);
+    } catch (_) {}
+  }
+  return JSON.parse(JSON.stringify(value));
+}
+
 class DataManager {
-  constructor(userDataPath) {
+  constructor(userDataPath, options = {}) {
     this.userDataPath = userDataPath;
     this.backupPath = path.join(userDataPath, 'backups');
     this.saveQueues = new Map();
     this.cache = new Map();
+    this.lastSavedJson = new Map();
+    this.lastRollingBackupAt = new Map();
+    this.rollingBackupThrottleMs =
+      typeof options.rollingBackupThrottleMs === 'number' && options.rollingBackupThrottleMs > 0
+        ? options.rollingBackupThrottleMs
+        : 0;
+    this.revision = 0;
     this.baseDir = null;
+  }
+
+  getRevision() {
+    return this.revision;
   }
 
   /**
@@ -295,7 +318,7 @@ class DataManager {
    */
   async getData(filename) {
     if (this.cache.has(filename)) {
-      return JSON.parse(JSON.stringify(this.cache.get(filename)));
+      return cloneFast(this.cache.get(filename));
     }
 
     const filePath = path.join(this.userDataPath, filename);
@@ -303,7 +326,8 @@ class DataManager {
       const dataStr = await fs.readFile(filePath, 'utf-8');
       const parsed = JSON.parse(dataStr);
       this.cache.set(filename, parsed);
-      return JSON.parse(JSON.stringify(parsed));
+      this.lastSavedJson.set(filename, JSON.stringify(parsed, null, 2));
+      return cloneFast(parsed);
     } catch (e) {
       // Fallback 1: Try reading from working directory (baseDir) if configured
       if (this.baseDir) {
@@ -312,10 +336,11 @@ class DataManager {
           const folderDataStr = await fs.readFile(folderFilePath, 'utf-8');
           const parsed = JSON.parse(folderDataStr);
           this.cache.set(filename, parsed);
+          this.lastSavedJson.set(filename, JSON.stringify(parsed, null, 2));
           // Restore local copy
           await fs.writeFile(filePath, folderDataStr, 'utf-8').catch(() => {});
           log.info(`[DataManager] Recovered ${filename} from working directory (${this.baseDir})`);
-          return JSON.parse(JSON.stringify(parsed));
+          return cloneFast(parsed);
         } catch (baseDirErr) {}
       }
 
@@ -331,9 +356,10 @@ class DataManager {
           const backupDataStr = await fs.readFile(newestBackupPath, 'utf-8');
           const parsed = JSON.parse(backupDataStr);
           this.cache.set(filename, parsed);
+          this.lastSavedJson.set(filename, JSON.stringify(parsed, null, 2));
           await fs.writeFile(filePath, backupDataStr, 'utf-8').catch(() => {});
           log.warn(`[DataManager] Recovered ${filename} from backup: ${matched[0]}`);
-          return JSON.parse(JSON.stringify(parsed));
+          return cloneFast(parsed);
         }
       } catch (backupErr) {}
 
@@ -349,8 +375,9 @@ class DataManager {
    */
   async saveData(filename, data) {
     // Immediately update in-memory cache so subsequent reads are instantaneous and fresh
-    const clonedData = JSON.parse(JSON.stringify(data));
+    const clonedData = cloneFast(data);
     this.cache.set(filename, clonedData);
+    this.revision += 1;
 
     if (!this.saveQueues.has(filename)) {
       this.saveQueues.set(filename, Promise.resolve());
@@ -381,6 +408,8 @@ class DataManager {
    */
   clearCache() {
     this.cache.clear();
+    this.lastSavedJson.clear();
+    this.revision += 1;
   }
 
   async _performSave(filename, data) {
@@ -390,6 +419,16 @@ class DataManager {
       // 1. Validate data against Zod schema
       if (Schemas[filename]) {
         Schemas[filename].parse(data);
+      }
+
+      const json = JSON.stringify(data, null, 2);
+
+      // Fast path: skip backup and redundant disk writes when serialized content is identical
+      if (this.lastSavedJson.get(filename) === json) {
+        const exists = await fs.access(filePath).then(() => true, () => false);
+        if (exists) {
+          return;
+        }
       }
 
       // 2. Guard against sudden catastrophic shrink on core lists
@@ -406,12 +445,12 @@ class DataManager {
         } catch (_) {}
       }
 
-      // 3. Create rolling + daily backup before overwriting
-      await this.createBackup(filename);
+      // 3. Create rolling + daily backup before overwriting (throttled for rapid saves)
+      await this.createBackup(filename, null, { throttle: true });
 
       // 4. Atomic Write to userDataPath
-      const json = JSON.stringify(data, null, 2);
       await writeFileAtomic(filePath, json);
+      this.lastSavedJson.set(filename, json);
       
       log.info(`DataManager: Successfully saved ${filename} atomically.`);
 
@@ -441,13 +480,14 @@ class DataManager {
    * Create a timestamped backup (+ daily snapshot) of the file.
    * Optional tag: 'presync' | 'preshrink' | null.
    */
-  async createBackup(filename, tag = null) {
+  async createBackup(filename, tag = null, options = {}) {
     const filePath = path.join(this.userDataPath, filename);
     try {
       await fs.access(filePath);
       await fs.mkdir(this.backupPath, { recursive: true });
 
       const now = new Date();
+      const nowMs = now.getTime();
       const iso = now.toISOString();
       const timestamp = iso.replace(/[:.]/g, '-');
       const dateStr = iso.slice(0, 10);
@@ -459,8 +499,16 @@ class DataManager {
         return;
       }
 
+      if (options && options.throttle) {
+        const lastAt = this.lastRollingBackupAt.get(filename) || 0;
+        if (nowMs - lastAt < this.rollingBackupThrottleMs) {
+          return;
+        }
+      }
+
       const backupFile = path.join(this.backupPath, `${filename}.${timestamp}.bak`);
       await fs.copyFile(filePath, backupFile);
+      this.lastRollingBackupAt.set(filename, nowMs);
 
       // Keep one daily snapshot per day for long-term recovery (up to 30 days)
       const dailyFile = path.join(this.backupPath, `${filename}.${dateStr}.daily.bak`);

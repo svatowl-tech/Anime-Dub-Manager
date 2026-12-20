@@ -36,7 +36,7 @@ export default function TaskQueuePanel() {
     const removeProgressListener = ipcSafe.on('task-progress', (data: { id: string, progress: number, eta: number | null, step?: string, log?: string, logs?: string[] }) => {
       const now = Date.now();
       const isMilestone = data.progress === 100 || data.progress === 0 || !!data.log || !!data.logs;
-      if (!isMilestone && now - lastProgressTick < 100) {
+      if (!isMilestone && now - lastProgressTick < 250) {
         return;
       }
       lastProgressTick = now;
@@ -65,12 +65,16 @@ export default function TaskQueuePanel() {
     };
   }, []);
 
-  // Auto-scroll active log view
+  const expandedTaskLogsLength = expandedLogTaskId
+    ? (tasks.find(t => t.id === expandedLogTaskId)?.logs?.length || 0)
+    : 0;
+
+  // Auto-scroll active log view only when new log lines arrive
   useEffect(() => {
     if (expandedLogTaskId && logContainerRef.current) {
       logContainerRef.current.scrollTop = logContainerRef.current.scrollHeight;
     }
-  }, [tasks, expandedLogTaskId]);
+  }, [expandedTaskLogsLength, expandedLogTaskId]);
 
   const activeTasksCount = tasks.filter(t => t.status === 'running' || t.status === 'pending').length;
 

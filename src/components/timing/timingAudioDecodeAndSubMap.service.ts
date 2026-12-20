@@ -6,6 +6,131 @@ import { AudioClip } from './timing.types';
 import { isFixTrack, normalizeName, isSubtitleForCharacter, getPlayableAudioUrl } from './timing.utils';
 import { detectSpeechIntervals } from './timing.dsp';
 import { assignSubtitlesAcrossSplitTracks } from './timing.splitTrackPool';
+import { getCachedAudioBuffer, setCachedAudioBuffer } from './audioBufferCache';
+
+type DecodeStatusItem = {
+  id: string;
+  name: string;
+  duration?: number;
+  status: 'pending' | 'decoding' | 'done' | 'error';
+};
+
+const DECODE_CONCURRENCY = 3;
+
+async function runWithConcurrency<T>(
+  items: T[],
+  limit: number,
+  worker: (item: T, index: number) => Promise<void>
+): Promise<void> {
+  if (items.length === 0) return;
+  let nextIdx = 0;
+  const workerCount = Math.min(Math.max(1, limit), items.length);
+  const runners = Array.from({ length: workerCount }, async () => {
+    while (nextIdx < items.length) {
+      const current = nextIdx++;
+      await worker(items[current], current);
+    }
+  });
+  await Promise.all(runners);
+}
+
+function createBatchedDecodeStatusUpdater(
+  initial: DecodeStatusItem[],
+  setImportDecodedTracks: React.Dispatch<React.SetStateAction<DecodeStatusItem[]>>
+) {
+  const snapshot = initial.map((item) => ({ ...item }));
+  const indexById = new Map<string, number>();
+  snapshot.forEach((item, idx) => indexById.set(item.id, idx));
+
+  let rafId: number | null = null;
+  let timerId: ReturnType<typeof setTimeout> | null = null;
+
+  const flush = () => {
+    if (rafId !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(rafId);
+      rafId = null;
+    }
+    if (timerId !== null) {
+      clearTimeout(timerId);
+      timerId = null;
+    }
+    setImportDecodedTracks(snapshot.map((item) => ({ ...item })));
+  };
+
+  const schedule = () => {
+    if (rafId !== null || timerId !== null) return;
+    if (typeof requestAnimationFrame === 'function') {
+      rafId = requestAnimationFrame(() => {
+        rafId = null;
+        setImportDecodedTracks(snapshot.map((item) => ({ ...item })));
+      });
+    } else {
+      timerId = setTimeout(() => {
+        timerId = null;
+        setImportDecodedTracks(snapshot.map((item) => ({ ...item })));
+      }, 32);
+    }
+  };
+
+  setImportDecodedTracks(snapshot.map((item) => ({ ...item })));
+
+  return {
+    update(id: string, patch: Partial<DecodeStatusItem>) {
+      const idx = indexById.get(id);
+      if (idx === undefined) return;
+      snapshot[idx] = { ...snapshot[idx], ...patch };
+      schedule();
+    },
+    flush
+  };
+}
+
+function registerDecodedBuffer({
+  id,
+  filePath,
+  participant,
+  isFix,
+  dubberName,
+  decodedBuf,
+  audioBuffersRef,
+  fixBuffersByActorRef,
+  origBuffersByTrackRef,
+}: {
+  id: string;
+  filePath: string;
+  participant: string;
+  isFix: boolean;
+  dubberName?: string;
+  decodedBuf: AudioBuffer;
+  audioBuffersRef: React.MutableRefObject<Record<string, AudioBuffer>>;
+  fixBuffersByActorRef: React.MutableRefObject<Record<string, Array<{ buffer: AudioBuffer; filePath?: string; sourceTrackId: string; participant: string }>>>;
+  origBuffersByTrackRef: React.MutableRefObject<Record<string, { buffer: AudioBuffer; filePath?: string; sourceTrackId: string }>>;
+}) {
+  audioBuffersRef.current[id] = decodedBuf;
+  if (isFix) {
+    const actorNorm = normalizeName(dubberName || participant || 'Даббер');
+    if (!fixBuffersByActorRef.current[actorNorm]) {
+      fixBuffersByActorRef.current[actorNorm] = [];
+    }
+    const existingIdx = fixBuffersByActorRef.current[actorNorm].findIndex(f => f.sourceTrackId === id);
+    const entry = {
+      buffer: decodedBuf,
+      filePath,
+      sourceTrackId: id,
+      participant: participant || dubberName || 'Фикс'
+    };
+    if (existingIdx >= 0) fixBuffersByActorRef.current[actorNorm][existingIdx] = entry;
+    else fixBuffersByActorRef.current[actorNorm].push(entry);
+  } else {
+    const origKey = `orig_${id}`;
+    audioBuffersRef.current[origKey] = decodedBuf;
+    origBuffersByTrackRef.current[id] = {
+      buffer: decodedBuf,
+      filePath,
+      sourceTrackId: origKey
+    };
+  }
+}
 
 export async function decodeSavedStateAudioSources({
   catalogTracks,
@@ -21,7 +146,7 @@ export async function decodeSavedStateAudioSources({
 }: {
   catalogTracks: Track[];
   savedAudioClips: Record<string, AudioClip[]>;
-  setImportDecodedTracks: React.Dispatch<React.SetStateAction<Array<{ id: string; name: string; duration?: number; status: 'pending' | 'decoding' | 'done' | 'error' }>>>;
+  setImportDecodedTracks: React.Dispatch<React.SetStateAction<DecodeStatusItem[]>>;
   updateProcess: (title: string, detail: string, progress: number, stepCurrent?: number, stepTotal?: number) => void;
   audioElementsRef: React.MutableRefObject<Record<string, HTMLAudioElement>>;
   trackFileSizesRef: React.MutableRefObject<Record<string, number>>;
@@ -31,7 +156,7 @@ export async function decodeSavedStateAudioSources({
   setDuration: React.Dispatch<React.SetStateAction<number>>;
 }): Promise<Record<string, NormalizationMetrics>> {
   const sharedAudioCtx = getSharedAudioContext();
-  const sourcesToDecode = new Map<string, { id: string; filePath: string; participant: string; isFix?: boolean; dubberName?: string }>();
+  const sourcesToDecode = new Map<string, { id: string; filePath: string; participant: string; isFix?: boolean; dubberName?: string; fileSize?: number }>();
 
   catalogTracks.forEach(t => {
     if (t.filePath) {
@@ -40,7 +165,8 @@ export async function decodeSavedStateAudioSources({
         filePath: t.filePath,
         participant: t.participant,
         isFix: isFixTrack(t),
-        dubberName: t.dubberName
+        dubberName: t.dubberName,
+        fileSize: t.fileSize || t.files?.[0]?.size
       });
     }
   });
@@ -60,55 +186,85 @@ export async function decodeSavedStateAudioSources({
   });
 
   const decodeList = Array.from(sourcesToDecode.values());
-  setImportDecodedTracks(decodeList.map(t => ({ id: t.id, name: t.participant, status: 'pending' })));
+  const statusUpdater = createBatchedDecodeStatusUpdater(
+    decodeList.map(t => ({ id: t.id, name: t.participant, status: 'pending' as const })),
+    setImportDecodedTracks
+  );
 
   const computedNormMetrics: Record<string, NormalizationMetrics> = {};
-  let dIdx = 0;
-  for (const item of decodeList) {
-    dIdx++;
-    const curPct = Math.round(30 + (65 * dIdx / Math.max(1, decodeList.length)));
-    updateProcess('Восстановление тайминга', `Декодирование аудиоволн [${dIdx}/${decodeList.length}]: «${item.participant}» (${curPct}%)...`, curPct, dIdx, decodeList.length);
+  let maxDuration = 0;
+  let completedCount = 0;
 
-    setImportDecodedTracks(prev => prev.map(p => p.id === item.id ? { ...p, status: 'decoding' } : p));
+  await runWithConcurrency(decodeList, DECODE_CONCURRENCY, async (item) => {
+    statusUpdater.update(item.id, { status: 'decoding' });
     const playableUrl = await getPlayableAudioUrl(item.filePath);
-    if (playableUrl) {
-      const audio = new Audio(playableUrl);
-      audio.preload = 'metadata';
-      audioElementsRef.current[item.id] = audio;
+    if (!playableUrl) {
+      completedCount++;
+      statusUpdater.update(item.id, { status: 'error' });
+      return;
+    }
 
-      try {
+    const audio = new Audio(playableUrl);
+    audio.preload = 'metadata';
+    audioElementsRef.current[item.id] = audio;
+
+    try {
+      const cached = getCachedAudioBuffer(item.filePath, item.fileSize);
+      let decodedBuf: AudioBuffer | null = null;
+      let fileByteLength = item.fileSize || 0;
+
+      if (cached) {
+        decodedBuf = cached.buffer;
+        fileByteLength = cached.fileSize || fileByteLength;
+      } else {
         const resp = await fetch(playableUrl);
         const arrayBuf = await resp.arrayBuffer();
-        const fileByteLength = arrayBuf.byteLength || 0;
-        trackFileSizesRef.current[item.id] = fileByteLength;
-
+        fileByteLength = arrayBuf.byteLength || fileByteLength;
         if (sharedAudioCtx) {
-          const decodedBuf = await sharedAudioCtx.decodeAudioData(arrayBuf);
-          audioBuffersRef.current[item.id] = decodedBuf;
-
-          if (item.isFix) {
-            const actorNorm = normalizeName(item.dubberName || item.participant || 'Даббер');
-            if (!fixBuffersByActorRef.current[actorNorm]) fixBuffersByActorRef.current[actorNorm] = [];
-            const existingIdx = fixBuffersByActorRef.current[actorNorm].findIndex(f => f.sourceTrackId === item.id);
-            const fEntry = { buffer: decodedBuf, filePath: item.filePath, sourceTrackId: item.id, participant: item.participant };
-            if (existingIdx >= 0) fixBuffersByActorRef.current[actorNorm][existingIdx] = fEntry;
-            else fixBuffersByActorRef.current[actorNorm].push(fEntry);
-          } else {
-            const origKey = `orig_${item.id}`;
-            audioBuffersRef.current[origKey] = decodedBuf;
-            origBuffersByTrackRef.current[item.id] = { buffer: decodedBuf, filePath: item.filePath, sourceTrackId: origKey };
-          }
-
-          setDuration(prev => Math.max(prev, decodedBuf.duration));
-          const norm = analyzeAudioBufferForPreview(decodedBuf, item.id);
-          computedNormMetrics[item.id] = norm;
-          setImportDecodedTracks(prev => prev.map(p => p.id === item.id ? { ...p, status: 'done', duration: decodedBuf.duration } : p));
+          decodedBuf = await sharedAudioCtx.decodeAudioData(arrayBuf);
+          setCachedAudioBuffer(item.filePath, fileByteLength, decodedBuf);
         }
-      } catch (decodeErr) {
-        console.warn(`[AudioDecode] Не удалось декодировать ${item.id}:`, decodeErr);
-        setImportDecodedTracks(prev => prev.map(p => p.id === item.id ? { ...p, status: 'error' } : p));
       }
+
+      trackFileSizesRef.current[item.id] = fileByteLength;
+
+      if (decodedBuf) {
+        registerDecodedBuffer({
+          id: item.id,
+          filePath: item.filePath,
+          participant: item.participant,
+          isFix: Boolean(item.isFix),
+          dubberName: item.dubberName,
+          decodedBuf,
+          audioBuffersRef,
+          fixBuffersByActorRef,
+          origBuffersByTrackRef
+        });
+        if (decodedBuf.duration > maxDuration) {
+          maxDuration = decodedBuf.duration;
+        }
+        computedNormMetrics[item.id] = analyzeAudioBufferForPreview(decodedBuf, item.id);
+        statusUpdater.update(item.id, { status: 'done', duration: decodedBuf.duration });
+      }
+    } catch (decodeErr) {
+      console.warn(`[AudioDecode] Не удалось декодировать ${item.id}:`, decodeErr);
+      statusUpdater.update(item.id, { status: 'error' });
+    } finally {
+      completedCount++;
+      const curPct = Math.round(30 + (65 * completedCount / Math.max(1, decodeList.length)));
+      updateProcess(
+        'Восстановление тайминга',
+        `Декодирование аудиоволн [${completedCount}/${decodeList.length}]: «${item.participant}» (${curPct}%)...`,
+        curPct,
+        completedCount,
+        decodeList.length
+      );
     }
+  });
+
+  statusUpdater.flush();
+  if (maxDuration > 0) {
+    setDuration(prev => Math.max(prev, maxDuration));
   }
 
   return computedNormMetrics;
@@ -129,7 +285,7 @@ export async function decodeFetchedTracksAudioBuffers({
 }: {
   fetchedTracks: Track[];
   isImportFlow: boolean;
-  setImportDecodedTracks: React.Dispatch<React.SetStateAction<Array<{ id: string; name: string; duration?: number; status: 'pending' | 'decoding' | 'done' | 'error' }>>>;
+  setImportDecodedTracks: React.Dispatch<React.SetStateAction<DecodeStatusItem[]>>;
   updateProcess: (title: string, detail: string, progress: number, stepCurrent?: number, stepTotal?: number) => void;
   audioElementsRef: React.MutableRefObject<Record<string, HTMLAudioElement>>;
   trackFileSizesRef: React.MutableRefObject<Record<string, number>>;
@@ -143,89 +299,98 @@ export async function decodeFetchedTracksAudioBuffers({
   const tracksToDecode = fetchedTracks.filter(t => t.filePath);
   const computedNormMetrics: Record<string, NormalizationMetrics> = {};
 
-  setImportDecodedTracks(tracksToDecode.map(t => ({
-    id: t.id,
-    name: t.participant,
-    status: 'pending'
-  })));
+  const statusUpdater = createBatchedDecodeStatusUpdater(
+    tracksToDecode.map(t => ({
+      id: t.id,
+      name: t.participant,
+      status: 'pending' as const
+    })),
+    setImportDecodedTracks
+  );
 
-  let decodedIdx = 0;
-  for (const tr of fetchedTracks) {
-    if (tr.filePath) {
-      decodedIdx++;
-      const startPct = isImportFlow ? 45 : 30;
-      const pctSpan = isImportFlow ? 45 : 58;
-      const curPct = Math.round(startPct + (pctSpan * decodedIdx / Math.max(1, tracksToDecode.length)));
-      updateProcess(
-        'Декодирование аудиоволн и нормализация',
-        `Декодирование [${decodedIdx}/${tracksToDecode.length}]: «${tr.participant}» (${curPct}%)...`,
-        curPct,
-        decodedIdx,
-        tracksToDecode.length
-      );
+  let completedCount = 0;
+  let maxDuration = 0;
 
-      setImportDecodedTracks(prev => prev.map(item =>
-        item.id === tr.id ? { ...item, status: 'decoding' } : item
-      ));
+  await runWithConcurrency(tracksToDecode, DECODE_CONCURRENCY, async (tr) => {
+    statusUpdater.update(tr.id, { status: 'decoding' });
+    const playableUrl = await getPlayableAudioUrl(tr.filePath);
+    if (!playableUrl) {
+      completedCount++;
+      statusUpdater.update(tr.id, { status: 'error' });
+      return;
+    }
 
-      const playableUrl = await getPlayableAudioUrl(tr.filePath);
-      if (playableUrl) {
-        const audio = new Audio(playableUrl);
-        audio.preload = 'metadata';
-        audioElementsRef.current[tr.id] = audio;
+    const audio = new Audio(playableUrl);
+    audio.preload = 'metadata';
+    audioElementsRef.current[tr.id] = audio;
 
-        try {
-          const resp = await fetch(playableUrl);
-          const arrayBuf = await resp.arrayBuffer();
-          const fileByteLength = arrayBuf.byteLength || tr.fileSize || (tr.files?.[0]?.size) || 0;
-          trackFileSizesRef.current[tr.id] = fileByteLength;
-          if (sharedAudioCtx) {
-            const decodedBuf = await sharedAudioCtx.decodeAudioData(arrayBuf);
-            audioBuffersRef.current[tr.id] = decodedBuf;
-            if (isFixTrack(tr)) {
-              const actorNorm = normalizeName(tr.dubberName || tr.participant || 'Даббер');
-              if (!fixBuffersByActorRef.current[actorNorm]) {
-                fixBuffersByActorRef.current[actorNorm] = [];
-              }
-              const existingIdx = fixBuffersByActorRef.current[actorNorm].findIndex(f => f.sourceTrackId === tr.id);
-              const entry = {
-                buffer: decodedBuf,
-                filePath: tr.filePath,
-                sourceTrackId: tr.id,
-                participant: tr.participant || tr.dubberName || 'Фикс'
-              };
-              if (existingIdx >= 0) fixBuffersByActorRef.current[actorNorm][existingIdx] = entry;
-              else fixBuffersByActorRef.current[actorNorm].push(entry);
-            } else {
-              const origKey = `orig_${tr.id}`;
-              audioBuffersRef.current[origKey] = decodedBuf;
-              origBuffersByTrackRef.current[tr.id] = {
-                buffer: decodedBuf,
-                filePath: tr.filePath,
-                sourceTrackId: origKey
-              };
-            }
+    try {
+      const knownSize = tr.fileSize || (tr.files?.[0]?.size) || 0;
+      const cached = getCachedAudioBuffer(tr.filePath, knownSize);
+      let decodedBuf: AudioBuffer | null = null;
+      let fileByteLength = knownSize;
 
-            setDuration(prev => Math.max(prev, decodedBuf.duration));
-            const norm = analyzeAudioBufferForPreview(decodedBuf, tr.id);
-            computedNormMetrics[tr.id] = norm;
-            addLog(`📈 Аудиоволна декодирована для «${tr.participant}» (${decodedBuf.duration.toFixed(1)}s, ${(fileByteLength / (1024 * 1024)).toFixed(1)} МБ, норм.: ${norm.gainDb >= 0 ? '+' : ''}${norm.gainDb} dB)`, 'success');
-            setImportDecodedTracks(prev => prev.map(item =>
-              item.id === tr.id ? { ...item, status: 'done', duration: decodedBuf.duration } : item
-            ));
-          }
-        } catch (decodeErr) {
-          console.warn(`[AudioDecode] Не удалось декодировать аудио для ${tr.id}:`, decodeErr);
-          try {
-            const fallbackNorm = await analyzeAudioForPreview(playableUrl, tr.id, tr.filePath);
-            computedNormMetrics[tr.id] = fallbackNorm;
-          } catch (e) {}
-          setImportDecodedTracks(prev => prev.map(item =>
-            item.id === tr.id ? { ...item, status: 'error' } : item
-          ));
+      if (cached) {
+        decodedBuf = cached.buffer;
+        fileByteLength = cached.fileSize || knownSize;
+      } else {
+        const resp = await fetch(playableUrl);
+        const arrayBuf = await resp.arrayBuffer();
+        fileByteLength = arrayBuf.byteLength || knownSize;
+        if (sharedAudioCtx) {
+          decodedBuf = await sharedAudioCtx.decodeAudioData(arrayBuf);
+          setCachedAudioBuffer(tr.filePath, fileByteLength, decodedBuf);
         }
       }
+
+      trackFileSizesRef.current[tr.id] = fileByteLength;
+
+      if (decodedBuf) {
+        registerDecodedBuffer({
+          id: tr.id,
+          filePath: tr.filePath,
+          participant: tr.participant,
+          isFix: isFixTrack(tr),
+          dubberName: tr.dubberName,
+          decodedBuf,
+          audioBuffersRef,
+          fixBuffersByActorRef,
+          origBuffersByTrackRef
+        });
+        if (decodedBuf.duration > maxDuration) {
+          maxDuration = decodedBuf.duration;
+        }
+        const norm = analyzeAudioBufferForPreview(decodedBuf, tr.id);
+        computedNormMetrics[tr.id] = norm;
+        const cacheLabel = cached ? ', из кэша' : '';
+        addLog(`📈 Аудиоволна декодирована для «${tr.participant}» (${decodedBuf.duration.toFixed(1)}s, ${(fileByteLength / (1024 * 1024)).toFixed(1)} МБ${cacheLabel}, норм.: ${norm.gainDb >= 0 ? '+' : ''}${norm.gainDb} dB)`, 'success');
+        statusUpdater.update(tr.id, { status: 'done', duration: decodedBuf.duration });
+      }
+    } catch (decodeErr) {
+      console.warn(`[AudioDecode] Не удалось декодировать аудио для ${tr.id}:`, decodeErr);
+      try {
+        const fallbackNorm = await analyzeAudioForPreview(playableUrl, tr.id, tr.filePath);
+        computedNormMetrics[tr.id] = fallbackNorm;
+      } catch (e) {}
+      statusUpdater.update(tr.id, { status: 'error' });
+    } finally {
+      completedCount++;
+      const startPct = isImportFlow ? 45 : 30;
+      const pctSpan = isImportFlow ? 45 : 58;
+      const curPct = Math.round(startPct + (pctSpan * completedCount / Math.max(1, tracksToDecode.length)));
+      updateProcess(
+        'Декодирование аудиоволн и нормализация',
+        `Декодирование [${completedCount}/${tracksToDecode.length}]: «${tr.participant}» (${curPct}%)...`,
+        curPct,
+        completedCount,
+        tracksToDecode.length
+      );
     }
+  });
+
+  statusUpdater.flush();
+  if (maxDuration > 0) {
+    setDuration(prev => Math.max(prev, maxDuration));
   }
 
   for (const fixTr of fetchedTracks.filter(t => isFixTrack(t))) {

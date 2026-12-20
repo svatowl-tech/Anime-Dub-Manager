@@ -118,15 +118,19 @@ export const TelegramTracksTab: React.FC<TelegramTracksTabProps> = ({
 
   // Load Forum Topics when selectedChatId changes
   useEffect(() => {
-    const peer = isCustomPeer ? customChatPeer.trim() : selectedChatId;
-    if (!peer || !isConnected) {
+    const peer = (isCustomPeer ? customChatPeer : selectedChatId).trim();
+    const isIncompleteUrl =
+      /^https?:\/\/(?:www\.)?(?:(?:t|telegram)\.me\/?(?:c\/?|s\/?)?)?$/i.test(peer) ||
+      /^https?:\/\/$/i.test(peer);
+    if (!peer || peer.length < 2 || isIncompleteUrl || !isConnected) {
       setTopics([]);
       setSelectedTopicId('');
+      setIsLoadingTopics(false);
       return;
     }
 
     let cancelled = false;
-    const loadTopics = async () => {
+    const timer = setTimeout(async () => {
       setIsLoadingTopics(true);
       try {
         const res = await ipcSafe.invoke('telegram-mtproto-get-forum-topics', {
@@ -142,11 +146,11 @@ export const TelegramTracksTab: React.FC<TelegramTracksTabProps> = ({
       } finally {
         if (!cancelled) setIsLoadingTopics(false);
       }
-    };
+    }, 400);
 
-    loadTopics();
     return () => {
       cancelled = true;
+      clearTimeout(timer);
     };
   }, [selectedChatId, customChatPeer, isCustomPeer, isConnected]);
 
