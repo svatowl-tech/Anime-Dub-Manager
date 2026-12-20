@@ -73,7 +73,9 @@ class AudioNeuralService {
               content.includes('VST3_WAVESHELL_V7') &&
               content.includes('HTDEMUCS_SAFE_SEGMENT_V8') &&
               content.includes('INWORLD_VOICE_ISOLATOR_V9') &&
-              content.includes('INWORLD_NATIVE_CHUNK_V10')
+              content.includes('INWORLD_NATIVE_CHUNK_V10') &&
+              content.includes('DFN3_CPU_INPUT_V11') &&
+              content.includes('TORCH_CPU_NUMPY_SAFE_V12')
             ) {
               sourceContent = content;
               break;

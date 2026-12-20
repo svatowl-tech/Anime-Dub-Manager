@@ -305,7 +305,7 @@ class AlignAtt(AlignAttBase):
             ).unsqueeze(0)
             mel = pad_or_trim(mel_padded, N_FRAMES)
             content_mel_len = int((mel_padded.shape[2] - mel.shape[2]) / 2)
-            mel_np = np.ascontiguousarray(mel.numpy())
+            mel_np = np.ascontiguousarray(mel.detach().cpu().numpy())
             ml_inputs = {coreml_input_name or "mel": mel_np}
             coreml_outputs = coreml_encoder.predict(ml_inputs)
             if coreml_output_name and coreml_output_name in coreml_outputs:
@@ -333,7 +333,7 @@ class AlignAtt(AlignAttBase):
             audio_length_seconds = len(input_segments) / 16000
             content_mel_len = int(audio_length_seconds * 100) // 2
             mel_padded_2 = self.fw_feature_extractor(
-                waveform=input_segments.numpy(), padding=N_SAMPLES,
+                waveform=input_segments.detach().cpu().numpy(), padding=N_SAMPLES,
             )[None, :]
             mel = fw_pad_or_trim(mel_padded_2, N_FRAMES, axis=-1)
             encoder_feature_ctranslate = self.fw_encoder.encode(mel)

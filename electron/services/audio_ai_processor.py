@@ -411,7 +411,7 @@ class AudioConditioner:
             try:
                 import torchaudio
                 waveform, orig_sr = torchaudio.load(file_path)
-                data = waveform.numpy().T
+                data = waveform.detach().cpu().numpy().T
             except Exception:
                 from scipy.io import wavfile
                 orig_sr, raw = wavfile.read(file_path)
@@ -554,7 +554,14 @@ def process_deepfilternet(args):
                 model, df_state, _ = init_df(log_level="ERROR", log_file=None)
             except TypeError:
                 model, df_state, _ = init_df()
-        model = model.to(device)
+        # DFN3_CPU_INPUT_V11 / TORCH_CPU_NUMPY_SAFE_V12: align model device with DeepFilterNet's internal get_device()
+        df_device = device
+        try:
+            from df.utils import get_device as df_get_device
+            df_device = df_get_device()
+        except Exception:
+            df_device = device
+        model = model.to(df_device)
         model.eval()
     except ImportError as e:
         raise ImportError(
@@ -587,10 +594,11 @@ def process_deepfilternet(args):
         ch_list = []
         for ch in range(chunk_stereo_or_mono.shape[0]):
             ch_arr = np.ascontiguousarray(chunk_stereo_or_mono[ch:ch+1], dtype=np.float32)
-            ch_tensor = torch.from_numpy(ch_arr).to(device=device, dtype=torch.float32)
+            # DeepFilterNet's df_features() calls audio.numpy() before moving features to GPU
+            ch_tensor = torch.from_numpy(ch_arr).to(device="cpu", dtype=torch.float32)
             with torch.no_grad():
                 enhanced_ch = enhance(model, df_state, ch_tensor, atten_lim_db=eff_atten)
-            enh_np = _match_audio_length(enhanced_ch.cpu().numpy(), chunk_target_len)
+            enh_np = _match_audio_length(enhanced_ch.detach().cpu().numpy(), chunk_target_len)
             if post_filter:
                 # Perceptual post-filter attenuation of low-energy residual noise bins
                 env = np.abs(enh_np)
@@ -1286,7 +1294,7 @@ def _try_mdx_onnx_separation(args, stems_mode: str, output_dir: str, prefix: str
                 wave_t, n_fft=n_fft, hop_length=hop_length, window=hann_win, center=True, return_complex=True
             )
             spec_crop = stft_c[:, :dim_f, :dim_t]
-            ort_in = torch.stack([spec_crop[0].real, spec_crop[0].imag, spec_crop[1].real, spec_crop[1].imag], dim=0).unsqueeze(0).numpy()
+            ort_in = torch.stack([spec_crop[0].real, spec_crop[0].imag, spec_crop[1].real, spec_crop[1].imag], dim=0).unsqueeze(0).detach().cpu().numpy()
 
             ort_out = session.run(None, {input_name: ort_in})[0][0]  # shape: (4, dim_f, dim_t)
             pred_t = torch.from_numpy(ort_out)
@@ -1303,7 +1311,7 @@ def _try_mdx_onnx_separation(args, stems_mode: str, output_dir: str, prefix: str
 
             recon_wave = torch.istft(
                 pred_full, n_fft=n_fft, hop_length=hop_length, window=hann_win, center=True, length=chunk_size
-            ).numpy()
+            ).detach().cpu().numpy()
 
             out_primary[:, pos:pos + chunk_size] += recon_wave * fade_window
             weight_sum[:, pos:pos + chunk_size] += fade_window
@@ -1466,12 +1474,12 @@ def process_demucs(args):
                         )[0]
                     else:
                         raise seg_err
-            return out.cpu().numpy()
+            return out.detach().cpu().numpy()
         except RuntimeError as oom_err:
-            if device != "cpu":
+            if str(device) != "cpu":
                 sys.stdout.write(f"LOG:[Demucs v4] Переключение с {device} на CPU ({oom_err})...\n")
                 sys.stdout.flush()
-                device = "cpu"
+                device = torch.device("cpu")
                 model = model.to("cpu")
                 inp_cpu = win_tensor_cpu[None].to("cpu")
                 with torch.no_grad():
@@ -1479,7 +1487,7 @@ def process_demucs(args):
                         model, inp_cpu, shifts=shifts, split=True, overlap=overlap,
                         segment=None, progress=False, device="cpu"
                     )[0]
-                return out.cpu().numpy()
+                return out.detach().cpu().numpy()
             raise
 
     num_sources = len(getattr(model, "sources", ["drums", "bass", "other", "vocals"]))

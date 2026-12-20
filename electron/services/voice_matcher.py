@@ -153,7 +153,7 @@ def get_ecapa_embedding(samples, sample_rate):
         cls = EncoderClassifier.from_hparams(source=str(sb_dir), savedir=str(sb_dir))
         with torch.no_grad():
             wav_t = torch.from_numpy(sig).unsqueeze(0)
-            emb = cls.encode_batch(wav_t).squeeze().cpu().numpy()
+            emb = cls.encode_batch(wav_t).squeeze().detach().cpu().numpy()
         return [float(x) for x in emb.tolist()]
     except Exception:
         return None
