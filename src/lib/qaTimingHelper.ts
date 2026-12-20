@@ -1,5 +1,5 @@
 import { Episode, RoleAssignment, UploadedFile, Track, Comment, FixSnippetEntry, TrackFileEntry } from '../types';
-import { getFileBaseName } from './pathUtils';
+import { getFileBaseName, normalizeSlashes } from './pathUtils';
 import { safeJsonParse, CommentArraySchema } from './validationSchemas';
 
 export interface DeduplicatedActorTrack {
@@ -153,6 +153,15 @@ export function prepareQATracksForTiming(
       const rawNick = anyU.uploadedBy?.nickname || anyU.dubberNick || anyU.dubberName || '';
       const dId = anyU.uploadedById || anyU.participantId || anyU.dubberId;
       if (rawNick || dId) {
+        const matchedExisting = Array.from(actorMap.values()).find(
+          entry =>
+            (dId && entry.dubberId && String(entry.dubberId) === String(dId)) ||
+            (u.assignmentId && entry.assignmentIds.has(u.assignmentId))
+        );
+        if (matchedExisting) {
+          if (u.assignmentId) matchedExisting.assignmentIds.add(u.assignmentId);
+          return;
+        }
         registerActor(rawNick, dId, undefined, u.assignmentId);
       }
     }
@@ -199,10 +208,22 @@ export function prepareQATracksForTiming(
       return shorterLen >= 5 && (mtNick.includes(normKey) || normKey.includes(mtNick));
     });
 
-    // Helper to extract explicit track index (e.g. дорожка1, дорожка2, track1, layer2, фикс1, fix2)
+    const normalizePathForCompare = (p: string): string =>
+      normalizeSlashes(p || '').trim().toLowerCase();
+
+    // Helper to extract explicit track index (e.g. дорожка1, дорожка2, track1, layer2, фикс1, fix2).
+    // Ignores Unix timestamps / long numeric IDs (e.g. fix_1796586170247.wav).
     const getExplicitTrackIndex = (nameOrPath: string): number | null => {
-      const m = (nameOrPath || '').match(/(?:дорожка|слой|track|take|layer|фикс|fix)[_\s-]*(\d+)/i);
-      return m ? parseInt(m[1], 10) : null;
+      const base = getFileBaseName(nameOrPath || '', true);
+      const re = /(?:дорожка|слой|track|take|layer|фикс|fix)[_\s-]*(\d+)(?!\d)/gi;
+      let match: RegExpExecArray | null;
+      while ((match = re.exec(base)) !== null) {
+        const num = parseInt(match[1], 10);
+        if (Number.isFinite(num) && num >= 1 && num <= 99) {
+          return num;
+        }
+      }
+      return null;
     };
 
     type FileEntry = {
@@ -223,9 +244,13 @@ export function prepareQATracksForTiming(
     // 1. Primary source of truth: files explicitly uploaded in QA (DUBBER_FILE = дорожка, FIXES = фикс)
     actorUploads.filter(u => u.path).forEach(u => {
       const name = getFileBaseName(u.path) || 'Дорожка';
+      const normPath = normalizePathForCompare(u.path);
+      const lowerName = name.toLowerCase();
       const fixFlag = u.type === 'FIXES' || Boolean(u.isFix);
       // Optionally enrich file size from manifest if upload size was 0, NEVER overwriting u.path or u.type
-      const matchedManifest = actorManifestFiles.find(m => m.path === u.path || m.name === name);
+      const matchedManifest = actorManifestFiles.find(
+        m => normalizePathForCompare(m.path) === normPath || getFileBaseName(m.name || m.path).toLowerCase() === lowerName
+      );
       const entry: FileEntry = {
         id: u.id || u.path,
         name,
@@ -237,16 +262,33 @@ export function prepareQATracksForTiming(
         targetTrackId: u.targetTrackId,
         trackIndex: getExplicitTrackIndex(name)
       };
-      if (fixFlag) rawUploadFixes.push(entry);
-      else rawUploadOriginals.push(entry);
+      const targetBucket = fixFlag ? rawUploadFixes : rawUploadOriginals;
+      const existingIdx = targetBucket.findIndex(
+        f => normalizePathForCompare(f.path) === normPath ||
+             (f.name.toLowerCase() === lowerName && (f.size === 0 || entry.size === 0 || f.size === entry.size))
+      );
+      if (existingIdx !== -1) {
+        // Keep newest metadata (actorUploads is sorted oldest -> newest)
+        targetBucket[existingIdx] = {
+          ...targetBucket[existingIdx],
+          ...entry,
+          size: entry.size || targetBucket[existingIdx].size,
+        };
+      } else {
+        targetBucket.push(entry);
+      }
     });
 
     // 2. Fallback and enrichment for any external files placed in folder
     if (actorManifestFiles.length > 0) {
       actorManifestFiles.filter(m => m.path).forEach(m => {
         const name = m.name || getFileBaseName(m.path) || 'Дорожка';
+        const normPath = normalizePathForCompare(m.path);
+        const lowerName = name.toLowerCase();
         const fixFlag = /(?:^|[_[\s-])(fix|фикс)(?:\d*|[_\]\s.-]|$)/i.test(name);
-        const alreadyExists = [...rawUploadOriginals, ...rawUploadFixes].some(f => f.path === m.path || f.name === name);
+        const alreadyExists = [...rawUploadOriginals, ...rawUploadFixes].some(
+          f => normalizePathForCompare(f.path) === normPath || f.name.toLowerCase() === lowerName
+        );
         if (!alreadyExists) {
           const entry: FileEntry = {
             id: m.id || m.path,

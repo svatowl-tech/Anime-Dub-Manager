@@ -176,13 +176,14 @@ export const ExportModal: React.FC<ExportModalProps> = ({
             .trim();
           return clean || 'Даббер';
         };
-        const isFixTr = (t: any) =>
-          t.role === 'fix' ||
-          t.isFix === true ||
-          t.type === 'FIXES' ||
-          (t.id && (String(t.id).startsWith('fix_') || String(t.id).endsWith('_fix') || String(t.id).includes('_fix_'))) ||
-          String(t.participant || '').toLowerCase().includes('фикс') ||
-          /(?:_fix|фикс|\[fix\]|\[фикс\])/i.test(t.filePath || '');
+        const isFixTr = (t: any) => {
+          if (!t) return false;
+          if (t.role === 'fix' || t.isFix === true || t.type === 'FIXES') return true;
+          if (t.id && (String(t.id).startsWith('fix_') || String(t.id).endsWith('_fix') || String(t.id).includes('_fix_'))) return true;
+          if (/(?:_fix|фикс|\[fix\]|\[фикс\]|\(фикс)/i.test(String(t.participant || ''))) return true;
+          if (t.role === 'dubber') return false;
+          return /(?:_fix|фикс|\[fix\]|\[фикс\])/i.test(t.filePath || '');
+        };
 
         const byActor = new Map<string, any[]>();
         for (const tr of timingTracks) {

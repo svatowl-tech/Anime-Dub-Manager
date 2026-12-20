@@ -5,6 +5,7 @@ import { ipcSafe } from '../../lib/ipcSafe';
 import { getSharedAudioContext } from '../../lib/qa/sharedAudioContext';
 import { NormalizationMetrics } from '../../lib/qa/audioNormalizer';
 import { prepareQATracksForTiming } from '../../lib/qaTimingHelper';
+import { normalizeSlashes } from '../../lib/pathUtils';
 import { loadTimingProjectForEpisode, applyTimingPassportToClips, TimingProjectData } from '../../lib/qa/timingSyncService';
 import { isStandaloneEpisodeClient } from '../../lib/standalone/standaloneSessionManager';
 import { TimingSettings } from '../TimingSettingsModal';
@@ -434,14 +435,28 @@ export function useTimingEpisodeLoader({
       const fetchedTracks: Track[] = [];
       for (const tr of rawFetched) {
         fetchedTracks.push(tr);
-        const snippets: any[] = (tr as any).patchSnippets && (tr as any).patchSnippets.length > 0
+        const rawSnippets: any[] = (tr as any).patchSnippets && (tr as any).patchSnippets.length > 0
           ? (tr as any).patchSnippets
           : ((tr as any).patchSnippet && (tr as any).patchSnippet.path ? [(tr as any).patchSnippet] : []);
 
+        const seenSnippetPaths = new Set<string>();
+        const snippets = rawSnippets.filter((snip) => {
+          if (!snip || !snip.path) return false;
+          const normPath = normalizeSlashes(snip.path).trim().toLowerCase();
+          if (seenSnippetPaths.has(normPath)) return false;
+          seenSnippetPaths.add(normPath);
+          return true;
+        });
+
+        const usedFixIds = new Set<string>();
         snippets.forEach((snip, sIdx) => {
-          if (!snip || !snip.path) return;
-          const fixNum = snip.trackIndex || (sIdx + 1);
-          const fixId = snippets.length > 1 ? `${tr.id}_fix_${fixNum}` : `${tr.id}_fix`;
+          const rawIdx = Number(snip.trackIndex);
+          const fixNum = Number.isInteger(rawIdx) && rawIdx >= 1 && rawIdx <= 99 ? rawIdx : (sIdx + 1);
+          let fixId = snippets.length > 1 ? `${tr.id}_fix_${fixNum}` : `${tr.id}_fix`;
+          if (usedFixIds.has(fixId)) {
+            fixId = `${tr.id}_fix_${sIdx + 1}`;
+          }
+          usedFixIds.add(fixId);
           const fixLabel = snippets.length > 1 ? `${tr.participant} (Фикс ${fixNum})` : `${tr.participant} (Фикс)`;
           fetchedTracks.push({
             id: fixId,

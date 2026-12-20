@@ -522,13 +522,14 @@ function registerExportHandlers(getData, mainWindow, saveData = null) {
         return (pool[idx] || pool[pool.length - 1]).path;
       };
 
-      const isFixTr = (t) =>
-        t.role === 'fix' ||
-        t.isFix === true ||
-        t.type === 'FIXES' ||
-        (t.id && (String(t.id).startsWith('fix_') || String(t.id).endsWith('_fix') || String(t.id).includes('_fix_'))) ||
-        String(t.participant || '').toLowerCase().includes('фикс') ||
-        /(?:_fix|фикс|\[fix\]|\[фикс\])/i.test(t.filePath || '');
+      const isFixTr = (t) => {
+        if (!t) return false;
+        if (t.role === 'fix' || t.isFix === true || t.type === 'FIXES') return true;
+        if (t.id && (String(t.id).startsWith('fix_') || String(t.id).endsWith('_fix') || String(t.id).includes('_fix_'))) return true;
+        if (/(?:_fix|фикс|\[fix\]|\[фикс\]|\(фикс)/i.test(String(t.participant || ''))) return true;
+        if (t.role === 'dubber') return false;
+        return /(?:_fix|фикс|\[fix\]|\[фикс\])/i.test(t.filePath || '');
+      };
 
       const actorTracksMap = new Map();
       for (const tr of tracks) {
@@ -1214,13 +1215,14 @@ function registerExportHandlers(getData, mainWindow, saveData = null) {
       // 1. Дорожка + фикс -> фикс встраивается в дорожку (1 итоговая дорожка).
       // 2. Две дорожки без фиксов -> жестко две дорожки в тайминг и сведение.
       // 3. Две дорожки + фиксы (3 суммарно) -> фиксы встраиваются в ту дорожку, где эта фраза, и дальше идут 2 дорожки.
-      const isFixTr = (t) =>
-        t.role === 'fix' ||
-        t.isFix === true ||
-        t.type === 'FIXES' ||
-        (t.id && (t.id.startsWith('fix_') || t.id.endsWith('_fix') || t.id.includes('_fix_'))) ||
-        (t.participant || '').toLowerCase().includes('фикс') ||
-        /(?:_fix|фикс|\[fix\]|\[фикс\])/i.test(t.filePath || '');
+      const isFixTr = (t) => {
+        if (!t) return false;
+        if (t.role === 'fix' || t.isFix === true || t.type === 'FIXES') return true;
+        if (t.id && (t.id.startsWith('fix_') || t.id.endsWith('_fix') || t.id.includes('_fix_'))) return true;
+        if (/(?:_fix|фикс|\[fix\]|\[фикс\]|\(фикс)/i.test(String(t.participant || ''))) return true;
+        if (t.role === 'dubber') return false;
+        return /(?:_fix|фикс|\[fix\]|\[фикс\])/i.test(t.filePath || '');
+      };
       const mainTrs = actorTrs.filter(t => !isFixTr(t));
       const fixTrs = actorTrs.filter(t => isFixTr(t));
       const effectiveMainTrs = mainTrs.length > 0 ? mainTrs : (actorTrs.length > 0 ? [actorTrs[0]] : []);

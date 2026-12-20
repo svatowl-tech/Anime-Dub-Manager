@@ -37,9 +37,9 @@ export const isFixTrack = (t: any): boolean => {
   if (!t) return false;
   if (t.role === 'fix' || t.isFix === true || t.type === 'FIXES') return true;
   if (t.id && (t.id.endsWith('_fix') || t.id.includes('_fix_') || t.id.startsWith('fix_') || /_fix\d*$/i.test(t.id))) return true;
-  if (t.filePath && (/(?:_fix|фикс|\[fix\]|\[фикс\])/i.test(t.filePath))) return true;
   if (t.participant && (/(?:_fix|фикс|\[fix\]|\[фикс\]|\(фикс)/i.test(t.participant))) return true;
   if (t.role === 'dubber') return false;
+  if (t.filePath && (/(?:_fix|фикс|\[fix\]|\[фикс\])/i.test(t.filePath))) return true;
   return false;
 };
 

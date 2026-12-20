@@ -2,6 +2,7 @@ import type React from 'react';
 import { toast } from 'sonner';
 import { Track, SubtitleLine } from '../../types';
 import { ipcSafe } from '../../lib/ipcSafe';
+import { normalizeSlashes } from '../../lib/pathUtils';
 import { getSharedAudioContext } from '../../lib/qa/sharedAudioContext';
 import { NormalizationMetrics } from '../../lib/qa/audioNormalizer';
 import { TimingSettings } from '../TimingSettingsModal';
@@ -238,7 +239,7 @@ export function useTimingSilenceAndFixes({
   };
 
   // PIPELINE STEP 4: "Применить фиксы" — Two-Scenario Fix Stitching (Full Replacement vs Targeted Splicing with Boundary Protection)
-  const handleStitchFixes = async () => {
+  const handleStitchFixes = async (): Promise<boolean> => {
     // Atomic Pre-Stitch Snapshot (for guaranteed lossless rollback on any integrity violation)
     const snapshotTracks: Track[] = tracks.map(t => ({ ...t }));
     const snapshotClips: Record<string, AudioClip[]> = {};
@@ -279,9 +280,11 @@ export function useTimingSilenceAndFixes({
       for (const [k, list] of Object.entries(snapshotClips)) {
         updatedClips[k] = (list || []).map(c => ({ ...c }));
       }
+      const nextNormMetrics: Record<string, NormalizationMetrics> = { ...snapshotNormMetrics };
       const nextTrackFilePaths: Record<string, string> = {};
       const mergedFixTrackIds = new Set<string>();
       const replacedFullTrackIds = new Set<string>();
+      const appliedFullFixFingerprints: Record<string, { normPath: string; durationSec: number; clipCount: number; speechSec: number }> = {};
       let appliedCount = 0;
 
       // Group tracks by actor
@@ -478,6 +481,26 @@ export function useTimingSilenceAndFixes({
 
           if (isFullReplacement) {
             // SCENARIO 1: Full Track Replacement — replace the entire track cleanly without splicing into the old track
+            const normFixPath = normalizeSlashes(fixTrack.filePath || '').trim().toLowerCase();
+            const prevFull = appliedFullFixFingerprints[bestMainTrackForFull.id];
+            const isDuplicateFullFix = Boolean(
+              prevFull &&
+              (
+                (normFixPath && prevFull.normPath === normFixPath) ||
+                (Math.abs(prevFull.durationSec - fixDuration) <= 0.05 &&
+                  prevFull.clipCount === fixClips.length &&
+                  Math.abs(prevFull.speechSec - fixActiveSpeechSec) <= 0.05)
+              )
+            );
+            if (isDuplicateFullFix) {
+              addLog(
+                `ℹ️ Дубликат полной фикс-дорожки «${fixTrack.participant || fixTrack.id}» для «${actorNick}» пропущен — идентичный фикс уже применён.`,
+                'info'
+              );
+              delete updatedClips[fixTrack.id];
+              mergedFixTrackIds.add(fixTrack.id);
+              continue;
+            }
             addLog(
               `⚡ Сценарий 1 (Полная замена дорожки) для «${actorNick}»: фикс содержит ${fixClips.length} фраз (${fixActiveSpeechSec.toFixed(1)}с речи vs ${mainActiveSpeechSec.toFixed(1)}с). Основная дорожка «${bestMainTrackForFull.participant}» полностью заменена на дорожку фикса без сдвигов!`,
               'success'
@@ -488,11 +511,8 @@ export function useTimingSilenceAndFixes({
             if (audioElementsRef.current[fixTrack.id]) {
               audioElementsRef.current[bestMainTrackForFull.id] = audioElementsRef.current[fixTrack.id];
             }
-            if (normalizationMetrics[fixTrack.id]) {
-              setNormalizationMetrics(prev => ({
-                ...prev,
-                [bestMainTrackForFull.id]: prev[fixTrack.id] || normalizationMetrics[fixTrack.id]
-              }));
+            if (nextNormMetrics[fixTrack.id]) {
+              nextNormMetrics[bestMainTrackForFull.id] = nextNormMetrics[fixTrack.id];
             }
             if (fixTrack.filePath) {
               nextTrackFilePaths[bestMainTrackForFull.id] = fixTrack.filePath;
@@ -514,6 +534,12 @@ export function useTimingSilenceAndFixes({
             delete updatedClips[fixTrack.id];
             mergedFixTrackIds.add(fixTrack.id);
             replacedFullTrackIds.add(bestMainTrackForFull.id);
+            appliedFullFixFingerprints[bestMainTrackForFull.id] = {
+              normPath: normFixPath,
+              durationSec: fixDuration,
+              clipCount: fixClips.length,
+              speechSec: fixActiveSpeechSec,
+            };
             appliedCount += fixClips.length;
           } else {
             // SCENARIO 2: Targeted Fix Splicing
@@ -733,11 +759,11 @@ export function useTimingSilenceAndFixes({
         .map(t => {
           const overridePath = nextTrackFilePaths[t.id];
           if (overridePath) {
-            return { ...t, filePath: overridePath };
+            return { ...t, filePath: overridePath, role: isFixTrack(t) ? t.role : 'dubber' };
           }
           const firstFixClip = (updatedClips[t.id] || []).find(c => c.isFix && c.sourceAudioPath && c.id.includes('_fullfix_'));
           if (firstFixClip && firstFixClip.sourceAudioPath) {
-            return { ...t, filePath: firstFixClip.sourceAudioPath };
+            return { ...t, filePath: firstFixClip.sourceAudioPath, role: isFixTrack(t) ? t.role : 'dubber' };
           }
           return t;
         });
@@ -753,7 +779,7 @@ export function useTimingSilenceAndFixes({
 
       if (!integrity.ok) {
         rollbackWithError(integrity.reasons, nextTracks.filter(t => !isFixTrack(t)).length);
-        return;
+        return false;
       }
 
       // Edge Cutoff Detection & Safe Auto-Extension on stitched splices and main tracks
@@ -773,6 +799,7 @@ export function useTimingSilenceAndFixes({
 
       setTracks(nextTracks);
       setAudioClips(updatedClips);
+      setNormalizationMetrics(nextNormMetrics);
       setIsFixesStitched(mergedFixTrackIds.size > 0);
 
       if (extendedAfterStitch > 0 || remainingCutoffs > 0) {
@@ -790,8 +817,10 @@ export function useTimingSilenceAndFixes({
       } else {
         toast.info('Все актуальные фиксы уже вшиты.');
       }
+      return true;
     } catch (err: any) {
       rollbackWithError([err?.message || 'Непредвиденная ошибка вшития фиксов'], tracks.filter(t => !isFixTrack(t)).length);
+      return false;
     } finally {
       setIsLoading(false);
       clearProcess();
