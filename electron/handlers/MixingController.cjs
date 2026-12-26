@@ -450,13 +450,27 @@ function registerMixingHandlers(getData, mainWindow) {
   }));
 
   ipcMain.handle('neural-process-denoise', wrapIpcHandler(async (event, params) => {
-    const { inputPath, outputPath, attenuationLimitDb, sensitivity, wetDryBlend } = params;
+    const {
+      inputPath,
+      outputPath,
+      modelPath,
+      modelId,
+      noiseReductionDb,
+      attenuationLimitDb,
+      postFilter,
+      sensitivity,
+      wetDryBlend
+    } = params;
     const onProgress = (p) => sendProgress('mixing-progress', p);
     const onLog = createLogSender('deepfilternet_denoise');
     return await AudioNeuralService.denoiseAudio({
       inputPath,
       outputPath,
+      modelPath,
+      modelId,
+      noiseReductionDb,
       attenuationLimitDb,
+      postFilter,
       sensitivity,
       wetDryBlend,
       onProgress,
@@ -465,12 +479,22 @@ function registerMixingHandlers(getData, mainWindow) {
   }));
 
   ipcMain.handle('neural-process-dereverb', wrapIpcHandler(async (event, params) => {
-    const { inputPath, outputPath, reverbReduction, sensitivity, wetDryBlend } = params;
+    const {
+      inputPath,
+      outputPath,
+      modelPath,
+      modelId,
+      reverbReduction,
+      sensitivity,
+      wetDryBlend
+    } = params;
     const onProgress = (p) => sendProgress('mixing-progress', p);
     const onLog = createLogSender('deepfilternet_dereverb');
     return await AudioNeuralService.dereverbAudio({
       inputPath,
       outputPath,
+      modelPath,
+      modelId,
       reverbReduction,
       sensitivity,
       wetDryBlend,
@@ -480,13 +504,25 @@ function registerMixingHandlers(getData, mainWindow) {
   }));
 
   ipcMain.handle('neural-process-separation', wrapIpcHandler(async (event, params) => {
-    const { inputPath, outputDir, modelName, shifts, overlap, stems, prefix } = params;
+    const {
+      inputPath,
+      outputDir,
+      modelName,
+      modelPath,
+      modelId,
+      shifts,
+      overlap,
+      stems,
+      prefix
+    } = params;
     const onProgress = (p) => sendProgress('mixing-progress', p);
     const onLog = createLogSender('demucs_separation');
     return await AudioNeuralService.separateStems({
       inputPath,
       outputDir,
       modelName,
+      modelPath,
+      modelId,
       shifts,
       overlap,
       stems,

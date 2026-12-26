@@ -16,6 +16,8 @@ import { useQAGapFixApplier } from "./qa/useQAGapFixApplier";
 import { QAPlayerAndModalsView } from "./qa/QAPlayerAndModalsView";
 import { useQAPanelAudioSync } from './qa/hooks/useQAPanelAudioSync';
 import { useQAPanelEpisodeData } from './qa/hooks/useQAPanelEpisodeData';
+import { useQATrackBatchUpload } from './qa/hooks/useQATrackBatchUpload';
+import { BatchTrackUploadModal } from './qa/BatchTrackUploadModal';
 
 interface QAPanelProps {
   currentEpisode: Episode | null;
@@ -217,7 +219,6 @@ export default function QAPanel({ currentEpisode, onRefresh, onNavigate }: QAPan
     handleDeleteComment,
     handleApproveAll,
     handleStatusChange,
-    handleFileUpload,
     handleFileDelete
   } = useQAPanelEpisodeData({
     currentEpisode,
@@ -232,6 +233,43 @@ export default function QAPanel({ currentEpisode, onRefresh, onNavigate }: QAPan
     manualDubberId,
     setConfirmState
   });
+
+  const {
+    uploadProgressByTrack,
+    batchScanProgress,
+    batchItems,
+    setBatchItems,
+    isBatchModalOpen,
+    setIsBatchModalOpen,
+    isCommittingBatch,
+    uploadSingleTrackFile,
+    retryTrackUpload,
+    dismissTrackProgress,
+    prepareBatchUpload,
+    commitBatchUpload
+  } = useQATrackBatchUpload({
+    currentEpisode,
+    tracks,
+    subLines,
+    participants,
+    setParticipants,
+    onRefresh
+  });
+
+  const handleFileUploadWithProgress = useCallback(
+    (e: any, trackId: string, type: 'DUBBER_FILE' | 'FIXES' = 'DUBBER_FILE') => {
+      const file = e?.target?.files?.[0];
+      if (!file || !currentEpisode) return;
+      const trackObj = tracks.find((t) => t.id === trackId);
+      uploadSingleTrackFile({
+        file,
+        trackId,
+        nicknameHint: trackObj?.participant,
+        type
+      });
+    },
+    [currentEpisode, tracks, uploadSingleTrackFile]
+  );
 
   // Hook 2: Audio playback, WaveSurfer synchronization, normalization, and hotkeys
   const {
@@ -462,8 +500,13 @@ export default function QAPanel({ currentEpisode, onRefresh, onNavigate }: QAPan
         episodeId={currentEpisode.id}
         setSelectedTrackId={setSelectedTrackId}
         handleApproveAll={handleApproveAll}
-        handleFileUpload={handleFileUpload}
+        handleFileUpload={handleFileUploadWithProgress}
         handleFileDelete={handleFileDelete}
+        onBatchFilesSelected={prepareBatchUpload}
+        uploadProgressByTrack={uploadProgressByTrack}
+        batchScanProgress={batchScanProgress}
+        onRetryTrackUpload={retryTrackUpload}
+        onDismissTrackProgress={dismissTrackProgress}
         setTracks={setTracks}
         onGenerateFixesMessage={handleGenerateFixesMessage}
         onGenerateReminderMessage={handleGenerateReminderMessage}
@@ -605,6 +648,17 @@ export default function QAPanel({ currentEpisode, onRefresh, onNavigate }: QAPan
         episode={currentEpisode}
         project={currentEpisode?.project}
         participants={participants}
+      />
+
+      <BatchTrackUploadModal
+        isOpen={isBatchModalOpen}
+        items={batchItems}
+        episode={currentEpisode}
+        participants={participants}
+        isCommitting={isCommittingBatch}
+        onChangeItems={setBatchItems}
+        onConfirm={commitBatchUpload}
+        onClose={() => setIsBatchModalOpen(false)}
       />
     </div>
   );

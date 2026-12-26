@@ -394,7 +394,14 @@ export async function decodeFetchedTracksAudioBuffers({
   }
 
   for (const fixTr of fetchedTracks.filter(t => isFixTrack(t))) {
-    const mainTr = fetchedTracks.find(t => !isFixTrack(t) && (t.id === (fixTr as any).targetMainTrackId || t.id === fixTr.id.replace(/_fix$/, '') || normalizeName(t.dubberName) === normalizeName(fixTr.dubberName)));
+    const mainTr = fetchedTracks.find(t =>
+      !isFixTrack(t) && (
+        t.id === (fixTr as any).targetMainTrackId ||
+        t.id === fixTr.id.replace(/_fix(?:_\d+)?$/, '') ||
+        (fixTr.dubberId && t.dubberId && String(t.dubberId) === String(fixTr.dubberId)) ||
+        (!fixTr.dubberId && normalizeName(t.dubberName) === normalizeName(fixTr.dubberName))
+      )
+    );
     if (!mainTr) continue;
     const fixBuf = audioBuffersRef.current[fixTr.id];
     const mainBuf = audioBuffersRef.current[mainTr.id];
@@ -433,7 +440,7 @@ export function mapSubtitlesAndBuildInitialClips({
 
   const tracksByActor: Record<string, Track[]> = {};
   fetchedTracks.forEach(tr => {
-    const actorKey = tr.dubberName || 'Даббер';
+    const actorKey = tr.dubberId ? `id:${tr.dubberId}` : (tr.dubberName || 'Даббер');
     if (!tracksByActor[actorKey]) tracksByActor[actorKey] = [];
     tracksByActor[actorKey].push(tr);
   });
@@ -446,8 +453,9 @@ export function mapSubtitlesAndBuildInitialClips({
 
   const allMappedSubIds = new Set<string>();
 
-  Object.entries(tracksByActor).forEach(([actorNick, actorTrks]) => {
+  Object.entries(tracksByActor).forEach(([, actorTrks]) => {
     const firstTrk = actorTrks[0];
+    const actorNick = firstTrk.dubberName || firstTrk.participant || 'Даббер';
     const charName = firstTrk.character || firstTrk.characterName || 'Персонаж';
 
     let matchedLines = parsedLines.filter(line =>

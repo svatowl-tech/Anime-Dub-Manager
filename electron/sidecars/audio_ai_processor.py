@@ -25,6 +25,7 @@ import argparse
 import json
 import traceback
 import math
+import re
 import warnings
 import urllib.request
 import urllib.parse
@@ -32,7 +33,71 @@ import shutil
 import subprocess
 
 # ------------------------------------------------------------------------------
-# 0. SITE PACKAGES & NATIVE LIBS BOOTSTRAP
+# 0. LEGACY CPU COMPATIBILITY GUARD (pre-AVX2 / Ivy Bridge / Sandy Bridge)
+# ------------------------------------------------------------------------------
+def _adm_configure_legacy_cpu_env():
+    if os.environ.get("ADM_DISABLE_LEGACY_CPU_GUARD") == "1":
+        return
+    if sys.platform != "linux":
+        return
+    import platform as _platform
+    if (_platform.machine() or "").lower() not in ("x86_64", "amd64", "x64"):
+        return
+    flags = set()
+    try:
+        with open("/proc/cpuinfo", "r", encoding="utf-8", errors="ignore") as _f:
+            for _line in _f:
+                if _line.lower().startswith("flags") and ":" in _line:
+                    flags.update(_line.split(":", 1)[1].strip().lower().split())
+                    if flags:
+                        break
+    except Exception:
+        return
+    if not flags or ("avx2" in flags and "fma" in flags):
+        return
+    if "avx" in flags:
+        _overrides = {
+            "OPENBLAS_CORETYPE": "Sandybridge",
+            "ONEDNN_MAX_CPU_ISA": "AVX",
+            "DNNL_MAX_CPU_ISA": "AVX",
+            "MKL_ENABLE_INSTRUCTIONS": "AVX",
+            "NPY_DISABLE_CPU_FEATURES": "AVX2,FMA3,FMA4,AVX512F,AVX512CD,AVX512_SKX,AVX512_CLX,AVX512_CNL,AVX512_ICL,AVX512_SPR",
+            "USE_FBGEMM": "0",
+            "DNNL_VERBOSE": "0",
+            "ONEDNN_VERBOSE": "0",
+            "ADM_LEGACY_CPU_MODE": "avx",
+        }
+    elif "sse4_2" in flags:
+        _overrides = {
+            "OPENBLAS_CORETYPE": "Nehalem",
+            "ONEDNN_MAX_CPU_ISA": "SSE41",
+            "DNNL_MAX_CPU_ISA": "SSE41",
+            "MKL_ENABLE_INSTRUCTIONS": "SSE4_2",
+            "NPY_DISABLE_CPU_FEATURES": "AVX,AVX2,FMA3,FMA4,AVX512F,AVX512CD,AVX512_SKX,AVX512_CLX,AVX512_CNL,AVX512_ICL,AVX512_SPR",
+            "USE_FBGEMM": "0",
+            "DNNL_VERBOSE": "0",
+            "ONEDNN_VERBOSE": "0",
+            "ADM_LEGACY_CPU_MODE": "sse42",
+        }
+    else:
+        _overrides = {
+            "OPENBLAS_CORETYPE": "Generic",
+            "ONEDNN_MAX_CPU_ISA": "SSE41",
+            "DNNL_MAX_CPU_ISA": "SSE41",
+            "MKL_ENABLE_INSTRUCTIONS": "SSE4_2",
+            "NPY_DISABLE_CPU_FEATURES": "SSE41,SSE42,POPCNT,AVX,AVX2,FMA3,FMA4,AVX512F,AVX512CD,AVX512_SKX,AVX512_CLX,AVX512_CNL,AVX512_ICL,AVX512_SPR",
+            "USE_FBGEMM": "0",
+            "DNNL_VERBOSE": "0",
+            "ONEDNN_VERBOSE": "0",
+            "ADM_LEGACY_CPU_MODE": "generic",
+        }
+    for _k, _v in _overrides.items():
+        os.environ.setdefault(_k, _v)
+
+_adm_configure_legacy_cpu_env()
+
+# ------------------------------------------------------------------------------
+# 0b. SITE PACKAGES & NATIVE LIBS BOOTSTRAP
 # ------------------------------------------------------------------------------
 _DLL_HANDLES = []
 
@@ -619,11 +684,26 @@ def process_deepfilternet(args):
 
     enhanced_audio = _match_audio_length(enhanced_audio, orig_num_samples)
 
-    # Reverb suppression if requested
+    # Reverb tail suppression if requested (monotonic transient-preserving tail attenuation)
     if reverb_reduction > 0.0 or mode == 'dereverb':
-        emit_progress(88.0, "Подавление хвостов комнатного эха...")
-        decay = max(0.1, min(1.0, reverb_reduction * (0.5 + sensitivity * 0.05)))
-        enhanced_audio = enhanced_audio * decay + audio_data * (1.0 - decay) * 0.10
+        eff_rev = max(0.0, min(1.0, float(reverb_reduction)))
+        if eff_rev > 0.0:
+            emit_progress(88.0, "Подавление хвостов комнатного эха...")
+            eff_sens = max(0.1, min(10.0, float(sensitivity)))
+            strength = eff_rev * (0.5 + eff_sens * 0.05)  # monotonic in both reverb_reduction and sensitivity
+            win_fast = max(1, int(target_sr * 0.010))
+            win_slow = max(win_fast + 1, int(target_sr * 0.140))
+            k_fast = np.ones(win_fast, dtype=np.float32) / float(win_fast)
+            k_slow = np.ones(win_slow, dtype=np.float32) / float(win_slow)
+            att_floor = max(0.15, 1.0 - 0.80 * min(1.0, strength))
+            for ch in range(enhanced_audio.shape[0]):
+                abs_sig = np.abs(enhanced_audio[ch])
+                env_fast = np.convolve(abs_sig, k_fast, mode='same')
+                env_slow = np.convolve(abs_sig, k_slow, mode='same')
+                # Tail frames have decaying energy (slow > fast) -> attenuate softly without reducing speech peaks
+                tail_ratio = np.clip((env_slow - env_fast) / (env_slow + 1e-6), 0.0, 1.0)
+                mask = 1.0 - tail_ratio * (1.0 - att_floor)
+                enhanced_audio[ch] = enhanced_audio[ch] * mask
 
     # Dry / Wet blend
     if wet_dry_blend < 100.0:
@@ -1262,68 +1342,82 @@ def _try_mdx_onnx_separation(args, stems_mode: str, output_dir: str, prefix: str
         if orig_samples == 0:
             return False
 
-        overlap_ratio = max(0.15, min(0.75, float(getattr(args, "overlap", 0.25) or 0.25)))
+        raw_overlap = getattr(args, "overlap", None)
+        overlap_ratio = max(0.15, min(0.75, float(raw_overlap if raw_overlap is not None else 0.25)))
+        raw_shifts = getattr(args, "shifts", None)
+        shifts_count = max(1, min(5, int(raw_shifts if raw_shifts is not None else 1)))
         trim = n_fft // 2
         gen_size = max(hop_length * 16, int(round((chunk_size - 2 * trim) * (1.0 - (overlap_ratio - 0.25) * 0.5))))
         if gen_size >= chunk_size:
             gen_size = chunk_size - 2 * trim
 
         pad_len = gen_size - (orig_samples % gen_size) if (orig_samples % gen_size) != 0 else 0
-        padded_mix = np.pad(audio_data, ((0, 0), (trim, trim + pad_len + chunk_size)), mode="constant").astype(np.float32)
+        padded_mix = np.pad(audio_data, ((0, 0), (trim, trim + pad_len + chunk_size + gen_size)), mode="constant").astype(np.float32)
 
-        out_primary = np.zeros((2, padded_mix.shape[-1]), dtype=np.float32)
-        weight_sum = np.zeros((1, padded_mix.shape[-1]), dtype=np.float32)
         fade_window = np.hanning(chunk_size).astype(np.float32)[None, :]
         hann_win = torch.hann_window(n_fft, periodic=True, dtype=torch.float32)
 
-        starts = list(range(0, orig_samples + pad_len, gen_size))
-        total_chunks = max(1, len(starts))
+        base_starts = list(range(0, orig_samples + pad_len, gen_size))
+        total_chunks_per_shift = max(1, len(base_starts))
+        total_steps = total_chunks_per_shift * shifts_count
         sys.stdout.write(
             f"LOG:[MDX-Net ONNX] Старт разделения ({model_label}, провайдер={providers[0]}, "
-            f"n_fft={n_fft}, dim_f={dim_f}, dim_t={dim_t}, чанков={total_chunks})\n"
+            f"n_fft={n_fft}, dim_f={dim_f}, dim_t={dim_t}, чанков={total_chunks_per_shift}, shifts={shifts_count})\n"
         )
         sys.stdout.flush()
 
-        for idx, pos in enumerate(starts):
-            chunk_wave = padded_mix[:, pos:pos + chunk_size]
-            if chunk_wave.shape[-1] < chunk_size:
-                chunk_wave = np.pad(chunk_wave, ((0, 0), (0, chunk_size - chunk_wave.shape[-1])), mode="constant")
+        accum_primary = np.zeros((2, orig_samples), dtype=np.float32)
+        done_steps = 0
 
-            wave_t = torch.from_numpy(np.ascontiguousarray(chunk_wave, dtype=np.float32))
-            stft_c = torch.stft(
-                wave_t, n_fft=n_fft, hop_length=hop_length, window=hann_win, center=True, return_complex=True
-            )
-            spec_crop = stft_c[:, :dim_f, :dim_t]
-            ort_in = torch.stack([spec_crop[0].real, spec_crop[0].imag, spec_crop[1].real, spec_crop[1].imag], dim=0).unsqueeze(0).detach().cpu().numpy()
+        for shift_idx in range(shifts_count):
+            shift_offset = int(round((gen_size * shift_idx) / float(shifts_count))) if shifts_count > 1 else 0
+            out_primary = np.zeros((2, padded_mix.shape[-1]), dtype=np.float32)
+            weight_sum = np.zeros((1, padded_mix.shape[-1]), dtype=np.float32)
 
-            ort_out = session.run(None, {input_name: ort_in})[0][0]  # shape: (4, dim_f, dim_t)
-            pred_t = torch.from_numpy(ort_out)
-            pred_c = torch.stack([
-                torch.complex(pred_t[0], pred_t[1]),
-                torch.complex(pred_t[2], pred_t[3])
-            ], dim=0)
+            for idx, base_pos in enumerate(base_starts):
+                pos = base_pos + shift_offset
+                chunk_wave = padded_mix[:, pos:pos + chunk_size]
+                if chunk_wave.shape[-1] < chunk_size:
+                    chunk_wave = np.pad(chunk_wave, ((0, 0), (0, chunk_size - chunk_wave.shape[-1])), mode="constant")
 
-            if n_bins > dim_f:
-                pad_bins = torch.zeros((2, n_bins - dim_f, pred_c.shape[-1]), dtype=pred_c.dtype)
-                pred_full = torch.cat([pred_c, pad_bins], dim=1)
-            else:
-                pred_full = pred_c[:, :n_bins, :]
+                wave_t = torch.from_numpy(np.ascontiguousarray(chunk_wave, dtype=np.float32))
+                stft_c = torch.stft(
+                    wave_t, n_fft=n_fft, hop_length=hop_length, window=hann_win, center=True, return_complex=True
+                )
+                spec_crop = stft_c[:, :dim_f, :dim_t]
+                ort_in = torch.stack([spec_crop[0].real, spec_crop[0].imag, spec_crop[1].real, spec_crop[1].imag], dim=0).unsqueeze(0).detach().cpu().numpy()
 
-            recon_wave = torch.istft(
-                pred_full, n_fft=n_fft, hop_length=hop_length, window=hann_win, center=True, length=chunk_size
-            ).detach().cpu().numpy()
+                ort_out = session.run(None, {input_name: ort_in})[0][0]  # shape: (4, dim_f, dim_t)
+                pred_t = torch.from_numpy(ort_out)
+                pred_c = torch.stack([
+                    torch.complex(pred_t[0], pred_t[1]),
+                    torch.complex(pred_t[2], pred_t[3])
+                ], dim=0)
 
-            out_primary[:, pos:pos + chunk_size] += recon_wave * fade_window
-            weight_sum[:, pos:pos + chunk_size] += fade_window
+                if n_bins > dim_f:
+                    pad_bins = torch.zeros((2, n_bins - dim_f, pred_c.shape[-1]), dtype=pred_c.dtype)
+                    pred_full = torch.cat([pred_c, pad_bins], dim=1)
+                else:
+                    pred_full = pred_c[:, :n_bins, :]
 
-            if idx == 0 or (idx + 1) % max(1, total_chunks // 20) == 0 or (idx + 1) == total_chunks:
-                ratio = (idx + 1) / float(total_chunks)
-                pct = 25.0 + 58.0 * ratio
-                emit_progress(pct, f"MDX-Net ({model_label}): обработано {idx + 1}/{total_chunks} блоков ({int(ratio * 100)}%)...")
+                recon_wave = torch.istft(
+                    pred_full, n_fft=n_fft, hop_length=hop_length, window=hann_win, center=True, length=chunk_size
+                ).detach().cpu().numpy()
 
-        valid_w = weight_sum > 1e-5
-        out_primary[:, valid_w[0]] /= weight_sum[:, valid_w[0]]
-        primary_stem = np.ascontiguousarray(out_primary[:, trim:trim + orig_samples] * compensate, dtype=np.float32)
+                out_primary[:, pos:pos + chunk_size] += recon_wave * fade_window
+                weight_sum[:, pos:pos + chunk_size] += fade_window
+
+                done_steps += 1
+                if done_steps == 1 or done_steps % max(1, total_steps // 20) == 0 or done_steps == total_steps:
+                    ratio = done_steps / float(total_steps)
+                    pct = 25.0 + 58.0 * ratio
+                    emit_progress(pct, f"MDX-Net ({model_label}): обработано {done_steps}/{total_steps} блоков ({int(ratio * 100)}%)...")
+
+            valid_w = weight_sum > 1e-5
+            out_primary[:, valid_w[0]] /= weight_sum[:, valid_w[0]]
+            accum_primary += out_primary[:, trim:trim + orig_samples]
+
+        primary_stem = np.ascontiguousarray((accum_primary / float(shifts_count)) * compensate, dtype=np.float32)
 
         if is_inst_primary:
             inst_data = primary_stem
@@ -1621,7 +1715,7 @@ def process_pedalboard_dsp(args):
     except ImportError as e:
         raise ImportError(
             "Библиотека Spotify Pedalboard (pedalboard) не найдена в окружении Python. "
-            "Установите её через: pip install pedalboard==0.9.25 или обновите AI-окружение в настройках приложения."
+            "Установите её через: pip install pedalboard==0.9.26 или обновите AI-окружение в настройках приложения."
         ) from e
 
     emit_progress(25.0, f"Загрузка аудиофайла: {os.path.basename(input_path)}...")
@@ -1851,6 +1945,15 @@ def process_airwindows_dsp(args):
         vst_names_to_load.extend([("Density", density_drive), ("VoiceTrick", density_drive)])
 
     pedalboard_vst3_chain = []
+    preferred_keys_by_plugin = {
+        "Pop": ("threshold", "intensity", "amount", "pop", "reduction"),
+        "DeEss": ("intensity", "deess", "amount", "threshold", "freq"),
+        "Slew3": ("slew", "clamping", "intensity", "amount"),
+        "Density": ("density", "drive", "intensity", "amount", "highpass"),
+        "VoiceTrick": ("tone", "drive", "intensity", "amount", "wet"),
+    }
+    excluded_param_tokens = ("bypass", "mute", "output", "master", "mode", "phase", "invert", "channel")
+
     for name, val in vst_names_to_load:
         vst_plug = _load_airwindows_vst3(plugins_dir, name)
         if vst_plug is not None:
@@ -1865,9 +1968,27 @@ def process_airwindows_dsp(args):
                 elif hasattr(vst_plug, "amount"):
                     vst_plug.amount = target_val
                 elif hasattr(vst_plug, "parameters"):
-                    for param_key in vst_plug.parameters.keys():
+                    param_keys = list(vst_plug.parameters.keys())
+                    preferred = preferred_keys_by_plugin.get(name, ("intensity", "drive", "amount", "slew", "wet", "mix"))
+                    matched_key = None
+                    for tok in preferred:
+                        for pk in param_keys:
+                            pkl = pk.lower()
+                            if any(ex in pkl for ex in excluded_param_tokens):
+                                continue
+                            if tok in pkl:
+                                matched_key = pk
+                                break
+                        if matched_key is not None:
+                            break
+                    if matched_key is None:
+                        for pk in param_keys:
+                            if not any(ex in pk.lower() for ex in excluded_param_tokens):
+                                matched_key = pk
+                                break
+                    if matched_key is not None:
                         try:
-                            setattr(vst_plug, param_key, target_val)
+                            setattr(vst_plug, matched_key, target_val)
                         except Exception:
                             pass
             except Exception as p_err:
@@ -1887,16 +2008,18 @@ def process_airwindows_dsp(args):
     else:
         emit_progress(40.0, "Запуск нативного C++ DSP графа Airwindows (Pedalboard Engine)...")
         dsp_effects = []
+        enable_restore = mode in ['airwindows_restore', 'airwindows_dsp']
+        enable_saturate = mode in ['airwindows_saturate', 'airwindows_dsp']
 
-        if pop_intensity > 0.05:
+        if enable_restore and pop_intensity > 0.05:
             cut_freq = 60.0 + pop_intensity * 60.0
             dsp_effects.append(HighpassFilter(cutoff_frequency_hz=cut_freq))
             dsp_effects.append(PeakFilter(cutoff_frequency_hz=110.0, gain_db=-pop_intensity * 10.0, q=1.5))
 
-        if deess_intensity > 0.05:
+        if enable_restore and deess_intensity > 0.05:
             dsp_effects.append(PeakFilter(cutoff_frequency_hz=6500.0, gain_db=-deess_intensity * 8.0, q=2.0))
 
-        if slew_intensity > 0.05:
+        if enable_restore and slew_intensity > 0.05:
             cut_high = 19500.0 - slew_intensity * 3500.0
             dsp_effects.append(LowpassFilter(cutoff_frequency_hz=cut_high))
             dsp_effects.append(PeakFilter(cutoff_frequency_hz=8500.0, gain_db=-slew_intensity * 4.0, q=2.5))
@@ -1905,7 +2028,7 @@ def process_airwindows_dsp(args):
         board = Pedalboard(dsp_effects)
         processed = board(audio_channels, sample_rate)
 
-        if density_drive > 0.05:
+        if enable_saturate and density_drive > 0.05:
             drive_factor = 1.0 + density_drive * 0.70
             processed = np.tanh(processed * drive_factor) / np.tanh(drive_factor)
 
@@ -2041,9 +2164,12 @@ def process_voicefixer(args):
         base, ext = os.path.splitext(input_path)
         output_path = f"{base}_restored.wav"
 
-    air_boost = float(getattr(args, "air_boost", 3.5) or 3.5)
-    saturation = float(getattr(args, "saturation", 0.45) or 0.45)
-    clarity = float(getattr(args, "clarity", 0.65) or 0.65)
+    raw_air = getattr(args, "air_boost", None)
+    raw_sat = getattr(args, "saturation", None)
+    raw_clr = getattr(args, "clarity", None)
+    air_boost = float(raw_air if raw_air is not None else 3.5)
+    saturation = float(raw_sat if raw_sat is not None else 0.45)
+    clarity = float(raw_clr if raw_clr is not None else 0.65)
     warm_tube = str(getattr(args, "warm_tube", "true")).lower() in ["true", "1", "yes"]
     sub_bass = str(getattr(args, "sub_bass", "true")).lower() in ["true", "1", "yes"]
     model_path = getattr(args, "model_path", None)
@@ -2373,9 +2499,12 @@ def process_mfa_analyze(args):
     output_path = getattr(args, "output", None)
     acoustic_model = getattr(args, "acoustic_model", "russian_mfa") or "russian_mfa"
     dictionary = getattr(args, "dictionary", "russian_mfa") or "russian_mfa"
-    min_stretch = float(getattr(args, "min_time_stretch", 0.75) or 0.75)
-    max_stretch = float(getattr(args, "max_time_stretch", 1.35) or 1.35)
-    max_drift_ms = float(getattr(args, "max_drift_ms", 50.0) or 50.0)
+    raw_min_s = getattr(args, "min_time_stretch", None)
+    raw_max_s = getattr(args, "max_time_stretch", None)
+    raw_drift = getattr(args, "max_drift_ms", None)
+    min_stretch = float(raw_min_s if raw_min_s is not None else 0.75)
+    max_stretch = float(raw_max_s if raw_max_s is not None else 1.35)
+    max_drift_ms = float(raw_drift if raw_drift is not None else 50.0)
 
     emit_progress(5.0, "Инициализация Montreal Forced Aligner (MFA) анализа...")
 
@@ -2414,6 +2543,56 @@ def process_mfa_analyze(args):
             emit_progress(35.0, "Выполнение MFA фонетического выравнивания...")
             subprocess.run(mfa_cmd, capture_output=True, timeout=60, check=True)
             emit_progress(70.0, "Парсинг результатов фонетических интервалов MFA...")
+            tg_path = os.path.join(temp_output, "dubbing.TextGrid")
+            if os.path.isfile(tg_path):
+                with open(tg_path, "r", encoding="utf-8", errors="ignore") as tgf:
+                    tg_text = tgf.read()
+                # Extract word tier intervals from Praat TextGrid
+                tier_match = re.search(r'name\s*=\s*"words".*?(?=item\s*\[\d+\]:|\Z)', tg_text, re.DOTALL | re.IGNORECASE)
+                tier_block = tier_match.group(0) if tier_match else tg_text
+                raw_intervals = re.findall(
+                    r'xmin\s*=\s*([0-9.]+)\s*xmax\s*=\s*([0-9.]+)\s*text\s*=\s*"([^"]*)"',
+                    tier_block
+                )
+                word_intervals = [
+                    (float(xmin), float(xmax), txt.strip())
+                    for xmin, xmax, txt in raw_intervals
+                    if txt.strip() and txt.strip().lower() not in ("sil", "sp", "spn")
+                ]
+                for idx, sub in enumerate(subtitles):
+                    phrase_id = str(sub.get("id", f"phrase_{idx+1}"))
+                    start_sec = float(sub.get("startSec", 0.0))
+                    end_sec = float(sub.get("endSec", start_sec + 1.0))
+                    sub_text = str(sub.get("text", "")).strip()
+                    orig_duration = max(0.05, end_sec - start_sec)
+                    overlapping = [
+                        (xmin, xmax) for xmin, xmax, _ in word_intervals
+                        if xmax > start_sec - 0.15 and xmin < end_sec + 0.15
+                    ]
+                    if overlapping:
+                        mfa_start = overlapping[0][0]
+                        mfa_end = overlapping[-1][1]
+                        target_duration = max(0.10, mfa_end - mfa_start)
+                        drift_ms = float(round((mfa_start - start_sec) * 1000.0, 2))
+                        confidence = 0.90
+                        if abs(drift_ms) <= max_drift_ms:
+                            stretch_ratio = 1.0
+                            target_duration = orig_duration
+                        else:
+                            stretch_ratio = float(round(max(min_stretch, min(max_stretch, target_duration / orig_duration)), 3))
+                            target_duration = float(round(orig_duration * stretch_ratio, 3))
+                        report.append({
+                            "phraseId": phrase_id,
+                            "text": sub_text,
+                            "originalStartSec": start_sec,
+                            "originalEndSec": end_sec,
+                            "originalDuration": orig_duration,
+                            "targetDuration": target_duration,
+                            "timeStretchRatio": stretch_ratio,
+                            "lipsyncDriftMs": drift_ms,
+                            "confidence": confidence,
+                            "engine": "mfa_textgrid"
+                        })
             
             shutil.rmtree(temp_corpus, ignore_errors=True)
             shutil.rmtree(temp_output, ignore_errors=True)
@@ -2883,12 +3062,16 @@ def process_voice_timbre_match(args):
         base, ext = os.path.splitext(input_path)
         output_path = f"{base}_timbre_match.wav"
 
-    match_intensity = float(getattr(args, 'match_intensity', 75.0) or 75.0) / 100.0
+    raw_mi = getattr(args, 'match_intensity', None)
+    raw_sb = getattr(args, 'sub_bass_cutoff', None)
+    raw_al = getattr(args, 'air_limit_db', None)
+    raw_sm = getattr(args, 'smoothness', None)
+    match_intensity = float(raw_mi if raw_mi is not None else 75.0) / 100.0
     match_intensity = max(0.0, min(1.0, match_intensity))
     target_profile = str(getattr(args, 'target_profile', 'studio_neutral') or 'studio_neutral')
-    sub_bass_cutoff = float(getattr(args, 'sub_bass_cutoff', 75.0) or 75.0)
-    air_limit_db = float(getattr(args, 'air_limit_db', 3.0) or 3.0)
-    smoothness = float(getattr(args, 'smoothness', 3.0) or 3.0)
+    sub_bass_cutoff = float(raw_sb if raw_sb is not None else 75.0)
+    air_limit_db = float(raw_al if raw_al is not None else 3.0)
+    smoothness = float(raw_sm if raw_sm is not None else 3.0)
 
     emit_progress(5.0, "Загрузка аудио дорожки и подготовка к анализу АЧХ...")
     audio_data, current_sr, orig_channels, orig_len = AudioConditioner.load_audio(
@@ -3123,10 +3306,14 @@ def process_uvr_inference(args):
         input_path, target_sr=44100, force_stereo=True, remove_dc=True
     )
 
-    reverb_reduction = float(getattr(args, 'reverb_reduction', 0.8) or 0.8)
-    noise_reduction_db = float(getattr(args, 'noise_reduction_db', 18.0) or 18.0)
-    sensitivity = max(0.1, min(10.0, float(getattr(args, 'sensitivity', 5.0) or 5.0)))
-    wet_dry_blend = float(getattr(args, 'wet_dry_blend', 100.0) or 100.0)
+    raw_rr = getattr(args, 'reverb_reduction', None)
+    raw_nr = getattr(args, 'noise_reduction_db', None)
+    raw_sn = getattr(args, 'sensitivity', None)
+    raw_wd = getattr(args, 'wet_dry_blend', None)
+    reverb_reduction = float(raw_rr if raw_rr is not None else 0.8)
+    noise_reduction_db = float(raw_nr if raw_nr is not None else 18.0)
+    sensitivity = max(0.1, min(10.0, float(raw_sn if raw_sn is not None else 5.0)))
+    wet_dry_blend = float(raw_wd if raw_wd is not None else 100.0)
     is_denoise_mode = (getattr(args, 'mode', '') == 'denoise' or 'denoise' in model_id.lower())
     is_aggressive = ('aggressive' in model_id.lower() or 'aggressive' in str(model_path).lower() or 'full' in model_id.lower())
 

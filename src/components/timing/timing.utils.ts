@@ -35,11 +35,17 @@ export function calculateTextSimilarity(text1: string, text2: string): number {
 
 export const isFixTrack = (t: any): boolean => {
   if (!t) return false;
+  // 1. Explicit slot/type metadata from QA ALWAYS wins
   if (t.role === 'fix' || t.isFix === true || t.type === 'FIXES') return true;
-  if (t.id && (t.id.endsWith('_fix') || t.id.includes('_fix_') || t.id.startsWith('fix_') || /_fix\d*$/i.test(t.id))) return true;
-  if (t.participant && (/(?:_fix|фикс|\[fix\]|\[фикс\]|\(фикс)/i.test(t.participant))) return true;
-  if (t.role === 'dubber') return false;
-  if (t.filePath && (/(?:_fix|фикс|\[fix\]|\[фикс\])/i.test(t.filePath))) return true;
+  if (t.role === 'dubber' || t.type === 'DUBBER_FILE' || t.isFix === false) return false;
+
+  // 2. Fallback heuristics ONLY for legacy/untyped tracks from disk
+  if (t.id && (String(t.id).endsWith('_fix') || /_fix_\d+$/i.test(String(t.id)) || String(t.id).startsWith('fix_'))) return true;
+  if (t.participant && (/(?:\[fix\]|\[фикс\]|\(фикс(?:\s*\d+)?\))/i.test(String(t.participant)))) return true;
+  if (t.filePath) {
+    const base = String(t.filePath).replace(/\\/g, '/').split('/').pop() || '';
+    if (/(?:^|[_[\s-])(?:fix|фикс)\d*(?:[_\]\s.-]|$)/i.test(base)) return true;
+  }
   return false;
 };
 

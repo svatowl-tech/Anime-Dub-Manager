@@ -38,6 +38,69 @@ if hasattr(sys.stdout, 'reconfigure'):
         pass
 
 
+def _adm_configure_legacy_cpu_env():
+    if os.environ.get("ADM_DISABLE_LEGACY_CPU_GUARD") == "1":
+        return
+    if sys.platform != "linux":
+        return
+    import platform as _platform
+    if (_platform.machine() or "").lower() not in ("x86_64", "amd64", "x64"):
+        return
+    flags = set()
+    try:
+        with open("/proc/cpuinfo", "r", encoding="utf-8", errors="ignore") as _f:
+            for _line in _f:
+                if _line.lower().startswith("flags") and ":" in _line:
+                    flags.update(_line.split(":", 1)[1].strip().lower().split())
+                    if flags:
+                        break
+    except Exception:
+        return
+    if not flags or ("avx2" in flags and "fma" in flags):
+        return
+    if "avx" in flags:
+        _overrides = {
+            "OPENBLAS_CORETYPE": "Sandybridge",
+            "ONEDNN_MAX_CPU_ISA": "AVX",
+            "DNNL_MAX_CPU_ISA": "AVX",
+            "MKL_ENABLE_INSTRUCTIONS": "AVX",
+            "NPY_DISABLE_CPU_FEATURES": "AVX2,FMA3,FMA4,AVX512F,AVX512CD,AVX512_SKX,AVX512_CLX,AVX512_CNL,AVX512_ICL,AVX512_SPR",
+            "USE_FBGEMM": "0",
+            "DNNL_VERBOSE": "0",
+            "ONEDNN_VERBOSE": "0",
+            "ADM_LEGACY_CPU_MODE": "avx",
+        }
+    elif "sse4_2" in flags:
+        _overrides = {
+            "OPENBLAS_CORETYPE": "Nehalem",
+            "ONEDNN_MAX_CPU_ISA": "SSE41",
+            "DNNL_MAX_CPU_ISA": "SSE41",
+            "MKL_ENABLE_INSTRUCTIONS": "SSE4_2",
+            "NPY_DISABLE_CPU_FEATURES": "AVX,AVX2,FMA3,FMA4,AVX512F,AVX512CD,AVX512_SKX,AVX512_CLX,AVX512_CNL,AVX512_ICL,AVX512_SPR",
+            "USE_FBGEMM": "0",
+            "DNNL_VERBOSE": "0",
+            "ONEDNN_VERBOSE": "0",
+            "ADM_LEGACY_CPU_MODE": "sse42",
+        }
+    else:
+        _overrides = {
+            "OPENBLAS_CORETYPE": "Generic",
+            "ONEDNN_MAX_CPU_ISA": "SSE41",
+            "DNNL_MAX_CPU_ISA": "SSE41",
+            "MKL_ENABLE_INSTRUCTIONS": "SSE4_2",
+            "NPY_DISABLE_CPU_FEATURES": "SSE41,SSE42,POPCNT,AVX,AVX2,FMA3,FMA4,AVX512F,AVX512CD,AVX512_SKX,AVX512_CLX,AVX512_CNL,AVX512_ICL,AVX512_SPR",
+            "USE_FBGEMM": "0",
+            "DNNL_VERBOSE": "0",
+            "ONEDNN_VERBOSE": "0",
+            "ADM_LEGACY_CPU_MODE": "generic",
+        }
+    for _k, _v in _overrides.items():
+        os.environ.setdefault(_k, _v)
+
+
+_adm_configure_legacy_cpu_env()
+
+
 MODEL_SPECS = [
     {
         "id": "whisper_small",

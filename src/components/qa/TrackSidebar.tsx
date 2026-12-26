@@ -1,8 +1,9 @@
-import React from 'react';
-import { Activity, CheckCircle, Check, MessageSquare, Clock, Mic, Trash2, Sliders, Scissors, AlertTriangle, Headphones, Layers, Save, BookOpen } from 'lucide-react';
+import React, { useRef, useState } from 'react';
+import { Activity, CheckCircle, Check, MessageSquare, Clock, Mic, Trash2, Sliders, Scissors, AlertTriangle, Headphones, Layers, Save, BookOpen, UploadCloud, RotateCcw, X } from 'lucide-react';
 import { STATUS_MAP } from '../../constants';
 import { Track } from '../../types';
 import { NormalizationMetrics } from '../../lib/qa/audioNormalizer';
+import { BatchScanProgress, TrackUploadProgress } from '../../lib/qa/trackBatchTypes';
 
 interface TrackSidebarProps {
   tracks: Track[];
@@ -12,6 +13,11 @@ interface TrackSidebarProps {
   handleApproveAll: () => void;
   handleFileUpload: (e: any, trackId: string, type?: 'DUBBER_FILE' | 'FIXES') => void;
   handleFileDelete?: (trackId: string, fileId: string) => void;
+  onBatchFilesSelected?: (files: File[]) => void;
+  uploadProgressByTrack?: Record<string, TrackUploadProgress>;
+  batchScanProgress?: BatchScanProgress | null;
+  onRetryTrackUpload?: (trackId: string) => void;
+  onDismissTrackProgress?: (trackId: string) => void;
   setTracks: React.Dispatch<React.SetStateAction<Track[]>>;
   onGenerateFixesMessage?: () => void;
   onGenerateReminderMessage?: () => void;
@@ -44,6 +50,11 @@ export const TrackSidebar: React.FC<TrackSidebarProps> = ({
   handleApproveAll,
   handleFileUpload,
   handleFileDelete,
+  onBatchFilesSelected,
+  uploadProgressByTrack = {},
+  batchScanProgress = null,
+  onRetryTrackUpload,
+  onDismissTrackProgress,
   setTracks,
   onGenerateFixesMessage,
   onGenerateReminderMessage,
@@ -67,11 +78,86 @@ export const TrackSidebar: React.FC<TrackSidebarProps> = ({
   isSplitMultiTracks = true,
   onToggleSplitMultiTracks
 }) => {
+  const batchInputRef = useRef<HTMLInputElement | null>(null);
+  const [isDragOver, setIsDragOver] = useState(false);
+
+  const handleBatchInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = e.target.files ? Array.from(e.target.files) : [];
+    e.target.value = '';
+    if (files.length > 0 && onBatchFilesSelected) {
+      onBatchFilesSelected(files);
+    }
+  };
+
+  const handleDragOver = (e: React.DragEvent<HTMLDivElement>) => {
+    if (!onBatchFilesSelected) return;
+    if (e.dataTransfer?.types?.includes('Files')) {
+      e.preventDefault();
+      e.stopPropagation();
+      if (!isDragOver) setIsDragOver(true);
+    }
+  };
+
+  const handleDragLeave = (e: React.DragEvent<HTMLDivElement>) => {
+    if (e.currentTarget.contains(e.relatedTarget as Node)) return;
+    setIsDragOver(false);
+  };
+
+  const handleDrop = (e: React.DragEvent<HTMLDivElement>) => {
+    if (!onBatchFilesSelected) return;
+    e.preventDefault();
+    e.stopPropagation();
+    setIsDragOver(false);
+    const files = e.dataTransfer?.files ? Array.from(e.dataTransfer.files) : [];
+    if (files.length > 0) {
+      onBatchFilesSelected(files);
+    }
+  };
+
   return (
-    <div className="w-80 border-r border-neutral-800 flex flex-col">
-      <div className="p-4 border-b border-neutral-800 flex items-center justify-between">
-        <h2 className="font-bold text-white">Список дорожек</h2>
-        <div className="flex items-center gap-2">
+    <div
+      className={`w-80 border-r border-neutral-800 flex flex-col relative transition-colors ${
+        isDragOver ? 'bg-blue-950/20' : ''
+      }`}
+      onDragOver={handleDragOver}
+      onDragLeave={handleDragLeave}
+      onDrop={handleDrop}
+    >
+      {isDragOver && (
+        <div className="absolute inset-0 z-20 bg-blue-950/80 border-2 border-dashed border-blue-400/70 rounded-lg m-1.5 flex flex-col items-center justify-center gap-2 pointer-events-none text-center px-4">
+          <UploadCloud className="w-8 h-8 text-blue-300" />
+          <div className="text-xs font-bold text-white">Отпустите аудиофайлы</div>
+          <div className="text-[11px] text-blue-200/80">
+            Автоподбор даберов по никам, персонажам и таймингу
+          </div>
+        </div>
+      )}
+
+      <div className="p-4 border-b border-neutral-800 flex items-center justify-between gap-2">
+        <h2 className="font-bold text-white truncate">Список дорожек</h2>
+        <div className="flex items-center gap-1.5 shrink-0">
+          {onBatchFilesSelected && (
+            <>
+              <input
+                ref={batchInputRef}
+                type="file"
+                multiple
+                accept="audio/*"
+                className="hidden"
+                onChange={handleBatchInputChange}
+              />
+              <button
+                type="button"
+                onClick={() => batchInputRef.current?.click()}
+                disabled={Boolean(batchScanProgress?.active)}
+                title="Пакетная загрузка дорожек с автоподбором даберов"
+                className="px-2 py-1 rounded-md text-[10px] font-bold bg-blue-600/20 hover:bg-blue-600/35 text-blue-300 border border-blue-500/35 transition-colors flex items-center gap-1 disabled:opacity-50"
+              >
+                <UploadCloud className="w-3 h-3" />
+                <span>Пакет</span>
+              </button>
+            </>
+          )}
           <button 
             onClick={handleApproveAll}
             title="Одобрить все"
@@ -82,6 +168,25 @@ export const TrackSidebar: React.FC<TrackSidebarProps> = ({
           <span className="text-xs text-neutral-500">{tracks.length} ролей</span>
         </div>
       </div>
+
+      {/* Batch scan progress strip (visible while analyzing ambiguous files before confirmation) */}
+      {batchScanProgress?.active && (
+        <div className="px-3 py-2 bg-blue-950/35 border-b border-blue-900/50 space-y-1">
+          <div className="flex items-center justify-between text-[10px] text-blue-200 gap-2">
+            <span className="truncate font-medium">
+              Анализ {batchScanProgress.current}/{batchScanProgress.total}: {batchScanProgress.fileName}
+            </span>
+            <span className="font-mono shrink-0">{batchScanProgress.percent}%</span>
+          </div>
+          <div className="w-full h-1 rounded-full bg-neutral-800 overflow-hidden">
+            <div
+              className="h-full bg-blue-400 transition-all duration-200 ease-out"
+              style={{ width: `${Math.max(4, Math.min(100, batchScanProgress.percent))}%` }}
+            />
+          </div>
+          <div className="text-[10px] text-blue-300/80 truncate">{batchScanProgress.stageLabel}</div>
+        </div>
+      )}
 
       {/* Auto Normalization Toggle Header */}
       {onToggleAutoNormalize && (
@@ -206,6 +311,25 @@ export const TrackSidebar: React.FC<TrackSidebarProps> = ({
         {tracks.map(track => {
           const norm = normalizationMetrics[track.id];
           const trackGaps = gapsByTrack[track.id] || 0;
+          const uploadProg = uploadProgressByTrack[track.id];
+
+          const progBarColor =
+            uploadProg?.stage === 'error'
+              ? 'bg-red-500'
+              : uploadProg?.stage === 'completed'
+                ? 'bg-emerald-400'
+                : uploadProg?.isFix
+                  ? 'bg-amber-400'
+                  : 'bg-blue-400';
+
+          const progTextColor =
+            uploadProg?.stage === 'error'
+              ? 'text-red-300'
+              : uploadProg?.stage === 'completed'
+                ? 'text-emerald-300'
+                : uploadProg?.isFix
+                  ? 'text-amber-300'
+                  : 'text-blue-300';
 
           return (
             <div
@@ -262,6 +386,57 @@ export const TrackSidebar: React.FC<TrackSidebarProps> = ({
               </div>
               <div className="text-white font-medium">{track.participant}</div>
               <div className="text-xs text-neutral-400">{track.character}</div>
+
+              {uploadProg && (
+                <div
+                  className="mt-2 pt-2 border-t border-neutral-800/80 space-y-1"
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  <div className="flex items-center justify-between gap-2 text-[10px]">
+                    <span className={`truncate font-medium ${progTextColor}`} title={uploadProg.label}>
+                      {uploadProg.label}
+                    </span>
+                    <div className="flex items-center gap-1 shrink-0">
+                      {uploadProg.stage !== 'error' && (
+                        <span className="font-mono text-neutral-400">
+                          {Math.round(uploadProg.percent)}%
+                        </span>
+                      )}
+                      {uploadProg.stage === 'error' && onRetryTrackUpload && (
+                        <button
+                          type="button"
+                          onClick={() => onRetryTrackUpload(track.id)}
+                          className="p-0.5 rounded hover:bg-neutral-800 text-amber-300 hover:text-amber-200 transition-colors"
+                          title="Повторить загрузку"
+                        >
+                          <RotateCcw className="w-3 h-3" />
+                        </button>
+                      )}
+                      {(uploadProg.stage === 'error' || uploadProg.stage === 'completed') && onDismissTrackProgress && (
+                        <button
+                          type="button"
+                          onClick={() => onDismissTrackProgress(track.id)}
+                          className="p-0.5 rounded hover:bg-neutral-800 text-neutral-400 hover:text-white transition-colors"
+                          title="Скрыть"
+                        >
+                          <X className="w-3 h-3" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  <div className="w-full h-1 rounded-full bg-neutral-800 overflow-hidden">
+                    <div
+                      className={`h-full transition-all duration-200 ease-out ${progBarColor}`}
+                      style={{ width: `${Math.max(4, Math.min(100, uploadProg.percent))}%` }}
+                    />
+                  </div>
+                  {uploadProg.fileName && (
+                    <div className="text-[9px] text-neutral-500 truncate" title={uploadProg.fileName}>
+                      {uploadProg.fileName}
+                    </div>
+                  )}
+                </div>
+              )}
               
               {track.files.length > 0 && (
                 <div className="mt-2 flex items-center gap-1 text-[10px] text-neutral-400">
@@ -306,7 +481,10 @@ export const TrackSidebar: React.FC<TrackSidebarProps> = ({
                     type="file" 
                     className="hidden" 
                     accept="audio/*" 
-                    onChange={(e) => handleFileUpload(e, track.id, 'DUBBER_FILE')} 
+                    onChange={(e) => {
+                      handleFileUpload(e, track.id, 'DUBBER_FILE');
+                      e.target.value = '';
+                    }} 
                   />
                 </label>
                 {track.files.length > 0 && (
@@ -316,7 +494,10 @@ export const TrackSidebar: React.FC<TrackSidebarProps> = ({
                       type="file" 
                       className="hidden" 
                       accept="audio/*" 
-                      onChange={(e) => handleFileUpload(e, track.id, 'FIXES')} 
+                      onChange={(e) => {
+                        handleFileUpload(e, track.id, 'FIXES');
+                        e.target.value = '';
+                      }} 
                     />
                   </label>
                 )}

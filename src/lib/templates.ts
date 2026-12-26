@@ -14,6 +14,14 @@ import {
   convertToHTMLForTelegram,
   markdownTableToUnicodeBox
 } from './templates/templateParserAndTableFormatter.service';
+import {
+  buildReminderMessage,
+  analyzeReminderState,
+  type ReminderMode,
+  type ReminderState,
+  type ReminderParticipantItem,
+  type BuildReminderOptions,
+} from './templates/reminderMessageBuilder';
 
 export {
   DEFAULT_LINKS_TEMPLATE,
@@ -26,7 +34,13 @@ export {
   isTableSeparatorLine,
   formatInlineMarkdown,
   convertToHTMLForTelegram,
-  markdownTableToUnicodeBox
+  markdownTableToUnicodeBox,
+  buildReminderMessage,
+  analyzeReminderState,
+  type ReminderMode,
+  type ReminderState,
+  type ReminderParticipantItem,
+  type BuildReminderOptions,
 };
 
 export const DEFAULT_TG_TEMPLATE_RECAST = `{emoji} {title} [{releaseTypeLabel}]
@@ -139,7 +153,7 @@ export const DEFAULT_FIXES_ISSUED_TEMPLATE = `{emoji} ВЫПИСАНЫ ФИКС�
 #{projectSlug}_fix
 #fix`;
 
-export const DEFAULT_STATUS_TEMPLATE = `{emoji} {title}
+export const LEGACY_DEFAULT_STATUS_TEMPLATE = `{emoji} {title}
 👾 Серия: {episodeNumber}
 📅 ДЕДЛАЙН: {deadline}
 ━━━━━━ ◦ ❖ ◦ ━━━━━━
@@ -149,6 +163,14 @@ export const DEFAULT_STATUS_TEMPLATE = `{emoji} {title}
 
 ✏️ ЖДЕМ ИСПРАВЛЕНИЕ ФИКСОВ:
 {fixesMentions}
+━━━━━━ ◦ ❖ ◦ ━━━━━━`;
+
+export const DEFAULT_STATUS_TEMPLATE = `{emoji} {title}
+👾 Серия: {episodeNumber}
+{reminderDeadline}
+━━━━━━ ◦ ❖ ◦ ━━━━━━
+{reminderWarning}
+{reminderSections}
 ━━━━━━ ◦ ❖ ◦ ━━━━━━`;
 
 export const generateStartEpisodeMessage = (episode: Episode, participants: Participant[], yandexUrl?: string) => {
@@ -419,14 +441,33 @@ export const generateSoundEngineerQAReport = (
   return report;
 };
 
-export const generateStatusMessage = (episode: Episode, participants: Participant[]) => {
+export const generateStatusMessage = (
+  episode: Episode,
+  participants: Participant[],
+  options: { now?: Date } = {}
+) => {
   try {
+    const rawTpl = episode.statusMessageTemplate || episode.project?.statusMessageTemplate || '';
+    const trimmedTpl = rawTpl.trim();
+    const isDefaultOrLegacy =
+      !trimmedTpl ||
+      trimmedTpl === DEFAULT_STATUS_TEMPLATE.trim() ||
+      trimmedTpl === LEGACY_DEFAULT_STATUS_TEMPLATE.trim();
+
+    if (isDefaultOrLegacy) {
+      return buildReminderMessage(episode, participants, { now: options.now }).text;
+    }
+
     const vars = getTemplateVariables(episode, participants);
-    const tpl = episode.statusMessageTemplate || episode.project?.statusMessageTemplate || DEFAULT_STATUS_TEMPLATE;
-    return applyTemplate(tpl, vars);
+    const reminder = analyzeReminderState(episode, participants, { now: options.now });
+    vars.reminderDeadline = reminder.deadlineLines.join('\n');
+    vars.reminderWarning = reminder.warningLines.join('\n');
+    vars.reminderSections = reminder.sectionsText;
+    vars.smartDeadline = reminder.smartDeadlineValue;
+    return applyTemplate(rawTpl, vars).replace(/\n{3,}/g, '\n\n').trim();
   } catch (err) {
     console.error('Error generating status reminder message:', err);
-    return `⏰ Напоминание о сдаче дорожек: ${episode.project?.title || 'Проект'} (Серия ${episode.number})\nДедлайн: ${episode.deadline || 'не указан'}`;
+    return `⏰ Напоминание о сдаче дорожек: ${episode.project?.title || 'Проект'} (Серия ${episode.number})\nДедлайн: ${formatDeadline(episode.deadline)}`;
   }
 };
 

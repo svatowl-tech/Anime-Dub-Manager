@@ -56,8 +56,10 @@ export function NotificationTemplatesModal({ isOpen, onClose, project, latestEpi
     if (!mockVars.roadsMentions || mockVars.roadsMentions === '• Все сдано!') mockVars.roadsMentions = '• @da';
     if (!mockVars.fixesMentions || mockVars.fixesMentions === '• Фиксов нет!') mockVars.fixesMentions = '• @da';
     if (!mockVars.dubberFixesSections) mockVars.dubberFixesSections = 'Дабер 1 (@da):\n🔹 Персонаж 1:\n  • [01:23] Фикс тут\n\nДабер 2 (@da2):\n🔹 Персонаж 2:\n  • [02:34] Фикс там';
+    if (!mockVars.reminderDeadline) mockVars.reminderDeadline = `📅 ДЕДЛАЙН СДАЧИ ДОРОЖЕК: ${mockVars.mainDeadline || 'не указан'}`;
+    if (!mockVars.reminderSections) mockVars.reminderSections = `🎙 ЖДЕМ ДОРОЖКИ:\n${mockVars.roadsMentions}`;
 
-    preview = applyTemplate(currentTemplate, mockVars);
+    preview = applyTemplate(currentTemplate, mockVars).replace(/\n{3,}/g, '\n\n').trim();
   } else {
     preview = 'Нет серий для предпросмотра';
   }

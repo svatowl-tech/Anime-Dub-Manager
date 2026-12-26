@@ -100,6 +100,108 @@ def clear_linux_elf_execstack(target_dir):
     print(f"  [ELF-PATCH] Scanned Linux shared objects ({patched_count} files patched for non-executable stack).")
 
 
+LEGACY_CPU_GUARD_MARKER = "# ADM_LEGACY_CPU_GUARD_V1"
+LEGACY_CPU_SITECUSTOMIZE_CODE = """# ADM_LEGACY_CPU_GUARD_V1
+import os
+import platform
+
+def _adm_configure_legacy_cpu_env():
+    if os.environ.get("ADM_DISABLE_LEGACY_CPU_GUARD") == "1":
+        return
+    machine = (platform.machine() or "").lower()
+    if machine not in ("x86_64", "amd64", "x64"):
+        return
+    if platform.system().lower() != "linux":
+        return
+    flags = set()
+    try:
+        with open("/proc/cpuinfo", "r", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                if line.lower().startswith("flags") and ":" in line:
+                    flags.update(line.split(":", 1)[1].strip().lower().split())
+                    if flags:
+                        break
+    except Exception:
+        return
+    if not flags:
+        return
+    has_avx2 = "avx2" in flags
+    has_fma = "fma" in flags
+    if has_avx2 and has_fma:
+        return
+    has_avx = "avx" in flags
+    has_sse42 = "sse4_2" in flags
+    if has_avx:
+        overrides = {
+            "OPENBLAS_CORETYPE": "Sandybridge",
+            "ONEDNN_MAX_CPU_ISA": "AVX",
+            "DNNL_MAX_CPU_ISA": "AVX",
+            "MKL_ENABLE_INSTRUCTIONS": "AVX",
+            "NPY_DISABLE_CPU_FEATURES": "AVX2,FMA3,FMA4,AVX512F,AVX512CD,AVX512_SKX,AVX512_CLX,AVX512_CNL,AVX512_ICL,AVX512_SPR",
+            "USE_FBGEMM": "0",
+            "DNNL_VERBOSE": "0",
+            "ONEDNN_VERBOSE": "0",
+            "ADM_LEGACY_CPU_MODE": "avx",
+        }
+    elif has_sse42:
+        overrides = {
+            "OPENBLAS_CORETYPE": "Nehalem",
+            "ONEDNN_MAX_CPU_ISA": "SSE41",
+            "DNNL_MAX_CPU_ISA": "SSE41",
+            "MKL_ENABLE_INSTRUCTIONS": "SSE4_2",
+            "NPY_DISABLE_CPU_FEATURES": "AVX,AVX2,FMA3,FMA4,AVX512F,AVX512CD,AVX512_SKX,AVX512_CLX,AVX512_CNL,AVX512_ICL,AVX512_SPR",
+            "USE_FBGEMM": "0",
+            "DNNL_VERBOSE": "0",
+            "ONEDNN_VERBOSE": "0",
+            "ADM_LEGACY_CPU_MODE": "sse42",
+        }
+    else:
+        overrides = {
+            "OPENBLAS_CORETYPE": "Generic",
+            "ONEDNN_MAX_CPU_ISA": "SSE41",
+            "DNNL_MAX_CPU_ISA": "SSE41",
+            "MKL_ENABLE_INSTRUCTIONS": "SSE4_2",
+            "NPY_DISABLE_CPU_FEATURES": "SSE41,SSE42,POPCNT,AVX,AVX2,FMA3,FMA4,AVX512F,AVX512CD,AVX512_SKX,AVX512_CLX,AVX512_CNL,AVX512_ICL,AVX512_SPR",
+            "USE_FBGEMM": "0",
+            "DNNL_VERBOSE": "0",
+            "ONEDNN_VERBOSE": "0",
+            "ADM_LEGACY_CPU_MODE": "generic",
+        }
+    for k, v in overrides.items():
+        os.environ.setdefault(k, v)
+
+_adm_configure_legacy_cpu_env()
+"""
+
+
+def install_legacy_cpu_sitecustomize(env_dir):
+    """
+    Writes sitecustomize.py into site-packages inside env_dir so Python automatically
+    caps OpenBLAS/oneDNN/MKL/NumPy ISA dispatch on pre-AVX2 CPUs (e.g. Ivy Bridge i5-3550/3570)
+    without slowing down modern AVX2+ processors.
+    """
+    env_path = Path(env_dir)
+    site_dirs = list(env_path.glob("Lib/site-packages")) + list(env_path.glob("lib/python*/site-packages"))
+    written = 0
+    for sp in site_dirs:
+        if not sp.is_dir():
+            continue
+        sc_path = sp / "sitecustomize.py"
+        try:
+            if sc_path.exists():
+                existing = sc_path.read_text(encoding="utf-8", errors="ignore")
+                if LEGACY_CPU_GUARD_MARKER in existing:
+                    continue
+                sc_path.write_text(existing.rstrip() + "\n\n" + LEGACY_CPU_SITECUSTOMIZE_CODE, encoding="utf-8")
+            else:
+                sc_path.write_text(LEGACY_CPU_SITECUSTOMIZE_CODE, encoding="utf-8")
+            written += 1
+            print(f"  [CPU-COMPAT] Installed legacy CPU runtime guard: {sc_path}")
+        except Exception as err:
+            print(f"  [WARN] Could not write {sc_path}: {err}")
+    return written
+
+
 def get_platform_tag():
     system = platform.system().lower()
     machine = platform.machine().lower()
@@ -338,6 +440,7 @@ def build_ai_env(
     skip_zip=False,
     skip_system_deps=False,
     cuda_variant="default",
+    legacy_cpu=False,
 ):
     root_dir = Path(__file__).resolve().parent.parent
     build_temp_dir = root_dir / "build_temp_ai_env"
@@ -353,9 +456,13 @@ def build_ai_env(
     # Set AENEAS_WITH_CEW=False globally to disable optional C-extension compilation during setup.py wheel builds
     # This prevents MSVC espeak.lib unresolved external symbol (LNK2001) errors on Windows while keeping full pure Python functionality
     os.environ["AENEAS_WITH_CEW"] = "False"
+    # Prevent Rust/C extensions (e.g. DeepFilterNet/libdf) built on modern CI runners from assuming AVX2/FMA
+    if not is_arm64 and (is_linux or is_win):
+        os.environ.setdefault("RUSTFLAGS", "-C target-cpu=x86-64")
+        os.environ.setdefault("ADM_LEGACY_CPU_COMPAT", "1")
 
     print("=" * 60)
-    print(f"[BUILD] Building AI_env for platform tag: {tag} (arm64={is_arm64})")
+    print(f"[BUILD] Building AI_env for platform tag: {tag} (arm64={is_arm64}, legacy_cpu={legacy_cpu})")
     print(f"[PATH] Project Root: {root_dir}")
     print(f"[PATH] Output Directory: {install_dir or out_dir}")
     print("=" * 60)
@@ -480,7 +587,8 @@ def build_ai_env(
         torch_pkg,
         torchaudio_pkg,
         "numpy==1.26.4",
-        "pedalboard==0.9.25",
+        # pedalboard 0.9.26 fixes Linux x86_64 SIGILL crashes on Ivy Bridge / pre-AVX2 CPUs (PR #511)
+        "pedalboard==0.9.26",
         "deepfilternet>=0.5.6,<0.6.0",
         "demucs>=4.0.0,<4.1.0",
         "soundfile>=0.12.1",
@@ -599,12 +707,30 @@ def build_ai_env(
         print(f"  [WARN] System package check skipped: {espeak_err}")
 
     # Re-enforce numpy 1.26.4, torch 2.2.2 and torchaudio 2.2.2 strictly to prevent any transitive override
-    print("  [STRICT] Re-enforcing NumPy 1.26.4 and TorchAudio 2.2.2 pinning...")
-    run_cmd([str(venv_python), "-m", "pip", "install", "--no-cache-dir", "--force-reinstall", "--no-deps", "numpy==1.26.4"])
+    if legacy_cpu and is_linux and not is_arm64:
+        print("  [LEGACY-CPU] Building NumPy 1.26.4 from source with baseline x86-64 (SSE2) for older CPUs/VMs...")
+        try:
+            run_cmd([
+                str(venv_python), "-m", "pip", "install",
+                "--no-cache-dir", "--force-reinstall", "--no-deps",
+                "--no-binary", "numpy",
+                "--config-settings=setup-args=-Dcpu-baseline=min",
+                "--config-settings=setup-args=-Dcpu-dispatch=max",
+                "numpy==1.26.4"
+            ])
+        except Exception as np_err:
+            print(f"  [WARN] Legacy-CPU source build for NumPy failed ({np_err}). Falling back to pinned binary wheel numpy==1.26.4.")
+            run_cmd([str(venv_python), "-m", "pip", "install", "--no-cache-dir", "--force-reinstall", "--no-deps", "numpy==1.26.4"])
+    else:
+        print("  [STRICT] Re-enforcing NumPy 1.26.4 and TorchAudio 2.2.2 pinning...")
+        run_cmd([str(venv_python), "-m", "pip", "install", "--no-cache-dir", "--force-reinstall", "--no-deps", "numpy==1.26.4"])
     if is_cpu_build or (is_cuda_build and torch_index_url):
         run_cmd([str(venv_python), "-m", "pip", "install", "--no-cache-dir", "--no-deps", "--index-url", torch_index_url, torch_pkg, torchaudio_pkg])
     else:
         run_cmd([str(venv_python), "-m", "pip", "install", "--no-cache-dir", "--no-deps", torch_pkg, torchaudio_pkg])
+
+    # Install automatic legacy CPU ISA guard (sitecustomize.py) for pre-AVX2 CPUs (e.g. Ivy Bridge i5-3550/3570)
+    install_legacy_cpu_sitecustomize(env_dir)
 
     # Robustly patch df/io.py and df/utils.py to prevent torchaudio deprecation and cache path issues
     for df_io_path in env_dir.rglob("io.py"):
@@ -1082,6 +1208,9 @@ except Exception as e:
         "deepfilternet": True,
         "demucs": True,
         "inworld_voice_isolator": True,
+        "pedalboard_version": "0.9.26",
+        "legacy_cpu_compatible": True,
+        "min_cpu_isa": "sse2" if (legacy_cpu and not is_arm64) else ("avx" if not is_arm64 else "arm64"),
     }
     if is_cuda_build and cuda_spec:
         env_info_payload.update({
@@ -1306,6 +1435,8 @@ def build_cuda_addon(output_dir="out", custom_tag=None, cuda_variant="default"):
         "min_compute_capability": cuda_spec["min_compute_capability"],
         "supported_archs": cuda_spec["supported_archs"],
         "pascal_compatible": True,
+        "legacy_cpu_compatible": True,
+        "min_cpu_isa": "avx",
         "min_linux_driver": cuda_spec["min_linux_driver"],
         "min_windows_driver": cuda_spec["min_windows_driver"],
         "builtAt": datetime.now(timezone.utc).isoformat()
@@ -1336,6 +1467,9 @@ def build_cuda_addon(output_dir="out", custom_tag=None, cuda_variant="default"):
                         match.unlink()
                     except OSError:
                         pass
+
+    # Overlay legacy CPU ISA guard so Pascal/legacy GPU rigs on pre-AVX2 CPUs auto-cap OpenBLAS/oneDNN/MKL/NumPy
+    install_legacy_cpu_sitecustomize(env_dir)
 
     # Prune unneeded (.pyc, tests, docs) while strictly keeping CUDA libs!
     prune_unneeded_files(build_temp_cuda, strip_cuda=False)
@@ -1374,6 +1508,7 @@ if __name__ == "__main__":
     parser.add_argument("--install-dir", dest="install_dir", default=None, help="Install built AI_env directly to this directory (e.g. /opt/ai_env)")
     parser.add_argument("--skip-zip", dest="skip_zip", action="store_true", help="Skip zip archive creation (useful in Docker builds)")
     parser.add_argument("--skip-system-deps", dest="skip_system_deps", action="store_true", help="Skip apt-get/brew system dependency installation")
+    parser.add_argument("--legacy-cpu", dest="legacy_cpu", action="store_true", help="Attempt building NumPy 1.26.4 with baseline SSE2 CPU optimizations for very old CPUs/VMs lacking SSE4.2/POPCNT")
     args = parser.parse_args()
     
     if args.cuda_addon:
@@ -1391,4 +1526,5 @@ if __name__ == "__main__":
             skip_zip=args.skip_zip,
             skip_system_deps=args.skip_system_deps,
             cuda_variant=args.cuda_variant,
+            legacy_cpu=args.legacy_cpu,
         )

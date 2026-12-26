@@ -20,6 +20,7 @@ import {
   TimingHeader,
   TimingActiveProcessBar,
   TimingQAPassportBanner,
+  TimingQASyncDiffBanner,
   TimingIssuesDrawer,
   TimingFinalReportBanner,
   TimingStitchErrorBanner,
@@ -154,7 +155,7 @@ export default function TimingPanel({ currentEpisode, onRefresh: _onRefresh, onN
   });
 
   // 3. Episode Data Loader Hook
-  const { loadEpisodeData } = useTimingEpisodeLoader({
+  const { loadEpisodeData, qaSyncDiff, dismissQaSyncDiff } = useTimingEpisodeLoader({
     currentEpisode,
     setTracks: s.setTracks,
     setAudioClips: s.setAudioClips,
@@ -499,6 +500,12 @@ export default function TimingPanel({ currentEpisode, onRefresh: _onRefresh, onN
         timingIssuesCount={s.timingIssues.length}
         onOpenIssuesDrawer={() => s.setIsIssuesDrawerOpen(true)}
         onSyncFromQA={handleSyncFromQA}
+      />
+
+      <TimingQASyncDiffBanner
+        diff={qaSyncDiff}
+        onSyncWithQA={() => loadEpisodeData(false, true)}
+        onDismiss={dismissQaSyncDiff}
       />
 
       <TimingIssuesDrawer

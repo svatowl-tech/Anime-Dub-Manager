@@ -262,7 +262,8 @@ class AudioNeuralService {
         onLog(`[Neural AI] Подключены библиотеки нейросети (${sitePackages.length}): ${sitePackages.join('; ')}`, 'info');
       }
 
-      const env = {
+      const { applyLegacyCpuEnv } = require('../lib/cpuCompat.cjs');
+      const env = applyLegacyCpuEnv({
         ...process.env,
         SystemRoot: process.env.SystemRoot || (process.platform === 'win32' ? 'C:\\Windows' : undefined),
         ComSpec: process.env.ComSpec || (process.platform === 'win32' ? 'C:\\Windows\\system32\\cmd.exe' : undefined),
@@ -276,7 +277,7 @@ class AudioNeuralService {
         ADM_AI_MODELS_MANIFEST_URL: process.env.ADM_AI_MODELS_MANIFEST_URL || getMirrorManifestUrl(),
         ADM_AI_MODELS_ASSET_BASE_URL: process.env.ADM_AI_MODELS_ASSET_BASE_URL || getMirrorAssetBaseUrl(),
         ADM_AI_MODELS_REGISTRY_PATH: process.env.ADM_AI_MODELS_REGISTRY_PATH || resolveRegistryPath(),
-      };
+      });
 
       // Determine safe working directory: NEVER use a path inside an app.asar
       let workingDir = path.dirname(scriptPath);
@@ -715,16 +716,23 @@ class AudioNeuralService {
     await fsPromises.mkdir(path.dirname(outputPath), { recursive: true });
 
     const mode = moduleId === 'airwindows_saturate' ? 'airwindows_saturate' : (moduleId === 'airwindows_dsp' ? 'airwindows_dsp' : 'airwindows_restore');
+    const enableRestore = mode === 'airwindows_restore' || mode === 'airwindows_dsp';
+    const enableSaturate = mode === 'airwindows_saturate' || mode === 'airwindows_dsp';
+
+    const deessVal = enableRestore ? (params.deessIntensity ?? params.deess_intensity ?? 0.50) : 0.0;
+    const popVal = enableRestore ? (params.popIntensity ?? params.pop_intensity ?? 0.50) : 0.0;
+    const slewVal = enableRestore ? (params.slewIntensity ?? params.slew_intensity ?? 0.40) : 0.0;
+    const densityVal = enableSaturate ? (params.densityDrive ?? params.density_drive ?? 0.40) : 0.0;
 
     const args = [
       '--mode', mode,
       '--input', inputPath,
       '--output', outputPath,
       '--model_id', moduleId,
-      '--deess_intensity', String(params.deessIntensity ?? params.deess_intensity ?? 0.50),
-      '--pop_intensity', String(params.popIntensity ?? params.pop_intensity ?? 0.50),
-      '--slew_intensity', String(params.slewIntensity ?? params.slew_intensity ?? 0.40),
-      '--density_drive', String(params.densityDrive ?? params.density_drive ?? 0.40),
+      '--deess_intensity', String(deessVal),
+      '--pop_intensity', String(popVal),
+      '--slew_intensity', String(slewVal),
+      '--density_drive', String(densityVal),
       '--params_json', JSON.stringify({ ...params, moduleId, mode })
     ];
 

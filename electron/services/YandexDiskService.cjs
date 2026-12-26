@@ -166,59 +166,144 @@ class YandexDiskService {
   }
 
   async uploadFile(token, localPath, remotePath, options = {}) {
-    try {
-      log.info(`YandexDisk: Requesting upload URL for ${remotePath}`);
-      // 1. Get upload URL
-      const { data } = await axios.get(`${this.baseUrl}/upload`, {
-        params: { path: remotePath, overwrite: true },
-        headers: { Authorization: `OAuth ${token}` },
-        timeout: 20000,
-        signal: options.signal,
-      });
+    const stat = await fs.stat(localPath);
+    const totalBytes = stat.size || 0;
+    const onUploadProgress = typeof options.onUploadProgress === 'function' ? options.onUploadProgress : null;
+    const timeoutMs = options.timeoutMs !== undefined ? options.timeoutMs : 0;
+    const stallTimeoutMs = options.stallTimeoutMs !== undefined ? options.stallTimeoutMs : 180000;
+    const maxRetries = options.retries !== undefined ? Math.max(0, Number(options.retries) || 0) : 2;
 
-      log.info(`YandexDisk: Upload URL received, starting upload of ${localPath}`);
-      // 2. Upload file with streaming byte progress
-      const stat = await fs.stat(localPath);
-      const totalBytes = stat.size || 0;
-      const readStream = fsSync.createReadStream(localPath);
-      const onUploadProgress = typeof options.onUploadProgress === 'function' ? options.onUploadProgress : null;
-      let uploadedBytes = 0;
-      let lastReportAt = 0;
+    const isRetryableError = (err, stalledByWatchdog) => {
+      if (options.signal?.aborted) return false;
+      if (stalledByWatchdog) return true;
+      const code = err?.code || '';
+      if (['ECONNABORTED', 'ETIMEDOUT', 'ECONNRESET', 'EPIPE', 'ENOTFOUND', 'EAI_AGAIN', 'ECONNREFUSED'].includes(code)) {
+        return true;
+      }
+      const status = err?.response?.status;
+      if (status && [408, 429, 500, 502, 503, 504].includes(status)) {
+        return true;
+      }
+      return /timeout|socket hang up|network error/i.test(String(err?.message || ''));
+    };
 
-      if (onUploadProgress) {
-        onUploadProgress(0, totalBytes);
+    let lastError = null;
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      let readStream = null;
+      let stallTimer = null;
+      let stalledByWatchdog = false;
+      const attemptController = new AbortController();
+
+      const onExternalAbort = () => {
+        attemptController.abort(options.signal?.reason);
+      };
+      if (options.signal) {
+        if (options.signal.aborted) {
+          throw options.signal.reason || new Error('Upload cancelled');
+        }
+        options.signal.addEventListener('abort', onExternalAbort, { once: true });
+      }
+
+      const resetStallTimer = () => {
+        if (stallTimer) clearTimeout(stallTimer);
+        if (stallTimeoutMs > 0) {
+          stallTimer = setTimeout(() => {
+            stalledByWatchdog = true;
+            const msg = `Загрузка зависла (нет прогресса ${Math.round(stallTimeoutMs / 1000)} сек): ${path.basename(localPath)}`;
+            attemptController.abort(new Error(msg));
+            if (readStream && !readStream.destroyed) {
+              readStream.destroy(new Error(msg));
+            }
+          }, stallTimeoutMs);
+        }
+      };
+
+      try {
+        if (attempt > 0) {
+          const delayMs = Math.min(15000, 2000 * attempt);
+          log.warn(`YandexDisk: Retrying upload (${attempt}/${maxRetries}) for ${remotePath} in ${delayMs}ms...`);
+          await new Promise((resolve) => setTimeout(resolve, delayMs));
+          if (options.signal?.aborted) {
+            throw options.signal.reason || new Error('Upload cancelled');
+          }
+        }
+
+        log.info(`YandexDisk: Requesting upload URL for ${remotePath} (attempt ${attempt + 1}/${maxRetries + 1})`);
+        // 1. Get fresh upload URL for each attempt
+        const { data } = await axios.get(`${this.baseUrl}/upload`, {
+          params: { path: remotePath, overwrite: true },
+          headers: { Authorization: `OAuth ${token}` },
+          timeout: 30000,
+          signal: attemptController.signal,
+        });
+
+        log.info(`YandexDisk: Upload URL received, starting upload of ${localPath} (${totalBytes} bytes)`);
+        // 2. Upload file with streaming byte progress and stall watchdog
+        readStream = fsSync.createReadStream(localPath);
+        let uploadedBytes = 0;
+        let lastReportAt = 0;
+
+        if (onUploadProgress) {
+          onUploadProgress(0, totalBytes);
+        }
+
+        resetStallTimer();
         readStream.on('data', (chunk) => {
           uploadedBytes += chunk.length;
-          const now = Date.now();
-          if (now - lastReportAt >= 150) {
-            lastReportAt = now;
-            onUploadProgress(Math.min(uploadedBytes, totalBytes), totalBytes);
+          resetStallTimer();
+          if (onUploadProgress) {
+            const now = Date.now();
+            if (now - lastReportAt >= 200) {
+              lastReportAt = now;
+              onUploadProgress(Math.min(uploadedBytes, totalBytes), totalBytes);
+            }
           }
         });
+        readStream.on('end', () => {
+          // Keep watchdog alive while Yandex.Disk finalizes large uploads server-side
+          resetStallTimer();
+        });
+
+        await axios.put(data.href, readStream, {
+          headers: {
+            'Content-Type': 'application/octet-stream',
+            'Content-Length': totalBytes
+          },
+          maxBodyLength: Infinity,
+          maxContentLength: Infinity,
+          timeout: timeoutMs,
+          signal: attemptController.signal,
+        });
+
+        if (onUploadProgress) {
+          onUploadProgress(totalBytes, totalBytes);
+        }
+
+        log.info(`YandexDisk: Successfully uploaded ${localPath} to ${remotePath}`);
+        return true;
+      } catch (error) {
+        lastError = stalledByWatchdog
+          ? new Error(`Таймаут неактивности при загрузке ${path.basename(localPath)} (нет передачи ${Math.round(stallTimeoutMs / 1000)} сек)`)
+          : error;
+        log.error(
+          `YandexDisk: Failed to upload ${localPath} to ${remotePath} (attempt ${attempt + 1}/${maxRetries + 1})`,
+          error.response?.data || lastError.message
+        );
+        if (attempt >= maxRetries || !isRetryableError(error, stalledByWatchdog)) {
+          throw lastError;
+        }
+      } finally {
+        if (stallTimer) clearTimeout(stallTimer);
+        if (readStream && !readStream.destroyed) {
+          readStream.destroy();
+        }
+        if (options.signal) {
+          options.signal.removeEventListener('abort', onExternalAbort);
+        }
       }
-
-      const timeoutMs = options.timeoutMs !== undefined ? options.timeoutMs : 600000;
-      await axios.put(data.href, readStream, {
-        headers: {
-          'Content-Type': 'application/octet-stream',
-          'Content-Length': stat.size
-        },
-        maxBodyLength: Infinity,
-        maxContentLength: Infinity,
-        timeout: timeoutMs,
-        signal: options.signal,
-      });
-
-      if (onUploadProgress) {
-        onUploadProgress(totalBytes, totalBytes);
-      }
-
-      log.info(`YandexDisk: Successfully uploaded ${localPath} to ${remotePath}`);
-      return true;
-    } catch (error) {
-      log.error(`YandexDisk: Failed to upload ${localPath} to ${remotePath}`, error.response?.data || error.message);
-      throw error;
     }
+
+    throw lastError || new Error(`Failed to upload ${localPath}`);
   }
 
   async downloadFile(token, remotePath, localPath) {

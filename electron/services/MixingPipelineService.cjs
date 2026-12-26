@@ -3418,14 +3418,15 @@ class MixingPipelineService {
     const shouldMergeUploads = (foundDubberTracks.length === 0 || isStandalone) && Array.isArray(episodeUploads) && episodeUploads.length > 0;
     if (shouldMergeUploads) {
       const existingTrackPaths = new Set(foundDubberTracks.map(t => path.resolve(t.path || '')));
-      const qaUploads = episodeUploads.filter(u => 
-        (u.type === 'DUBBER_FILE' || u.type === 'FIXES') && 
-        u.path && 
-        fsSync.existsSync(u.path) &&
-        !existingTrackPaths.has(path.resolve(u.path)) &&
-        !u.path.toLowerCase().includes('slice') &&
-        !(u.fileName || '').toLowerCase().includes('slice')
-      );
+      const qaUploads = episodeUploads.filter(u => {
+        if ((u.type !== 'DUBBER_FILE' && u.type !== 'FIXES') || !u.path || !fsSync.existsSync(u.path)) return false;
+        if (existingTrackPaths.has(path.resolve(u.path))) return false;
+        const bnLower = path.basename(u.path).toLowerCase();
+        const fnLower = String(u.fileName || '').toLowerCase();
+        if (bnLower.startsWith('temp_') || bnLower.startsWith('whisper_slice') || bnLower.startsWith('slice_') || bnLower.includes('_slice_')) return false;
+        if (fnLower.startsWith('temp_') || fnLower.startsWith('whisper_slice') || fnLower.startsWith('slice_') || fnLower.includes('_slice_')) return false;
+        return true;
+      });
       // Count how many DUBBER_FILE and FIXES each dubber has so we label Track 1, Track 2, Fix accurately
       const dubberTrackCounts = new Map();
       const dubberFixCounts = new Map();
@@ -4412,6 +4413,40 @@ class MixingPipelineService {
         exportedFiles.push({ type: 'video', name: path.basename(outProcessedVideo), path: outProcessedVideo });
         exportLogLines.push(`[ВИДЕО] ${path.basename(outProcessedVideo)}`);
       }
+    }
+
+    // 3B. Automatically export separated original stems (Vocals & M&E) if available
+    try {
+      const { resolveOriginalStems, exportOriginalStemsToDir } = require('../lib/originalStemsHelper.cjs');
+      const resolvedStems = resolveOriginalStems({
+        episode,
+        projectsData,
+        config,
+        baseDir,
+        epDir,
+        workingDir: statusData?.workingDir || workingDir,
+        manifest,
+      });
+      if (resolvedStems.hasStems) {
+        const stemFormat = skipConversion ? 'wav' : 'flac';
+        logFn(`Экспорт разделённых стемов оригинала (${stemFormat.toUpperCase()})...`);
+        const exportedStems = await exportOriginalStemsToDir({
+          vocalsPath: resolvedStems.vocalsPath,
+          instrumentalPath: resolvedStems.instrumentalPath,
+          targetDir: exportDir,
+          baseVideoName,
+          format: stemFormat,
+          ffmpegInstance: ffmpeg,
+          logFn,
+        });
+        for (const st of exportedStems) {
+          exportedFiles.push({ type: st.type, name: st.name, path: st.path });
+          exportLogLines.push(`[СТЕМ ОРИГИНАЛА] ${st.name}`);
+          logFn(`Стем оригинала экспортирован: ${st.name}`);
+        }
+      }
+    } catch (stemErr) {
+      logFn(`Предупреждение при экспорте стемов оригинала: ${stemErr.message}`, 'warn');
     }
 
     // 4. Save export summary log
@@ -5847,20 +5882,22 @@ class MixingPipelineService {
           logFn(`  Фонетический отчет зафиксировал ${mfaReport.length} реплик. Проверка потребности подгонки тайм-стретча...`);
           
           let adjustedCount = 0;
+          let ratioSum = 0;
           for (const item of mfaReport) {
             const ratio = item.timeStretchRatio || 1.0;
             const drift = Math.abs(item.lipsyncDriftMs || 0.0);
             const conf = item.confidence || 0.0;
 
-            if (drift > maxDriftMs && conf >= confidenceThreshold && ratio !== 1.0) {
+            if (drift > maxDriftMs && conf >= confidenceThreshold && Math.abs(ratio - 1.0) > 0.005) {
               adjustedCount++;
-              logFn(`    • РЕПЛИКА "${item.text || item.phraseId}": drift=${item.lipsyncDriftMs}ms, ratio=${ratio}`, 'debug');
+              ratioSum += ratio;
+              logFn(`    • РЕПЛИКА "${item.text || item.phraseId}": drift=${item.lipsyncDriftMs}ms, conf=${conf}, ratio=${ratio}`, 'debug');
             }
           }
 
           if (adjustedCount > 0) {
-            logFn(`  Обнаружен рассинхрон в ${adjustedCount} репликах. Применение сбалансированной подгонки длительности (atempo [${minTimeStretch}..${maxTimeStretch}])...`);
-            const averageRatio = mfaReport.reduce((acc, cur) => acc + (cur.timeStretchRatio || 1.0), 0) / mfaReport.length;
+            logFn(`  Обнаружен рассинхрон в ${adjustedCount} репликах (confidence >= ${confidenceThreshold}). Применение сбалансированной подгонки длительности (atempo [${minTimeStretch}..${maxTimeStretch}])...`);
+            const averageRatio = ratioSum / adjustedCount;
             const clampedAvgRatio = Math.max(minTimeStretch, Math.min(maxTimeStretch, averageRatio));
 
             if (Math.abs(clampedAvgRatio - 1.0) > 0.01) {
@@ -6268,7 +6305,7 @@ class MixingPipelineService {
       if (overlapDuckFilter) {
         filter += `,${overlapDuckFilter}`;
       }
-      filter += `,alimiter=limit=${truePeak}dB:attack=1:release=40:level=true`;
+      filter += `,alimiter=limit=${truePeak}dB:attack=1:release=40:level=disabled`;
 
       const cmd = ffmpeg(track.path)
         .audioFilters(filter)
@@ -6535,7 +6572,7 @@ class MixingPipelineService {
         if (preserveFormants) {
           filterChain += `,equalizer=f=3400:t=q:w=1.2:g=1.2,equalizer=f=10500:t=h:g=0.8`;
         }
-        filterChain += `[filt]; [orig]volume=${dryVal}[dry]; [filt]volume=${wetVal}[wet]; [dry][wet]amix=inputs=2:duration=first:dropout_transition=0`;
+        filterChain += `[filt]; [orig]volume=${dryVal}[dry]; [filt]volume=${wetVal}[wet]; [dry][wet]amix=inputs=2:duration=first:dropout_transition=0:normalize=0`;
       } else {
         filterChain = `highpass=f=65,afftdn=nr=${fftNr.toFixed(1)}:nf=${fftFloor}:tn=${tnVal}:tr=${trVal}:om=o`;
         if (preserveFormants) {
@@ -6712,7 +6749,7 @@ class MixingPipelineService {
         if (preserveBody) {
           filterChain += `,equalizer=f=260:t=q:w=1.0:g=1.0,equalizer=f=420:t=q:w=1.2:g=0.8`;
         }
-        filterChain += `[filt]; [orig]volume=${dryVal}[dry]; [filt]volume=${wetVal}[wet]; [dry][wet]amix=inputs=2:duration=first:dropout_transition=0`;
+        filterChain += `[filt]; [orig]volume=${dryVal}[dry]; [filt]volume=${wetVal}[wet]; [dry][wet]amix=inputs=2:duration=first:dropout_transition=0:normalize=0`;
       } else {
         filterChain = `highpass=f=60,afftdn=nr=${nrAmount}:nf=-52:tn=${tnVal}:tr=${trVal}:om=o,equalizer=f=3200:t=q:w=2.0:g=${notchGain},equalizer=f=4800:t=q:w=2.5:g=${notchGain}`;
         if (preserveBody) {
@@ -6883,7 +6920,7 @@ class MixingPipelineService {
     if (instBlend < 100.0) {
       const origWeight = (1.0 - instBlend / 100.0).toFixed(2);
       const vocWeight = (instBlend / 100.0).toFixed(2);
-      vocFilters = `asplit[orig_audio][to_filt]; [to_filt]${vocFilters}[filtered_vocal]; [orig_audio]volume=${origWeight}[dry]; [filtered_vocal]volume=${vocWeight}[wet]; [dry][wet]amix=inputs=2:duration=first:dropout_transition=0`;
+      vocFilters = `asplit[orig_audio][to_filt]; [to_filt]${vocFilters}[filtered_vocal]; [orig_audio]volume=${origWeight}[dry]; [filtered_vocal]volume=${vocWeight}[wet]; [dry][wet]amix=inputs=2:duration=first:dropout_transition=0:normalize=0`;
     }
 
     const results = [];
@@ -6912,7 +6949,12 @@ class MixingPipelineService {
     results.push({ name: vocalsName, path: vocalsPath, size: vocSt.size, type: 'vocals' });
 
     const notchDepth = -(sensitivity * 2.5).toFixed(1);
-    const instFilters = `highpass=f=25,equalizer=f=1000:t=q:w=1.0:g=${(notchDepth * 0.4).toFixed(1)},equalizer=f=3200:t=q:w=2.0:g=${notchDepth}`;
+    let instFilters = `highpass=f=25,equalizer=f=1000:t=q:w=1.0:g=${(notchDepth * 0.4).toFixed(1)},equalizer=f=3200:t=q:w=2.0:g=${notchDepth}`;
+    if (instBlend < 100.0) {
+      const origWeight = (1.0 - instBlend / 100.0).toFixed(2);
+      const instWeight = (instBlend / 100.0).toFixed(2);
+      instFilters = `asplit[orig_inst][to_inst]; [to_inst]${instFilters}[filtered_inst]; [orig_inst]volume=${origWeight}[dry_i]; [filtered_inst]volume=${instWeight}[wet_i]; [dry_i][wet_i]amix=inputs=2:duration=first:dropout_transition=0:normalize=0`;
+    }
 
     const instCmd = ffmpeg(sourceAudioPath)
       .audioFilters(instFilters)
@@ -7364,7 +7406,7 @@ class MixingPipelineService {
         }
         if (overlapDuckFilter) {
           const duckCmd = ffmpeg(pylnTarget)
-            .audioFilters(`${overlapDuckFilter},alimiter=limit=${truePeak}dB:attack=1:release=40:level=true`)
+            .audioFilters(`${overlapDuckFilter},alimiter=limit=${truePeak}dB:attack=1:release=40:level=disabled`)
             .audioCodec('pcm_s16le')
             .audioChannels(2)
             .audioFrequency(48000)
@@ -7379,8 +7421,14 @@ class MixingPipelineService {
 
       let filter = '';
       if (mode === 'dynaudnorm') {
-        const preGain = Math.max(-12, Math.min(maxGainDb, trackTargetLufs - (measuredI !== -24 ? measuredI : rms)));
-        filter = `volume=${preGain.toFixed(1)}dB,dynaudnorm=f=180:g=15:p=0.92:m=${maxGainDb}:s=12`;
+        const preGain = Math.max(-12, Math.min(Math.min(maxGainDb, 6.0), trackTargetLufs - (measuredI !== -24 ? measuredI : rms)));
+        const safeFrameLen = Math.max(50, Math.min(1000, Math.round(Number(params.frameLenMs ?? 200))));
+        let safeGauss = Math.max(3, Math.min(61, Math.round(Number(params.gaussSize ?? 25))));
+        if (safeGauss % 2 === 0) safeGauss = Math.min(61, safeGauss + 1);
+        const safeCompress = Math.max(0.5, Math.min(30.0, Number(params.compress ?? 9.0)));
+        const safeDynMaxLinear = Math.pow(10, Math.max(0.5, Math.min(14.0, maxGainDb)) / 20.0);
+        const pauseAttenDb = Math.max(-36.0, Math.min(-3.0, Number(params.pauseAttenDb ?? -12.0)));
+        filter = `agate=threshold=-42dB:range=${pauseAttenDb.toFixed(1)}dB:attack=15:release=240:detection=rms,volume=${preGain.toFixed(1)}dB,dynaudnorm=f=${safeFrameLen}:g=${safeGauss}:p=0.92:m=${safeDynMaxLinear.toFixed(2)}:t=0.011:s=${safeCompress.toFixed(1)}:n=1:c=0:b=0`;
       } else {
         // Two-pass measured EBU R128 with intelligent pre-gain for weak mics
         filter = `loudnorm=I=${trackTargetLufs}:TP=${truePeak}:LRA=${lra}:measured_I=${measuredI}:measured_TP=${measuredTp}:measured_LRA=${measuredLra}:measured_thresh=${measuredThresh}:linear=true:dual_mono=${dualMono ? 'true' : 'false'}`;
@@ -7388,7 +7436,7 @@ class MixingPipelineService {
       if (overlapDuckFilter) {
         filter += `,${overlapDuckFilter}`;
       }
-      filter += `,alimiter=limit=${truePeak}dB:attack=1:release=40:level=true`;
+      filter += `,alimiter=limit=${truePeak}dB:attack=1:release=40:level=disabled`;
 
       const cmd = ffmpeg(track.path)
         .audioFilters(filter)
@@ -7468,7 +7516,7 @@ class MixingPipelineService {
 
       if (overlapDuckFilter) {
         const duckCmd = ffmpeg(pylnTarget)
-          .audioFilters(`${overlapDuckFilter},alimiter=limit=${truePeak}dB:attack=1:release=40:level=true`)
+          .audioFilters(`${overlapDuckFilter},alimiter=limit=${truePeak}dB:attack=1:release=40:level=disabled`)
           .audioCodec('pcm_s16le')
           .audioChannels(2)
           .audioFrequency(48000)
@@ -7500,9 +7548,11 @@ class MixingPipelineService {
       throw new Error('Нет входных файлов для модуля FFmpeg Loudnorm.');
     }
 
+    const maxGainDb = Math.max(0.0, Math.min(14.0, Number(params.maxGainDb ?? 10.0)));
     const timingMeta = await this.getTimingMetadata(workingDir);
+    const trackAnalysis = await this.ensureTracksAnalysis(inputFiles, workingDir, logFn);
 
-    logFn(`[FFmpeg Loudnorm] Нормализация громкости EBU R128 (target: ${targetLufs} LUFS, peak: ${truePeak} dBTP) для ${inputFiles.length} файлов...`);
+    logFn(`[FFmpeg Loudnorm] Нормализация громкости EBU R128 (target: ${targetLufs} LUFS, peak: ${truePeak} dBTP, maxGain: +${maxGainDb} dB) для ${inputFiles.length} файлов...`);
     const results = [];
 
     for (let i = 0; i < inputFiles.length; i++) {
@@ -7511,12 +7561,18 @@ class MixingPipelineService {
       const outName = this._resolveTrackOutName(file, inputFiles, i, prefix);
       const outPath = path.join(stepFolder, outName);
 
+      const stInfo = trackAnalysis[file.path] || trackAnalysis[file.name] || {};
+      const measuredI = typeof stInfo.integratedLufsDb === 'number' ? stInfo.integratedLufsDb : null;
+      const cappedTargetLufs = measuredI !== null && measuredI > -60
+        ? Math.min(targetLufs, measuredI + maxGainDb)
+        : targetLufs;
+
       const overlapDuckFilter = this._buildIntentionalOverlapDuckFilter(file, nick, timingMeta, logFn);
-      let filter = `loudnorm=I=${targetLufs}:TP=${truePeak}:LRA=${lra}:linear=true`;
+      let filter = `loudnorm=I=${cappedTargetLufs.toFixed(2)}:TP=${truePeak}:LRA=${lra}:linear=true`;
       if (overlapDuckFilter) {
         filter += `,${overlapDuckFilter}`;
       }
-      filter += `,alimiter=limit=${truePeak}dB:attack=1:release=40:level=true`;
+      filter += `,alimiter=limit=${truePeak}dB:attack=1:release=40:level=disabled`;
 
       const cmd = ffmpeg(file.path)
         .audioFilters(filter)
@@ -7546,11 +7602,11 @@ class MixingPipelineService {
     // f (frequency): float [0.0 - 1.0] relative to Nyquist (24000 Hz for 48kHz audio)
     const normF = Math.max(0.01, Math.min(0.99, rawFreq / 24000.0)).toFixed(4);
 
-    // i (intensity): float [0.0 - 1.0]. UI values range from 0 to 10
-    const normI = Math.max(0.0, Math.min(1.0, rawIntensity > 1.0 ? rawIntensity / 10.0 : rawIntensity)).toFixed(2);
+    // i (intensity): UI slider is strictly 0.0..10.0 -> normalize linearly to [0.0..1.0] without discontinuity at 1.0
+    const normI = Math.max(0.0, Math.min(1.0, rawIntensity / 10.0)).toFixed(2);
 
-    // m (max deessing): float [0.0 - 1.0], default 0.5
-    const maxDeess = Math.max(0.05, Math.min(1.0, rawMaxReduction > 1.0 ? rawMaxReduction / 100.0 : rawMaxReduction)).toFixed(2);
+    // m (max deessing): UI slider is 0.1..1.0 -> linear clamp to [0.05..1.0]
+    const maxDeess = Math.max(0.05, Math.min(1.0, rawMaxReduction)).toFixed(2);
 
     // s (output mode): 'o' (output processed audio), 'i' (input), 'e' (ess)
     const outputMode = 'o';
@@ -7620,7 +7676,7 @@ class MixingPipelineService {
       const compRatio = Math.max(2, Math.min(20, Math.round(Math.abs(depthDb) / 3)));
       const coreFilter = `highpass=f=45:p=2,highpass=f=45:p=2,equalizer=f=${freqLimit}:t=q:w=1.5:g=${depthDb.toFixed(1)},acompressor=threshold=${thresholdDb}dB:ratio=${compRatio}:attack=2:release=${recoveryMs}:knee=3dB,alimiter=limit=-0.5dB`;
       const filter = wetDry < 0.999
-        ? `asplit[orig][tofilt];[tofilt]${coreFilter}[filt];[orig]volume=${(1.0 - wetDry).toFixed(2)}[dry];[filt]volume=${wetDry.toFixed(2)}[wet];[dry][wet]amix=inputs=2:duration=first:dropout_transition=0`
+        ? `asplit[orig][tofilt];[tofilt]${coreFilter}[filt];[orig]volume=${(1.0 - wetDry).toFixed(2)}[dry];[filt]volume=${wetDry.toFixed(2)}[wet];[dry][wet]amix=inputs=2:duration=first:dropout_transition=0:normalize=0`
         : coreFilter;
 
       const cmd = ffmpeg(track.path)
@@ -7678,7 +7734,7 @@ class MixingPipelineService {
 
       const coreFilter = `equalizer=f=200:t=q:w=1.2:g=${bodyGain},aexciter=level_in=1:level_out=1:amount=${exciterAmount}:drive=${drive}:freq=3800,alimiter=limit=-0.5dB`;
       const filter = mixRatio < 0.999
-        ? `asplit[orig][tofilt];[tofilt]${coreFilter}[filt];[orig]volume=${(1.0 - mixRatio).toFixed(2)}[dry];[filt]volume=${mixRatio.toFixed(2)}[wet];[dry][wet]amix=inputs=2:duration=first:dropout_transition=0`
+        ? `asplit[orig][tofilt];[tofilt]${coreFilter}[filt];[orig]volume=${(1.0 - mixRatio).toFixed(2)}[dry];[filt]volume=${mixRatio.toFixed(2)}[wet];[dry][wet]amix=inputs=2:duration=first:dropout_transition=0:normalize=0`
         : coreFilter;
 
       const cmd = ffmpeg(track.path)
@@ -7735,7 +7791,7 @@ class MixingPipelineService {
       const clarityBoost = ((clarity / 100.0) * 2.5).toFixed(1);
       const coreFilter = `afftdn=nf=-30:nr=${noiseRed}:nt=w,agate=threshold=-44dB:range=-14dB:attack=8:release=${Math.round(decayTimeEstMs * 0.45)},equalizer=f=480:t=q:w=1.5:g=${boxCut},equalizer=f=3200:t=q:w=1.3:g=${clarityBoost},alimiter=limit=-0.5dB`;
       const filter = mixRatio < 0.999
-        ? `asplit[orig][tofilt];[tofilt]${coreFilter}[filt];[orig]volume=${(1.0 - mixRatio).toFixed(2)}[dry];[filt]volume=${mixRatio.toFixed(2)}[wet];[dry][wet]amix=inputs=2:duration=first:dropout_transition=0`
+        ? `asplit[orig][tofilt];[tofilt]${coreFilter}[filt];[orig]volume=${(1.0 - mixRatio).toFixed(2)}[dry];[filt]volume=${mixRatio.toFixed(2)}[wet];[dry][wet]amix=inputs=2:duration=first:dropout_transition=0:normalize=0`
         : coreFilter;
 
       const cmd = ffmpeg(track.path)
@@ -7796,9 +7852,9 @@ class MixingPipelineService {
 
       logFn(`[${i+1}/${inputFiles.length}] Headroom Recovery для «${nick}» (Текущий пик: ${currentPeak} dB, Подъем: +${totalGain} dB)...`);
 
-      const coreFilter = `volume=${totalGain}dB,alimiter=limit=${targetPeakDb}dB:attack=${lookaheadMs}:release=50:level=true`;
+      const coreFilter = `volume=${totalGain}dB,alimiter=limit=${targetPeakDb}dB:attack=${lookaheadMs}:release=50:level=disabled`;
       const filter = mixRatio < 0.999
-        ? `asplit[orig][tofilt];[tofilt]${coreFilter}[filt];[orig]volume=${(1.0 - mixRatio).toFixed(2)}[dry];[filt]volume=${mixRatio.toFixed(2)}[wet];[dry][wet]amix=inputs=2:duration=first:dropout_transition=0`
+        ? `asplit[orig][tofilt];[tofilt]${coreFilter}[filt];[orig]volume=${(1.0 - mixRatio).toFixed(2)}[dry];[filt]volume=${mixRatio.toFixed(2)}[wet];[dry][wet]amix=inputs=2:duration=first:dropout_transition=0:normalize=0`
         : coreFilter;
 
       const cmd = ffmpeg(track.path)
@@ -7860,9 +7916,14 @@ class MixingPipelineService {
 
       logFn(`[${i+1}/${inputFiles.length}] Speech Leveler для «${nick}» (RMS: ${currentRms} dB -> пред-усиление: ${gainDelta >= 0 ? '+' : ''}${gainDelta.toFixed(1)} dB, окно: ${levelingSpeedMs} ms)...`);
 
-      const coreFilter = `agate=threshold=${silenceGateDb}dB:range=-24dB:attack=10:release=180,volume=${gainDelta.toFixed(1)}dB,dynaudnorm=f=${Math.round(levelingSpeedMs)}:g=15:p=0.92:m=${maxBoostDb}:s=12,alimiter=limit=${peakCeilingDb}dB:attack=1:release=45:level=true`;
+      let safeGauss = Math.max(3, Math.min(61, Math.round(Number(params.gaussSize ?? 25))));
+      if (safeGauss % 2 === 0) safeGauss = Math.min(61, safeGauss + 1);
+      const safeCompress = Math.max(0.5, Math.min(30.0, Number(params.compress ?? 9.0)));
+      const safeDynMaxLinear = Math.pow(10, Math.max(0.5, Math.min(14.0, maxBoostDb)) / 20.0);
+      const pauseAttenDb = Math.max(-36.0, Math.min(-3.0, Number(params.pauseAttenDb ?? -12.0)));
+      const coreFilter = `agate=threshold=${silenceGateDb}dB:range=${pauseAttenDb.toFixed(1)}dB:attack=10:release=180:detection=rms,volume=${gainDelta.toFixed(1)}dB,dynaudnorm=f=${Math.round(levelingSpeedMs)}:g=${safeGauss}:p=0.92:m=${safeDynMaxLinear.toFixed(2)}:t=0.011:s=${safeCompress.toFixed(1)}:n=1:c=0:b=0,alimiter=limit=${peakCeilingDb}dB:attack=1:release=45:level=disabled`;
       const filter = mixRatio < 0.999
-        ? `asplit[orig][tofilt];[tofilt]${coreFilter}[filt];[orig]volume=${(1.0 - mixRatio).toFixed(2)}[dry];[filt]volume=${mixRatio.toFixed(2)}[wet];[dry][wet]amix=inputs=2:duration=first:dropout_transition=0`
+        ? `asplit[orig][tofilt];[tofilt]${coreFilter}[filt];[orig]volume=${(1.0 - mixRatio).toFixed(2)}[dry];[filt]volume=${mixRatio.toFixed(2)}[wet];[dry][wet]amix=inputs=2:duration=first:dropout_transition=0:normalize=0`
         : coreFilter;
 
       const cmd = ffmpeg(track.path)
@@ -8048,7 +8109,7 @@ class MixingPipelineService {
       if (reverbWet > 0.01) {
         filterParts.push(`aecho=0.8:0.6:40|70:${(reverbWet * 3).toFixed(2)}|${(reverbWet * 2).toFixed(2)}`);
       }
-      filterParts.push(`alimiter=limit=${limiterThresh}dB:attack=1:release=40:level=true`);
+      filterParts.push(`alimiter=limit=${limiterThresh}dB:attack=1:release=40:level=disabled`);
 
       const cmd = ffmpeg(track.path)
         .audioFilters(filterParts.join(','))
@@ -8162,7 +8223,7 @@ class MixingPipelineService {
       }
       if (deess > 0.05) {
         const normF = (6500 / 24000.0).toFixed(4);
-        const normI = (deess > 1.0 ? deess / 10.0 : deess).toFixed(2);
+        const normI = Math.max(0.0, Math.min(1.0, deess)).toFixed(2);
         filterParts.push(`deesser=f=${normF}:i=${normI}:m=0.5:s=o`);
       }
       if (slew > 0.05) {
@@ -8247,7 +8308,7 @@ class MixingPipelineService {
         logFn(`  • Дорожка «${tr.dubberNick || tr.name}» (RMS ${rms} dB, громкость роли ${roleVolPct}%) -> пред-баланс шины: ${totalGain >= 0 ? '+' : ''}${totalGain.toFixed(1)} dB`, 'debug');
       }
       filterParts.push(`${mixInputs.join('')}amix=inputs=${n}:dropout_transition=0:normalize=0[mixed]`);
-      filterParts.push(`[mixed]acompressor=threshold=${thresholdDb}dB:ratio=${ratio}:attack=${attackMs}:release=${releaseMs}:knee=${kneeDb}dB:makeup=${makeupDb}dB,alimiter=limit=${peakLimitDb}dB:attack=2:release=40:level=true[out]`);
+      filterParts.push(`[mixed]acompressor=threshold=${thresholdDb}dB:ratio=${ratio}:attack=${attackMs}:release=${releaseMs}:knee=${kneeDb}dB:makeup=${makeupDb}dB,alimiter=limit=${peakLimitDb}dB:attack=2:release=40:level=disabled[out]`);
       filter = filterParts.join(';');
 
       command.complexFilter(filter, ['out']);
@@ -8255,7 +8316,7 @@ class MixingPipelineService {
       const roleVolPct = this._resolveTrackVolumePercent(inputFiles[0], timingMeta);
       const userVolGainDb = roleVolPct !== 100 ? (20 * Math.log10(Math.max(10, roleVolPct) / 100)) : 0;
       const volFilter = userVolGainDb !== 0 ? `volume=${userVolGainDb.toFixed(1)}dB,` : '';
-      filter = `${volFilter}acompressor=threshold=${thresholdDb}dB:ratio=${ratio}:attack=${attackMs}:release=${releaseMs}:knee=${kneeDb}dB:makeup=${makeupDb}dB,alimiter=limit=${peakLimitDb}dB:attack=2:release=40:level=true`;
+      filter = `${volFilter}acompressor=threshold=${thresholdDb}dB:ratio=${ratio}:attack=${attackMs}:release=${releaseMs}:knee=${kneeDb}dB:makeup=${makeupDb}dB,alimiter=limit=${peakLimitDb}dB:attack=2:release=40:level=disabled`;
       command.audioFilters(filter);
     }
 

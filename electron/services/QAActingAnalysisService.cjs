@@ -12,6 +12,7 @@ const AudioNeuralService = require('./AudioNeuralService.cjs');
 const { getFfmpegPath } = require('./ffmpegService.cjs');
 const { trackProcess } = require('../lib/ProcessTracker.cjs');
 const { consolidateAudioTracksToMergedWav } = require('../lib/qaAudioConsolidator.cjs');
+const { resolveOriginalStems, writeOriginalStemsMeta } = require('../lib/originalStemsHelper.cjs');
 
 const SETTINGS_FILE = 'qa_detection_settings.json';
 const STRESS_DICT_FILE = 'qa_stress_dictionary.json';
@@ -433,13 +434,20 @@ class QAActingAnalysisService {
     ].filter(Boolean);
 
     const cachedVocals = AudioAnalysisService.findOriginalVocalsTrack(candidateDirs, null, null, {});
+    const resolvedCached = resolveOriginalStems({
+      episode: ep,
+      projectsData: project ? [project] : null,
+      epDir,
+      extraDirs: candidateDirs,
+    });
     if (cachedVocals && fs.existsSync(cachedVocals)) {
       if (onProgress) {
         onProgress({ stage: 'stems', percent: 100, message: `Найден кешированный вокальный стем оригинала: ${path.basename(cachedVocals)}` });
       }
       return {
         vocalsPath: cachedVocals,
-        stemsDir,
+        instrumentalPath: resolvedCached.instrumentalPath || null,
+        stemsDir: resolvedCached.stemsDir || stemsDir,
         project,
         episode: ep,
         tempDir: null,
@@ -611,14 +619,14 @@ class QAActingAnalysisService {
     let foundVocals = null;
     let foundInst = null;
     if (Array.isArray(neuralRes)) {
-      foundVocals = neuralRes.find((s) => s.type === 'vocals' || (!/no_vocal|instrumental|other/i.test(s.path || '') && /vocal/i.test(s.path || '')))?.path;
-      foundInst = neuralRes.find((s) => s.type === 'instrumental' || /instrumental|no_vocal|other/i.test(s.path || ''))?.path;
+      foundVocals = neuralRes.find((s) => s.type === 'vocals' || (!/no_vocal|instrumental|accompaniment|other/i.test(s.path || '') && /vocal/i.test(s.path || '')))?.path;
+      foundInst = neuralRes.find((s) => s.type === 'instrumental' || /instrumental|no_vocal|accompaniment|other/i.test(s.path || ''))?.path;
     }
     if (!foundVocals || !foundInst) {
       const files = fs.readdirSync(tempOut);
       for (const f of files) {
         const full = path.join(tempOut, f);
-        if (/instrumental|no_vocal|other/i.test(f)) {
+        if (/instrumental|no_vocal|accompaniment|other/i.test(f)) {
           if (!foundInst) foundInst = full;
         } else if (/vocal/i.test(f)) {
           if (!foundVocals) foundVocals = full;
@@ -634,8 +642,20 @@ class QAActingAnalysisService {
     }
     await fsPromises.rm(tempOut, { recursive: true, force: true }).catch(() => {});
 
+    const hasVocals = fs.existsSync(vocalsPath);
+    const hasInstrumental = fs.existsSync(instrumentalPath);
+    if (stemsDir && (hasVocals || hasInstrumental)) {
+      await writeOriginalStemsMeta(targetStemsDir, {
+        modelId,
+        source: 'qa',
+        hasVocals,
+        hasInstrumental,
+      });
+    }
+
     return {
-      vocalsPath: fs.existsSync(vocalsPath) ? vocalsPath : null,
+      vocalsPath: hasVocals ? vocalsPath : null,
+      instrumentalPath: hasInstrumental ? instrumentalPath : null,
       stemsDir: targetStemsDir,
       project,
       episode: ep,

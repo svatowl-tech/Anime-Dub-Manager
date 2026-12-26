@@ -141,8 +141,13 @@ export function useDashboardTorrentAndAnime365(params: {
     try {
       const updated = await ipcSafe.invoke('anime365-update-project-data', { projectId: selectedProject.id });
       if (updated) {
-        onRefresh();
-        toast.success('Данные проекта (синопсис, постер, серии) успешно подтянуты и обновлены из Anime365!');
+        await onRefresh();
+        const origChanged = updated.originalTitle && updated.originalTitle !== selectedProject.originalTitle;
+        toast.success(
+          origChanged
+            ? `Данные проекта обновлены! Оригинальное название: «${updated.originalTitle}».`
+            : 'Данные проекта (оригинальное название, синопсис, постер, серии) успешно обновлены!'
+        );
       }
     } catch (err: any) {
       console.error('[UpdateProjectData] Error:', err);
@@ -300,8 +305,14 @@ export function useDashboardTorrentAndAnime365(params: {
 
   const openTorrentDownloadModal = async () => {
     if (!currentEpisode) return;
-    const animeTitle = selectedProject?.originalTitle || selectedProject?.title || '';
-    const initialQuery = `${animeTitle} ${currentEpisode.number ? (currentEpisode.number < 10 ? '0' + currentEpisode.number : currentEpisode.number) : ''}`.trim();
+    const hasCyr = (s?: string) => /[\u0400-\u04FF]/.test(s || '');
+    const rawOriginal = (selectedProject?.originalTitle || '').trim();
+    const hasValidOriginal = Boolean(rawOriginal) && !hasCyr(rawOriginal);
+    const epSuffix = currentEpisode.number
+      ? (currentEpisode.number < 10 ? '0' + currentEpisode.number : String(currentEpisode.number))
+      : '';
+    const baseAnimeTitle = hasValidOriginal ? rawOriginal : (selectedProject?.title || '').trim();
+    const initialQuery = [baseAnimeTitle, epSuffix].filter(Boolean).join(' ');
     setTorrentQuery(initialQuery);
     setTorrentCategory('anime');
     setTorrentSubCategory('raw');
@@ -309,14 +320,31 @@ export function useDashboardTorrentAndAnime365(params: {
     setDownloadStep('search');
     setIsTorrentModalOpen(true);
 
-    // Dynamic Anime 365 RAW loader inside the modal!
+    // Dynamic Anime 365 RAW loader & automatic original/English title resolution
     setAnime365Translations([]);
     if (selectedProject) {
+      let animeTitleForSearch = baseAnimeTitle;
+      if (!hasValidOriginal) {
+        try {
+          const resolved = await ipcSafe.invoke('resolve-original-title', { projectId: selectedProject.id });
+          if (resolved?.originalTitle && !hasCyr(resolved.originalTitle)) {
+            animeTitleForSearch = resolved.originalTitle.trim();
+            const resolvedQuery = [animeTitleForSearch, epSuffix].filter(Boolean).join(' ');
+            setTorrentQuery((prev) => (prev === initialQuery ? resolvedQuery : prev));
+            if (resolved.updated) {
+              void onRefresh();
+            }
+          }
+        } catch (err) {
+          console.warn('Could not resolve original title for torrent search:', err);
+        }
+      }
+
       setIsLoadingAnime365(true);
       try {
         let anime365Id = selectedProject.anime365Id;
-        if (!anime365Id) {
-          const match = await ipcSafe.invoke('anime365-search-series', { query: animeTitle });
+        if (!anime365Id && animeTitleForSearch) {
+          const match = await ipcSafe.invoke('anime365-search-series', { query: animeTitleForSearch });
           if (match && match.length > 0) {
             anime365Id = match[0].id;
           }
@@ -530,7 +558,10 @@ export function useDashboardTorrentAndAnime365(params: {
       const results = await ipcSafe.invoke('search-nyaa-torrents', {
         query: finalQuery,
         category: torrentCategory,
-        subCategory: torrentSubCategory || undefined
+        subCategory: torrentSubCategory || undefined,
+        originalTitle: selectedProject?.originalTitle || undefined,
+        projectId: selectedProject?.id || undefined,
+        releaseGroup: torrentReleaseGroup || undefined
       });
       if (results && Array.isArray(results)) {
         setTorrentResults(results);

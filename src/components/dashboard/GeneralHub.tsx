@@ -13,7 +13,7 @@ import {
   checkServicesStatusCached
 } from '../../services/animeService';
 import { toast } from 'sonner';
-import { formatDeadline, formatFullDeadline } from '../../lib/templates';
+import { formatDeadline, formatFullDeadline, buildReminderMessage } from '../../lib/templates';
 import { safeCopyToClipboard } from '../../lib/clipboard';
 import ProjectDeadlineModal from './ProjectDeadlineModal';
 import EpisodeDeadlineModal from './EpisodeDeadlineModal';
@@ -241,36 +241,12 @@ export default function GeneralHub({
   const triggerReminder = (p: Project, ep: Episode, e: React.MouseEvent) => {
     e.stopPropagation();
     try {
-      const assignments = ep.assignments || [];
-      const pendingDubbers = assignments
-        .filter(a => a.status === 'PENDING' || a.status === 'FIXES_NEEDED' || a.status === 'REJECTED')
-        .map(a => {
-          const dubberId = a.substituteId || a.dubberId;
-          const part = participants.find(part => part.id === dubberId);
-          const name = part ? (part.telegram ? `@${part.telegram}` : part.nickname) : a.characterName;
-          const stateLabel = a.status === 'FIXES_NEEDED' ? '⚠️ (нужны правки)' : '🎙️ (ожидает озвучки)';
-          return `• ${name} — роль ${a.characterName} ${stateLabel}`;
-        });
-
-      const deadlineStr = formatFullDeadline(ep.deadline, ep.fixesDeadline);
-      
-      let msg = `⏰ **Напоминание о сдаче серии!**\n`;
-      msg += `🎬 Проект: **${p.emoji || '❤️'} ${p.title}**\n`;
-      msg += `👾 Серия **#${ep.number}**\n`;
-      msg += `📅 Дедлайн сдачи: **${deadlineStr}**\n`;
-      msg += `📊 Текущий этап: **${STATUS_LABELS[ep.status] || ep.status}**\n\n`;
-      
-      if (pendingDubbers.length > 0) {
-        msg += `Ребята, очень ждем ваши озвучки / правки:\n${pendingDubbers.join('\n')}\n\nСдаем по возможности скорее! 🙏`;
-      } else if (ep.status === 'SOUND_ENGINEERING') {
-        const se = participants.find(part => part.id === p.soundEngineerId);
-        const seMention = se ? (se.telegram ? `@${se.telegram}` : se.nickname) : 'звукорежиссер';
-        msg += `🔊 Серия уже на этапе звукорежиссуры у **${seMention}**. Готовимся к релизу! 🚀`;
-      } else {
-        msg += `🎉 Все роли успешно сданы и проверены! Серия готовится к финализации.`;
-      }
-
-      setReminderText(msg);
+      const { text } = buildReminderMessage(ep, participants, {
+        project: p,
+        useMarkdown: true,
+        includeRoles: true,
+      });
+      setReminderText(text);
       setReminderProject(p);
       setReminderEpisode(ep);
       setCopied(false);

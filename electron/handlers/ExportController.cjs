@@ -8,6 +8,7 @@ const AutoTimingService = require('../services/AutoTimingService.cjs');
 const AudioAnalysisService = require('../services/AudioAnalysisService.cjs');
 const { sanitizePath, sanitizeProjectTitle } = require('../lib/pathSanitizer.cjs');
 const { TIMING_RULES } = require('../lib/TimingRulesConfig.cjs');
+const { resolveOriginalStems, exportOriginalStemsToDir, writeOriginalStemsMeta } = require('../lib/originalStemsHelper.cjs');
 
 function registerExportHandlers(getData, mainWindow, saveData = null) {
   const getWin = () => (typeof mainWindow === 'function' ? mainWindow() : mainWindow);
@@ -495,12 +496,11 @@ function registerExportHandlers(getData, mainWindow, saveData = null) {
           }
         }
 
-        const audioUploads = allEpisodeUploads.filter(u =>
-          (u.type === 'DUBBER_FILE' || u.type === 'FIXES') &&
-          u.path &&
-          fsSyncLocal.existsSync(u.path) &&
-          !u.path.toLowerCase().includes('slice')
-        );
+        const audioUploads = allEpisodeUploads.filter(u => {
+          if ((u.type !== 'DUBBER_FILE' && u.type !== 'FIXES') || !u.path || !fsSyncLocal.existsSync(u.path)) return false;
+          const bnLower = path.basename(u.path).toLowerCase();
+          return !(bnLower.startsWith('temp_') || bnLower.startsWith('whisper_slice') || bnLower.startsWith('slice_') || bnLower.includes('_slice_'));
+        });
 
         const matchedUploads = audioUploads.filter(u => {
           const uDubberId = u.uploadedById || u.participantId || u.dubberId;
@@ -524,25 +524,30 @@ function registerExportHandlers(getData, mainWindow, saveData = null) {
 
       const isFixTr = (t) => {
         if (!t) return false;
+        // 1. Explicit slot/type metadata from QA ALWAYS wins
         if (t.role === 'fix' || t.isFix === true || t.type === 'FIXES') return true;
-        if (t.id && (String(t.id).startsWith('fix_') || String(t.id).endsWith('_fix') || String(t.id).includes('_fix_'))) return true;
-        if (/(?:_fix|фикс|\[fix\]|\[фикс\]|\(фикс)/i.test(String(t.participant || ''))) return true;
-        if (t.role === 'dubber') return false;
-        return /(?:_fix|фикс|\[fix\]|\[фикс\])/i.test(t.filePath || '');
+        if (t.role === 'dubber' || t.type === 'DUBBER_FILE' || t.isFix === false) return false;
+        // 2. Fallback heuristics ONLY for untyped tracks
+        const tid = String(t.id || '');
+        if (tid.startsWith('fix_') || tid.endsWith('_fix') || /_fix_\d+$/i.test(tid)) return true;
+        if (/(?:\[fix\]|\[фикс\]|\(фикс(?:\s*\d+)?\))/i.test(String(t.participant || ''))) return true;
+        const base = t.filePath ? path.basename(String(t.filePath)) : '';
+        return /(?:^|[_[\s-])(?:fix|фикс)\d*(?:[_\]\s.-]|$)/i.test(base);
       };
 
       const actorTracksMap = new Map();
       for (const tr of tracks) {
         const rawNick = tr.dubberName || tr.participant || 'Даббер';
         const cleanNick = getCleanNick(rawNick);
-        if (!actorTracksMap.has(cleanNick)) {
-          actorTracksMap.set(cleanNick, {
+        const actorKey = tr.dubberId ? `id:${String(tr.dubberId)}` : cleanNick;
+        if (!actorTracksMap.has(actorKey)) {
+          actorTracksMap.set(actorKey, {
             nick: cleanNick,
             characterName: tr.characterName || tr.character || 'Персонаж',
             tracks: []
           });
         }
-        actorTracksMap.get(cleanNick).tracks.push(tr);
+        actorTracksMap.get(actorKey).tracks.push(tr);
       }
 
       const clipsMap = audioClips || {};
@@ -796,20 +801,30 @@ function registerExportHandlers(getData, mainWindow, saveData = null) {
         }
       } catch (_) {}
 
-      // 4. Copy separated original stems if available
-      if (originalStems && originalStems.hasStems) {
-        if (originalStems.vocalsPath && require('fs').existsSync(originalStems.vocalsPath)) {
-          await fs.copyFile(
-            originalStems.vocalsPath,
-            path.join(exportDir, `${baseVideoName}_[Оригинал_Голоса].wav`)
-          ).catch(() => {});
+      // 4. Automatically resolve & export separated original stems (from Timing state OR QA cache on disk)
+      try {
+        const resolvedStems = resolveOriginalStems({
+          episode,
+          projectsData,
+          config,
+          baseDir,
+          explicitStems: originalStems || null,
+        });
+        if (resolvedStems.hasStems) {
+          const exportedStems = await exportOriginalStemsToDir({
+            vocalsPath: resolvedStems.vocalsPath,
+            instrumentalPath: resolvedStems.instrumentalPath,
+            targetDir: exportDir,
+            baseVideoName,
+            format: skipConversion ? 'wav' : 'flac',
+            logFn: (msg, level = 'warn') => log[level === 'warn' ? 'warn' : 'info'](`[ExportController] ${msg}`),
+          });
+          if (exportedStems.length > 0) {
+            log.info(`[ExportController] Стемы оригинала автоматически экспортированы звукорежиссёру: ${exportedStems.map(s => s.name).join(', ')}`);
+          }
         }
-        if (originalStems.instrumentalPath && require('fs').existsSync(originalStems.instrumentalPath)) {
-          await fs.copyFile(
-            originalStems.instrumentalPath,
-            path.join(exportDir, `${baseVideoName}_[Оригинал_Фон_M&E].wav`)
-          ).catch(() => {});
-        }
+      } catch (stemErr) {
+        log.warn('[ExportController] Error exporting separated original stems from Timing:', stemErr.message);
       }
 
       onProgress({ percent: 100 });
@@ -1037,34 +1052,27 @@ function registerExportHandlers(getData, mainWindow, saveData = null) {
       }
     }
 
-    // 1B. Copy separated original stems (Vocals & M&E) to exportDir & rawDir
-    let vocalsStemSrc = originalStems?.vocalsPath;
-    let instStemSrc = originalStems?.instrumentalPath;
-    if (!vocalsStemSrc || !instStemSrc) {
-      const timingStemsDir = path.join(epDir, 'Тайминг', 'stems');
-      const candV = path.join(timingStemsDir, 'original_vocals.wav');
-      const candI = path.join(timingStemsDir, 'original_instrumental.wav');
-      if (!vocalsStemSrc && require('fs').existsSync(candV)) vocalsStemSrc = candV;
-      if (!instStemSrc && require('fs').existsSync(candI)) instStemSrc = candI;
-    }
-
-    if (vocalsStemSrc && require('fs').existsSync(vocalsStemSrc)) {
+    // 1B. Automatically resolve & copy separated original stems (Vocals & M&E) to exportDir & rawDir
+    const resolvedMixingStems = resolveOriginalStems({
+      episode,
+      projectsData,
+      config,
+      baseDir,
+      epDir,
+      workingDir: exportDir,
+      explicitStems: originalStems || null,
+    });
+    if (resolvedMixingStems.hasStems) {
       try {
-        await fs.copyFile(vocalsStemSrc, path.join(rawDir, 'original_vocals.wav'));
-        await fs.copyFile(vocalsStemSrc, path.join(exportDir, 'original_vocals.wav'));
-        log.info(`[ExportController] Стемы оригинала: вокал скопирован в сведение -> ${path.join(exportDir, 'original_vocals.wav')}`);
+        await exportOriginalStemsToDir({
+          vocalsPath: resolvedMixingStems.vocalsPath,
+          instrumentalPath: resolvedMixingStems.instrumentalPath,
+          targetDir: exportDir,
+          forMixing: true,
+        });
+        log.info(`[ExportController] Стемы оригинала скопированы в сведение (vocals=${Boolean(resolvedMixingStems.vocalsPath)}, inst=${Boolean(resolvedMixingStems.instrumentalPath)})`);
       } catch (e) {
-        log.warn('[ExportController] Error copying original_vocals.wav to mixing:', e.message);
-      }
-    }
-
-    if (instStemSrc && require('fs').existsSync(instStemSrc)) {
-      try {
-        await fs.copyFile(instStemSrc, path.join(rawDir, 'original_instrumental.wav'));
-        await fs.copyFile(instStemSrc, path.join(exportDir, 'original_instrumental.wav'));
-        log.info(`[ExportController] Стемы оригинала: фонограмма M&E скопирована в сведение -> ${path.join(exportDir, 'original_instrumental.wav')}`);
-      } catch (e) {
-        log.warn('[ExportController] Error copying original_instrumental.wav to mixing:', e.message);
+        log.warn('[ExportController] Error copying original stems to mixing:', e.message);
       }
     }
 
@@ -1165,12 +1173,11 @@ function registerExportHandlers(getData, mainWindow, saveData = null) {
         }
       }
 
-      const audioUploads = allEpisodeUploads.filter(u =>
-        (u.type === 'DUBBER_FILE' || u.type === 'FIXES') &&
-        u.path &&
-        fsSyncLocal.existsSync(u.path) &&
-        !u.path.toLowerCase().includes('slice')
-      );
+      const audioUploads = allEpisodeUploads.filter(u => {
+        if ((u.type !== 'DUBBER_FILE' && u.type !== 'FIXES') || !u.path || !fsSyncLocal.existsSync(u.path)) return false;
+        const bnLower = path.basename(u.path).toLowerCase();
+        return !(bnLower.startsWith('temp_') || bnLower.startsWith('whisper_slice') || bnLower.startsWith('slice_') || bnLower.includes('_slice_'));
+      });
 
       const matchedUploads = audioUploads.filter(u => {
         const uDubberId = u.uploadedById || u.participantId || u.dubberId;
@@ -1192,19 +1199,20 @@ function registerExportHandlers(getData, mainWindow, saveData = null) {
       return (pool[idx] || pool[pool.length - 1]).path;
     };
 
-    // Group all tracks by unique actor
+    // Group all tracks by unique actor (prefer stable dubberId)
     const actorTracksMap = new Map();
     for (const tr of trackList) {
       const rawNick = tr.dubberName || tr.participant || 'Даббер';
       const cleanNick = getCleanNick(rawNick);
-      if (!actorTracksMap.has(cleanNick)) {
-        actorTracksMap.set(cleanNick, {
+      const actorKey = tr.dubberId ? `id:${String(tr.dubberId)}` : cleanNick;
+      if (!actorTracksMap.has(actorKey)) {
+        actorTracksMap.set(actorKey, {
           nick: cleanNick,
           characterName: tr.characterName || tr.character || 'Персонаж',
           tracks: []
         });
       }
-      actorTracksMap.get(cleanNick).tracks.push(tr);
+      actorTracksMap.get(actorKey).tracks.push(tr);
     }
 
     const actorEntries = Array.from(actorTracksMap.values());
@@ -1217,11 +1225,15 @@ function registerExportHandlers(getData, mainWindow, saveData = null) {
       // 3. Две дорожки + фиксы (3 суммарно) -> фиксы встраиваются в ту дорожку, где эта фраза, и дальше идут 2 дорожки.
       const isFixTr = (t) => {
         if (!t) return false;
+        // 1. Explicit slot/type metadata from QA ALWAYS wins
         if (t.role === 'fix' || t.isFix === true || t.type === 'FIXES') return true;
-        if (t.id && (t.id.startsWith('fix_') || t.id.endsWith('_fix') || t.id.includes('_fix_'))) return true;
-        if (/(?:_fix|фикс|\[fix\]|\[фикс\]|\(фикс)/i.test(String(t.participant || ''))) return true;
-        if (t.role === 'dubber') return false;
-        return /(?:_fix|фикс|\[fix\]|\[фикс\])/i.test(t.filePath || '');
+        if (t.role === 'dubber' || t.type === 'DUBBER_FILE' || t.isFix === false) return false;
+        // 2. Fallback heuristics ONLY for untyped tracks
+        const tid = String(t.id || '');
+        if (tid.startsWith('fix_') || tid.endsWith('_fix') || /_fix_\d+$/i.test(tid)) return true;
+        if (/(?:\[fix\]|\[фикс\]|\(фикс(?:\s*\d+)?\))/i.test(String(t.participant || ''))) return true;
+        const base = t.filePath ? path.basename(String(t.filePath)) : '';
+        return /(?:^|[_[\s-])(?:fix|фикс)\d*(?:[_\]\s.-]|$)/i.test(base);
       };
       const mainTrs = actorTrs.filter(t => !isFixTr(t));
       const fixTrs = actorTrs.filter(t => isFixTr(t));
@@ -1564,8 +1576,17 @@ function registerExportHandlers(getData, mainWindow, saveData = null) {
   };
 
   ipcMain.handle('timing-load-state', wrapIpcHandler(async (event, { episode } = {}) => {
-    if (!episode) return { success: true, exists: false, state: null };
-    const { timingDir } = await resolveEpisodeTimingDir(episode);
+    if (!episode) return { success: true, exists: false, state: null, discoveredStems: null };
+    const { epDir, timingDir } = await resolveEpisodeTimingDir(episode);
+    const config = await getData('config.json').catch(() => ({}));
+    const projectsData = await getData('projects.json').catch(() => []);
+    const discoveredStems = resolveOriginalStems({
+      episode,
+      projectsData,
+      config,
+      baseDir: (config && config.baseDir) ? config.baseDir : app.getPath('userData'),
+      epDir,
+    });
     const stateFilePath = path.join(timingDir, 'timing_state.json');
     if (require('fs').existsSync(stateFilePath)) {
       try {
@@ -1578,7 +1599,8 @@ function registerExportHandlers(getData, mainWindow, saveData = null) {
             exists: true,
             timingDir,
             filePath: stateFilePath,
-            state: parsed
+            state: parsed,
+            discoveredStems,
           };
         }
       } catch (err) {
@@ -1590,7 +1612,51 @@ function registerExportHandlers(getData, mainWindow, saveData = null) {
       exists: false,
       timingDir,
       filePath: stateFilePath,
-      state: null
+      state: null,
+      discoveredStems,
+    };
+  }));
+
+  ipcMain.handle('timing-discover-original-stems', wrapIpcHandler(async (event, { episode, withPeaks = true } = {}) => {
+    if (!episode) return { success: true, hasStems: false, vocalsPath: null, instrumentalPath: null, modelId: null, vocalsPeaks: [], instrumentalPeaks: [] };
+    const { epDir } = await resolveEpisodeTimingDir(episode);
+    const config = await getData('config.json').catch(() => ({}));
+    const projectsData = await getData('projects.json').catch(() => []);
+    const discovered = resolveOriginalStems({
+      episode,
+      projectsData,
+      config,
+      baseDir: (config && config.baseDir) ? config.baseDir : app.getPath('userData'),
+      epDir,
+    });
+
+    let vocalsPeaks = [];
+    let instrumentalPeaks = [];
+    if (withPeaks && discovered.hasStems) {
+      const { extractAudioPeaks } = require('../services/ffmpegService.cjs');
+      if (discovered.vocalsPath) {
+        try {
+          const vRes = await extractAudioPeaks(discovered.vocalsPath, 25);
+          vocalsPeaks = Array.isArray(vRes) ? vRes : (vRes?.peaks || []);
+        } catch {}
+      }
+      if (discovered.instrumentalPath) {
+        try {
+          const iRes = await extractAudioPeaks(discovered.instrumentalPath, 25);
+          instrumentalPeaks = Array.isArray(iRes) ? iRes : (iRes?.peaks || []);
+        } catch {}
+      }
+    }
+
+    return {
+      success: true,
+      hasStems: discovered.hasStems,
+      vocalsPath: discovered.vocalsPath,
+      instrumentalPath: discovered.instrumentalPath,
+      modelId: discovered.modelId,
+      source: discovered.source,
+      vocalsPeaks,
+      instrumentalPeaks,
     };
   }));
 
@@ -1853,6 +1919,13 @@ function registerExportHandlers(getData, mainWindow, saveData = null) {
       const iRes = await extractAudioPeaks(instrumentalPath, 25);
       instrumentalPeaks = Array.isArray(iRes) ? iRes : (iRes?.peaks || []);
     } catch (e) {}
+
+    await writeOriginalStemsMeta(stemsDir, {
+      modelId,
+      source: 'timing',
+      hasVocals: require('fs').existsSync(vocalsPath),
+      hasInstrumental: require('fs').existsSync(instrumentalPath),
+    });
 
     sendProgress(100, 'Стемы оригинала успешно разделены!');
 

@@ -153,13 +153,14 @@ class WhisperLiveKitService {
       log.warn(`[WhisperLiveKitService] Pre-stage model ${repoId} skipped: ${err.message}`);
     });
 
-    const env = { 
+    const { applyLegacyCpuEnv } = require('../lib/cpuCompat.cjs');
+    const env = applyLegacyCpuEnv({ 
       ...process.env, 
       ...ModelMirrorService.getAiModelsEnv(),
       PYTHONIOENCODING: 'utf-8',
       PYTHONUTF8: '1',
       PYTHONPATH: wlkPythonPath
-    };
+    });
 
     // Запуск сервера в фоновом режиме напрямую без cmd.exe
     const child = spawn(pythonPath, args, { 

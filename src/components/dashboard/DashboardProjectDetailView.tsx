@@ -282,9 +282,25 @@ export const DashboardProjectDetailView: React.FC<{
               </div>
               <button 
                 onClick={() => {
-                    setTorrentQuery(`${selectedProject.originalTitle} ${newEpisodeAvailable}`);
+                    const hasCyr = (s?: string) => /[\u0400-\u04FF]/.test(s || '');
+                    const rawOrig = (selectedProject.originalTitle || '').trim();
+                    const epStr = String(newEpisodeAvailable);
+                    const safeBase = rawOrig && !hasCyr(rawOrig) ? rawOrig : (selectedProject.title || '').trim();
+                    const initialQ = [safeBase, epStr].filter(Boolean).join(' ');
+                    setTorrentQuery(initialQ);
                     setDownloadStep('search');
                     setIsTorrentModalOpen(true);
+                    if (!rawOrig || hasCyr(rawOrig)) {
+                      void (async () => {
+                        try {
+                          const res = await ipcSafe.invoke('resolve-original-title', { projectId: selectedProject.id });
+                          if (res?.originalTitle && !hasCyr(res.originalTitle)) {
+                            const resolvedQ = [res.originalTitle.trim(), epStr].filter(Boolean).join(' ');
+                            setTorrentQuery((prev: string) => prev === initialQ ? resolvedQ : prev);
+                          }
+                        } catch (_) {}
+                      })();
+                    }
                 }}
                 className="px-4 py-2 bg-indigo-500 hover:bg-indigo-400 text-white rounded-xl shadow-lg shadow-indigo-500/20 text-sm font-semibold transition-colors cursor-pointer"
               >

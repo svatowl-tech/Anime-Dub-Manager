@@ -176,14 +176,10 @@ class MixingVocalDspExecutors {
 
       logFn(`[${i+1}/${inputFiles.length}] Обработка гейта для «${nick}»...`);
 
-      const filter = SafeLoudnessDsp.buildSafeSoftPauseGateFilter({
-        thresholdDb,
-        rangeDb: Math.max(-36, Math.min(-3, rangeDb > 0 ? -rangeDb : rangeDb)),
-        attackMs: Math.max(8, attackMs),
-        releaseMs: Math.max(120, releaseMs),
-        knee: 3.5,
-        detection: detectionMode,
-      });
+      const safeRangeDb = Math.max(-90, Math.min(-1, rangeDb > 0 ? -rangeDb : rangeDb));
+      const safeAttackMs = Math.max(1, Math.min(500, attackMs));
+      const safeReleaseMs = Math.max(10, Math.min(2000, releaseMs));
+      const filter = `agate=threshold=${thresholdDb}dB:range=${safeRangeDb}dB:attack=${safeAttackMs}:release=${safeReleaseMs}:knee=3.5:detection=${detectionMode}`;
 
       const cmd = ffmpeg(track.path)
         .audioFilters(filter)
@@ -492,11 +488,11 @@ class MixingVocalDspExecutors {
     // f (frequency): float [0.0 - 1.0] relative to Nyquist (24000 Hz for 48kHz audio)
     const normF = Math.max(0.01, Math.min(0.99, rawFreq / 24000.0)).toFixed(4);
 
-    // i (intensity): float [0.0 - 1.0]. UI values range from 0 to 10
-    const normI = Math.max(0.0, Math.min(1.0, rawIntensity > 1.0 ? rawIntensity / 10.0 : rawIntensity)).toFixed(2);
+    // i (intensity): UI slider is strictly 0.0..10.0 -> normalize linearly to [0.0..1.0] without discontinuity at 1.0
+    const normI = Math.max(0.0, Math.min(1.0, rawIntensity / 10.0)).toFixed(2);
 
-    // m (max deessing): float [0.0 - 1.0], default 0.5
-    const maxDeess = Math.max(0.05, Math.min(1.0, rawMaxReduction > 1.0 ? rawMaxReduction / 100.0 : rawMaxReduction)).toFixed(2);
+    // m (max deessing): UI slider is 0.1..1.0 -> linear clamp to [0.05..1.0]
+    const maxDeess = Math.max(0.05, Math.min(1.0, rawMaxReduction)).toFixed(2);
 
     // s (output mode): 'o' (output processed audio), 'i' (input), 'e' (ess)
     const outputMode = 'o';
@@ -1118,7 +1114,7 @@ class MixingVocalDspExecutors {
       }
       if (deess > 0.05) {
         const normF = (6500 / 24000.0).toFixed(4);
-        const normI = (deess > 1.0 ? deess / 10.0 : deess).toFixed(2);
+        const normI = Math.max(0.0, Math.min(1.0, deess)).toFixed(2);
         filterParts.push(`deesser=f=${normF}:i=${normI}:m=0.5:s=o`);
       }
       if (slew > 0.05) {
@@ -1211,7 +1207,7 @@ class MixingVocalDspExecutors {
         mixInputs.push(`[bal_${i}]`);
         logFn(`  • Дорожка «${tr.dubberNick || tr.name}» (RMS ${rms} dB, громкость роли ${roleVolPct}%) -> пред-баланс шины: ${totalGain >= 0 ? '+' : ''}${totalGain.toFixed(1)} dB`, 'debug');
       }
-      const safeMakeupDb = SafeLoudnessDsp.clamp(makeupDb, 0.0, 3.0, 1.0);
+      const safeMakeupDb = SafeLoudnessDsp.clamp(makeupDb, 0.0, 12.0, 1.0);
       const busLimiter = SafeLoudnessDsp.buildSafeLimiterFilter({ limitDb: peakLimitDb, attackMs: 4, releaseMs: 60 });
       filterParts.push(`${mixInputs.join('')}amix=inputs=${n}:dropout_transition=0:normalize=0[mixed]`);
       filterParts.push(`[mixed]acompressor=threshold=${thresholdDb}dB:ratio=${ratio}:attack=${attackMs}:release=${releaseMs}:knee=${kneeDb}dB:makeup=${safeMakeupDb.toFixed(1)}dB,${busLimiter}[out]`);
@@ -1222,7 +1218,7 @@ class MixingVocalDspExecutors {
       const roleVolPct = this._resolveTrackVolumePercent(inputFiles[0], timingMeta);
       const userVolGainDb = roleVolPct !== 100 ? (20 * Math.log10(Math.max(10, roleVolPct) / 100)) : 0;
       const volFilter = userVolGainDb !== 0 ? `volume=${userVolGainDb.toFixed(1)}dB,` : '';
-      const safeMakeupDb = SafeLoudnessDsp.clamp(makeupDb, 0.0, 3.0, 1.0);
+      const safeMakeupDb = SafeLoudnessDsp.clamp(makeupDb, 0.0, 12.0, 1.0);
       const busLimiter = SafeLoudnessDsp.buildSafeLimiterFilter({ limitDb: peakLimitDb, attackMs: 4, releaseMs: 60 });
       filter = `${volFilter}acompressor=threshold=${thresholdDb}dB:ratio=${ratio}:attack=${attackMs}:release=${releaseMs}:knee=${kneeDb}dB:makeup=${safeMakeupDb.toFixed(1)}dB,${busLimiter}`;
       command.audioFilters(filter);

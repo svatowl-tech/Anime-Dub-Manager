@@ -169,12 +169,13 @@ class WhisperLiveKitDiarizationService {
 
       // Запуск дочернего процесса
       await new Promise((resolve, reject) => {
-        const env = { 
+        const { applyLegacyCpuEnv } = require('../lib/cpuCompat.cjs');
+        const env = applyLegacyCpuEnv({ 
           ...process.env, 
           ...ModelMirrorService.getAiModelsEnv(),
           PYTHONIOENCODING: 'utf-8',
           PYTHONPATH: wlkPythonPath
-        };
+        });
 
         if (hfToken) {
           log.info(`[WhisperLiveKitDiarizationService] Используется переданный Hugging Face токен (маска: ${hfToken.slice(0, 6)}...${hfToken.slice(-4)})`);

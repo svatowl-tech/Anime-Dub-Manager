@@ -522,20 +522,87 @@ function registerSystemHandlers(getData, saveData, mainWindow, taskQueue, dataMa
   ipcMain.handle('abort-task', wrapIpcHandler(async (event, taskId) => taskQueue.abort(taskId)));
   ipcMain.handle('clear-task-history', wrapIpcHandler(async () => taskQueue.clearHistory()));
 
-  // In-memory cache for tracker searches
+  // In-memory cache for tracker searches and title resolutions
   const trackerSearchCache = new Map();
+  const resolvedTitleCache = new Map();
 
   // Search Nyaa Torrents with timeout and memory cache
-  ipcMain.handle('search-nyaa-torrents', wrapIpcHandler(async (event, { query, category = 'anime', subCategory = 'raw', sort = 'seeders', order = 'desc' }) => {
+  ipcMain.handle('search-nyaa-torrents', wrapIpcHandler(async (event, { query, category = 'anime', subCategory = 'raw', sort = 'seeders', order = 'desc', originalTitle, projectId, releaseGroup }) => {
     if (!query) throw new Error('Query is required');
-    const cacheKey = `${query}_${category}_${subCategory}_${sort}_${order}`;
+    const {
+      hasCyrillic,
+      isValidOriginalTitle,
+      isDirectTorrentQuery,
+      splitQueryAndEpisode,
+      resolveOriginalTitleFromApis
+    } = require('../services/animeApiService.cjs');
+
+    let effectiveQuery = String(query).trim();
+    let unresolvedCyrillic = false;
+
+    if (!isDirectTorrentQuery(effectiveQuery) && hasCyrillic(effectiveQuery)) {
+      const groupPrefix = releaseGroup && String(releaseGroup).trim()
+        ? String(releaseGroup).trim()
+        : '';
+      let workingQuery = effectiveQuery;
+      if (groupPrefix && workingQuery.toLowerCase().startsWith(groupPrefix.toLowerCase() + ' ')) {
+        workingQuery = workingQuery.slice(groupPrefix.length).trim();
+      }
+
+      const { baseTitle, episodePart } = splitQueryAndEpisode(workingQuery);
+      let resolvedBase = '';
+
+      if (isValidOriginalTitle(originalTitle)) {
+        resolvedBase = String(originalTitle).trim();
+      }
+
+      if (!resolvedBase && projectId) {
+        try {
+          const projects = await getData('projects.json');
+          const project = Array.isArray(projects) ? projects.find(p => p.id === projectId) : null;
+          if (project && isValidOriginalTitle(project.originalTitle)) {
+            resolvedBase = project.originalTitle.trim();
+          }
+        } catch (_) {}
+      }
+
+      if (!resolvedBase && baseTitle) {
+        const titleCacheKey = baseTitle.toLowerCase();
+        const cachedTitle = resolvedTitleCache.get(titleCacheKey);
+        if (cachedTitle && (Date.now() - cachedTitle.time < 3600000)) {
+          resolvedBase = cachedTitle.value;
+        } else {
+          try {
+            resolvedBase = await resolveOriginalTitleFromApis({ title: baseTitle });
+            if (resolvedBase && isValidOriginalTitle(resolvedBase)) {
+              resolvedTitleCache.set(titleCacheKey, { value: resolvedBase, time: Date.now() });
+            }
+          } catch (err) {
+            log.warn('Original title resolution failed during torrent search:', err.message);
+          }
+        }
+      }
+
+      if (resolvedBase && isValidOriginalTitle(resolvedBase)) {
+        const rebuilt = [groupPrefix, resolvedBase, episodePart].filter(Boolean).join(' ');
+        log.info(`[TorrentSearch] Resolved Cyrillic query "${effectiveQuery}" -> "${rebuilt}"`);
+        effectiveQuery = rebuilt;
+      } else {
+        unresolvedCyrillic = true;
+        log.warn(`[TorrentSearch] Could not resolve Cyrillic query "${effectiveQuery}" to an original/English title.`);
+      }
+    }
+
+    const cacheKey = `${effectiveQuery}_${category}_${subCategory}_${sort}_${order}`;
     const cached = trackerSearchCache.get(cacheKey);
     if (cached && (Date.now() - cached.time < 300000)) {
       return cached.results;
     }
 
-    log.info(`Searching Nyaa & others for: "${query}", category: "${category}", subCategory: "${subCategory}"`);
+    log.info(`Searching Nyaa & others for: "${effectiveQuery}", category: "${category}", subCategory: "${subCategory}"`);
     let results = [];
+    const searchQuery = effectiveQuery;
+    query = searchQuery;
     
     // 1. Search Nyaa with 4s timeout
     try {
@@ -673,7 +740,9 @@ function registerSystemHandlers(getData, saveData, mainWindow, taskQueue, dataMa
       log.warn(`No results found on any tracker for ${query}`);
     }
     
-    trackerSearchCache.set(cacheKey, { time: Date.now(), results });
+    if (!(unresolvedCyrillic && results.length === 0)) {
+      trackerSearchCache.set(cacheKey, { time: Date.now(), results });
+    }
     return results;
   }));
 

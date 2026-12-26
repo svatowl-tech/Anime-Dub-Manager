@@ -63,10 +63,49 @@ export const MixingStepParams: React.FC<MixingStepParamsProps> = ({
                 onChange={(e) => onUpdateParams(paramKey, e.target.value)}
                 className="w-full px-2 py-1 bg-neutral-900 border border-neutral-800 rounded text-xs text-neutral-200"
               >
-                <option value="studio_dub">Студийный дубляж (Нейтральный плотный)</option>
+                <option value="studio_neutral">Студийный дубляж (Нейтральный плотный)</option>
                 <option value="warm_broadcast">Тёплый бродкаст (Глубокий низ, мягкий верх)</option>
                 <option value="crisp_anime">Прозрачный аниме (Яркая читаемость в миксе)</option>
                 <option value="gentle_balance">Мягкий баланс (Естественное сглаживание)</option>
+              </select>
+            </div>
+          );
+        }
+
+        // Normalization engine selector for phrase_norm
+        if (paramKey === 'mode' && step.moduleId === 'phrase_norm') {
+          return (
+            <div key={paramKey} className="col-span-2 space-y-1">
+              <label className="text-[11px] text-neutral-400 block mb-1">
+                Алгоритм нормализации (Mode):
+              </label>
+              <select
+                value={String(val)}
+                onChange={(e) => onUpdateParams(paramKey, e.target.value)}
+                className="w-full px-2 py-1 bg-neutral-900 border border-neutral-800 rounded text-xs text-neutral-200"
+              >
+                <option value="loudnorm">EBU R128 двухпроходный (loudnorm)</option>
+                <option value="dynaudnorm">Пофразовый левелер (dynaudnorm / compand)</option>
+                <option value="pyloudnorm">Точный Python EBU R128 (pyloudnorm)</option>
+              </select>
+            </div>
+          );
+        }
+
+        // Mode selector for pyloudnorm (stage_loudness_norm)
+        if (paramKey === 'modeType') {
+          return (
+            <div key={paramKey} className="col-span-2 space-y-1">
+              <label className="text-[11px] text-neutral-400 block mb-1">
+                Режим нормализации pyloudnorm:
+              </label>
+              <select
+                value={String(val)}
+                onChange={(e) => onUpdateParams(paramKey, e.target.value)}
+                className="w-full px-2 py-1 bg-neutral-900 border border-neutral-800 rounded text-xs text-neutral-200"
+              >
+                <option value="track">Поканально (Track — защита от подъема шума)</option>
+                <option value="master">Мастер-шина (Master — финальный баланс микса)</option>
               </select>
             </div>
           );

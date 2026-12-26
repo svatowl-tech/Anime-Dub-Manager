@@ -8,6 +8,13 @@ const {
   getMirrorAssetBaseUrl,
   resolveRegistryPath,
 } = require('../lib/modelValidator.cjs');
+const {
+  detectCpuFeatures,
+  applyLegacyCpuEnv,
+  isCpuInstructionFailure,
+  formatCpuCompatibilityError,
+  ensureLegacyCpuSiteCustomize,
+} = require('../lib/cpuCompat.cjs');
 
 class EnvironmentManager {
   constructor() {
@@ -452,7 +459,7 @@ class EnvironmentManager {
     cleanEnv.PATH = `${extraPaths.filter(Boolean).join(delimiter)}${delimiter}${baseEnv.PATH || ''}`;
     cleanEnv.PYTHONIOENCODING = cleanEnv.PYTHONIOENCODING || 'utf-8';
     cleanEnv.PYTHONUTF8 = cleanEnv.PYTHONUTF8 || '1';
-    return cleanEnv;
+    return applyLegacyCpuEnv(cleanEnv);
   }
 
   _diagnosePythonExecutable(executablePath, timeoutMs = 15000) {
@@ -485,6 +492,10 @@ class EnvironmentManager {
 
       const stderrTail = String(test.stderr || '').trim().slice(-300);
       const errCode = test.error?.code || test.error?.message || null;
+      const cpuMsg = formatCpuCompatibilityError(stderrTail, test.signal, test.status);
+      if (cpuMsg) {
+        return { ok: false, reason: cpuMsg };
+      }
       const reason = [
         test.status !== null ? `exit=${test.status}` : null,
         test.signal ? `signal=${test.signal}` : null,
@@ -661,6 +672,7 @@ class EnvironmentManager {
 
       // 3. Проверяем и восстанавливаем целостность torch/testing/_internal/common_dtype.py
       this._ensureTorchTestingIntegrity(envDir);
+      this._ensureLegacyCpuGuard(envDir);
       // 4. Проверяем и устраняем несовместимость SciPy / NumPy 2.x (_fitpack_impl.py, _multiufuncs.py)
       this._ensureScipyNumpyIntegrity(envDir);
     } catch (e) {
@@ -876,6 +888,34 @@ amp = _Amp()
       }
     } catch (err) {
       log.warn('[EnvironmentManager] Предупреждение при проверке df/io.py:', err);
+    }
+  }
+
+  /**
+   * Устанавливает sitecustomize.py для автоматического ограничения AVX2/FMA/OpenBLAS/oneDNN
+   * на старых процессорах (например, Intel Core i5 3-го поколения Ivy Bridge / LGA 1155).
+   */
+  _ensureLegacyCpuGuard(envDir) {
+    if (!envDir || !fs.existsSync(envDir)) return;
+    try {
+      const siteCandidates = [
+        path.join(envDir, 'Lib', 'site-packages'),
+        path.join(envDir, 'lib', 'site-packages'),
+        path.join(envDir, 'lib', 'python3.10', 'site-packages'),
+        path.join(envDir, 'lib', 'python3.11', 'site-packages'),
+        path.join(envDir, 'lib', 'python3.12', 'site-packages'),
+        path.join(envDir, 'python_env', 'Lib', 'site-packages'),
+        path.join(envDir, 'python_env', 'lib', 'python3.10', 'site-packages'),
+        path.join(envDir, 'python_env', 'lib', 'python3.11', 'site-packages'),
+        path.join(envDir, 'python_env', 'lib', 'python3.12', 'site-packages'),
+        path.join(envDir, 'site-packages'),
+      ];
+      const updated = ensureLegacyCpuSiteCustomize(siteCandidates);
+      if (updated.length > 0) {
+        log.info(`[EnvironmentManager] Установлена защита совместимости для старых CPU (${updated.join(', ')})`);
+      }
+    } catch (err) {
+      log.warn('[EnvironmentManager] Предупреждение при установке legacy CPU guard:', err?.message || err);
     }
   }
 
@@ -1508,6 +1548,19 @@ amp = _Amp()
       if (test.stderr) {
         log.warn('[EnvironmentManager] CUDA probe stderr:', String(test.stderr).trim().slice(-400));
       }
+      if (isCpuInstructionFailure(test.stderr, test.signal, test.status)) {
+        const cpuMsg = formatCpuCompatibilityError(test.stderr, test.signal, test.status);
+        const info = this.readEnvInfo(dir);
+        return {
+          available: false,
+          compatible: false,
+          error: cpuMsg,
+          torchVersion: info?.torch_version || null,
+          cudaVersion: info?.cuda_version || null,
+          capability: null,
+          archList: Array.isArray(info?.supported_archs) ? info.supported_archs : [],
+        };
+      }
     } catch {}
 
     const info = this.readEnvInfo(dir);
@@ -1630,6 +1683,16 @@ amp = _Amp()
       needsInstall: !ready,
       updateAvailable,
       hashMismatch,
+      // CPU compatibility summary (e.g. Ivy Bridge / pre-AVX2 detection)
+      ...(() => {
+        const cpuInfo = detectCpuFeatures();
+        return {
+          cpuModel: cpuInfo.modelName || null,
+          isLegacyCpu: cpuInfo.isLegacyCpu,
+          missingCpuFeatures: cpuInfo.missingFeatures,
+          recommendedCpuIsa: cpuInfo.recommendedIsa,
+        };
+      })(),
       // GPU Architecture & Pascal detection
       hasNvidiaGpu: gpuInfo.hasNvidia,
       gpuName: gpuInfo.gpuName,
@@ -1929,6 +1992,7 @@ amp = _Amp()
         }
         this._ensureTorchTestingIntegrity(targetDir);
         this._ensureDeepFilterIntegrity(targetDir);
+        this._ensureLegacyCpuGuard(targetDir);
 
         const pyDiag = installedPy
           ? this._diagnosePythonExecutable(installedPy)

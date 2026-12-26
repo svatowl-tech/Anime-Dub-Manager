@@ -18,6 +18,7 @@ const ParticipantSchema = z.object({
   tgChannel: z.string().optional().nullable(),
   vkLink: z.string().optional().nullable(),
   roles: z.array(z.string()).optional(),
+  filenameAliases: z.array(z.string()).optional(),
 }).passthrough();
 
 const RoleAssignmentSchema = z.object({

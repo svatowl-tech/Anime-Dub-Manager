@@ -1,11 +1,16 @@
-import React, { useEffect, useCallback } from 'react';
+import React, { useEffect, useCallback, useState } from 'react';
 import { toast } from 'sonner';
 import { Episode, Track, SubtitleLine } from '../../types';
 import { ipcSafe } from '../../lib/ipcSafe';
 import { getSharedAudioContext } from '../../lib/qa/sharedAudioContext';
 import { NormalizationMetrics } from '../../lib/qa/audioNormalizer';
-import { prepareQATracksForTiming } from '../../lib/qaTimingHelper';
-import { normalizeSlashes } from '../../lib/pathUtils';
+import {
+  prepareQATracksForTiming,
+  expandQATracksForTiming,
+  computeQATimingDiff,
+  isTempOrSliceFileName,
+  QATimingSyncDiff
+} from '../../lib/qaTimingHelper';
 import { loadTimingProjectForEpisode, applyTimingPassportToClips, TimingProjectData } from '../../lib/qa/timingSyncService';
 import { isStandaloneEpisodeClient } from '../../lib/standalone/standaloneSessionManager';
 import { TimingSettings } from '../TimingSettingsModal';
@@ -89,10 +94,14 @@ export function useTimingEpisodeLoader({
   addLog: (msg: string, level?: 'info' | 'success' | 'warn' | 'error') => void;
 }) {
 
+  const [qaSyncDiff, setQaSyncDiff] = useState<QATimingSyncDiff | null>(null);
+  const dismissQaSyncDiff = useCallback(() => setQaSyncDiff(null), []);
+
   const loadEpisodeData = useCallback(async (isImportFlow = false, forceReset = false) => {
     if (!currentEpisode) return;
     try {
       setIsLoading(true);
+      setQaSyncDiff(null);
       if (!isImportFlow) {
         updateProcess(
           'Загрузка проекта тайминга',
@@ -241,68 +250,27 @@ export function useTimingEpisodeLoader({
             addLog(`💾 Загружено сохраненное состояние тайминга из «${savedStateRes.timingDir || 'Тайминг'}» (${st.updatedAt ? new Date(st.updatedAt).toLocaleString('ru-RU') : ''}). Восстановление...`, 'info');
             updateProcess('Загрузка проекта тайминга', 'Восстановление сохраненного таймлайна и декодирование аудиоволн...', 25, 3, 5);
 
-            let restoredTracks: Track[] = [...st.tracks];
-            let catalogTracks: Track[] = Array.isArray(st.allCatalogTracks) && st.allCatalogTracks.length > 0
+            const restoredTracks: Track[] = [...st.tracks];
+            const catalogTracks: Track[] = Array.isArray(st.allCatalogTracks) && st.allCatalogTracks.length > 0
               ? [...st.allCatalogTracks]
               : [...restoredTracks];
-            let mergedAudioClips: Record<string, AudioClip[]> = { ...(st.audioClips || {}) };
-            let mergedSubLinesMap: Record<string, any[]> = { ...(st.trackSubLinesMap || {}) };
+            const mergedAudioClips: Record<string, AudioClip[]> = { ...(st.audioClips || {}) };
+            const mergedSubLinesMap: Record<string, any[]> = { ...(st.trackSubLinesMap || {}) };
 
-            // Сверяем сохраненный timing_state.json со свежими загрузками из QA:
-            // 1) Дозаполняем пустые/устаревшие filePath у ранее сохраненных дорожек
-            // 2) Добавляем новые дорожки, загруженные в QA уже после сохранения timing_state.json
-            const freshQaTracks = prepareQATracksForTiming(currentEpisode, [], true);
-            const normTrackMatchKey = (tr: Track) => {
-              const baseNick = String(tr.dubberName || tr.participant || '')
-                .replace(/\(.*?\)/g, '')
-                .replace(/[^\w\d\u0400-\u04FF]/g, '')
-                .toLowerCase();
-              const subIdx = (tr as any).subTrackIndex || 1;
-              const isFixFlag = tr.role === 'fix' || (tr as any).isFix === true || String(tr.id || '').includes('_fix');
-              return `${baseNick}__${subIdx}__${isFixFlag ? 'fix' : 'main'}`;
-            };
-
-            const newlyAddedTracks: Track[] = [];
-            const hydratedTracks: Track[] = [];
-
-            const hydrateTrackFromFresh = (existing: Track, fresh: Track): Track => ({
-              ...existing,
-              filePath: fresh.filePath || existing.filePath,
-              files: (fresh.files && fresh.files.length > 0) ? fresh.files : existing.files,
-              selectedFileId: fresh.selectedFileId || existing.selectedFileId,
-              fileSize: fresh.fileSize || existing.fileSize,
-              character: fresh.character || existing.character,
-              characterName: fresh.characterName || existing.characterName,
-              patchSnippet: (fresh as any).patchSnippet || (existing as any).patchSnippet,
-              patchSnippets: (fresh as any).patchSnippets || (existing as any).patchSnippets
-            });
-
-            for (const freshTr of freshQaTracks) {
-              if (!freshTr.filePath) continue;
-              const freshKey = normTrackMatchKey(freshTr);
-
-              const findMatchingIndex = (list: Track[]) =>
-                list.findIndex(t => t.id === freshTr.id || normTrackMatchKey(t) === freshKey);
-
-              const rIdx = findMatchingIndex(restoredTracks);
-              if (rIdx >= 0) {
-                if (!restoredTracks[rIdx].filePath) {
-                  restoredTracks[rIdx] = hydrateTrackFromFresh(restoredTracks[rIdx], freshTr);
-                  hydratedTracks.push(restoredTracks[rIdx]);
-                }
-              } else {
-                restoredTracks.push(freshTr);
-                newlyAddedTracks.push(freshTr);
-              }
-
-              const cIdx = findMatchingIndex(catalogTracks);
-              if (cIdx >= 0) {
-                if (!catalogTracks[cIdx].filePath) {
-                  catalogTracks[cIdx] = hydrateTrackFromFresh(catalogTracks[cIdx], freshTr);
-                }
-              } else {
-                catalogTracks.push(freshTr);
-              }
+            // Сверяем сохранённый timing_state.json с текущим QA без молчаливой перезаписи:
+            // если состав дорожек, файлы или типы расходятся — показываем баннер синхронизации.
+            const freshQaExpanded = expandQATracksForTiming(
+              prepareQATracksForTiming(currentEpisode, [], true)
+            );
+            const diff = computeQATimingDiff(restoredTracks, freshQaExpanded);
+            if (diff.hasDiff) {
+              setQaSyncDiff(diff);
+              addLog(
+                `⚠️ Обнаружено расхождение между сохранённым таймингом (${diff.savedCount} дор.) и текущим QA (${diff.qaCount} дор.). Нажмите «Синхронизировать с QA», чтобы обновить список дорожек.`,
+                'warn'
+              );
+            } else {
+              setQaSyncDiff(null);
             }
 
             allCatalogTracksRef.current = catalogTracks;
@@ -338,6 +306,35 @@ export function useTimingEpisodeLoader({
               if (st.originalStems.modelId) setSelectedStemModel(st.originalStems.modelId);
             }
 
+            // Автоподхват стемов, созданных в QA после сохранения старого timing_state.json
+            const disc = savedStateRes.discoveredStems;
+            const savedMissingStems =
+              !st.originalStems?.hasStems ||
+              (!st.originalStems?.vocalsPath && Boolean(disc?.vocalsPath)) ||
+              (!st.originalStems?.instrumentalPath && Boolean(disc?.instrumentalPath));
+            if (disc?.hasStems && savedMissingStems) {
+              try {
+                const stemRes: any = await ipcSafe.invoke('timing-discover-original-stems', {
+                  episode: currentEpisode,
+                  withPeaks: true
+                });
+                if (stemRes?.hasStems) {
+                  setOriginalStems(prev => ({
+                    ...prev,
+                    hasStems: true,
+                    modelId: stemRes.modelId || prev.modelId || 'htdemucs',
+                    vocalsPath: stemRes.vocalsPath || prev.vocalsPath,
+                    instrumentalPath: stemRes.instrumentalPath || prev.instrumentalPath,
+                    vocalsPeaks: Array.isArray(stemRes.vocalsPeaks) && stemRes.vocalsPeaks.length > 0 ? stemRes.vocalsPeaks : prev.vocalsPeaks,
+                    instrumentalPeaks: Array.isArray(stemRes.instrumentalPeaks) && stemRes.instrumentalPeaks.length > 0 ? stemRes.instrumentalPeaks : prev.instrumentalPeaks,
+                    isSeparating: false
+                  }));
+                  if (stemRes.modelId) setSelectedStemModel(stemRes.modelId);
+                  addLog(`✓ Автоматически подхвачены разделённые стемы оригинала из QA (${stemRes.modelId || 'AI'})!`, 'success');
+                }
+              } catch {}
+            }
+
             setSavedTimingStateInfo({
               savedAt: st.updatedAt || new Date().toISOString(),
               filePath: savedStateRes.filePath
@@ -356,28 +353,6 @@ export function useTimingEpisodeLoader({
               setDuration
             });
 
-            // Инициализируем клипы и субтитры для вновь подхваченных / дозаполненных дорожек QA
-            const tracksNeedingInit = [...newlyAddedTracks, ...hydratedTracks].filter(
-              t => !mergedAudioClips[t.id] || mergedAudioClips[t.id].length === 0
-            );
-            if (tracksNeedingInit.length > 0) {
-              const { initialClips: extraClips, trackSubMap: extraSubMap } = mapSubtitlesAndBuildInitialClips({
-                currentEpisode,
-                fetchedTracks: tracksNeedingInit,
-                parsedLines,
-                audioBuffersRef,
-                addLog
-              });
-              mergedAudioClips = { ...mergedAudioClips, ...extraClips };
-              mergedSubLinesMap = { ...mergedSubLinesMap, ...extraSubMap };
-              setAudioClips(mergedAudioClips);
-              setTrackSubLinesMap(mergedSubLinesMap);
-              addLog(
-                `🔄 Синхронизировано с QA: подхвачено новых/обновлённых дорожек — ${tracksNeedingInit.length} (${tracksNeedingInit.map(t => t.participant).join(', ')}).`,
-                'success'
-              );
-            }
-
             setNormalizationMetrics(computedNormMetrics);
             isStateRestoredRef.current = true;
             addLog(`✓ Состояние вкладки «Тайминг» успешно восстановлено из файла! Загружено ${restoredTracks.length} дорожек, клипов: ${Object.values(mergedAudioClips).flat().length}. Повторный автотайминг/нарезка не требуются.`, 'success');
@@ -389,97 +364,65 @@ export function useTimingEpisodeLoader({
         }
       }
 
-      // 2. Fetch Dubber Tracks from Manifest or Sound Engineer Files
-      const statusRes: any = await ipcSafe.invoke('mixing-get-status', { episode: currentEpisode }).catch(() => null);
-      let manifestDubberTracks = statusRes?.manifest?.sourceFiles?.dubberTracks || [];
+      // 2. Build tracks strictly from QA uploads (single source of truth).
+      // Fall back to disk manifest scan ONLY when QA has zero audio uploads.
+      const hasQaUploads = (currentEpisode.uploads || []).some(
+        (u) =>
+          (u.type === 'DUBBER_FILE' || u.type === 'FIXES') &&
+          Boolean(u.path) &&
+          !isTempOrSliceFileName(u.path)
+      );
 
-      if (manifestDubberTracks.length === 0) {
-        updateProcess(
-          'Сборка дорожек из QA',
-          'Экспорт и сборка файлов звукорежиссера из QA...',
-          28,
-          3,
-          5
-        );
-        const importRes: any = await ipcSafe.invoke('mixing-import-sound-engineer-files', {
-          episode: currentEpisode,
-          autoApplyFixes: false,
-          autoTiming: false
-        }).catch(() => null);
+      let cleanManifestTracks: any[] = [];
+      if (!hasQaUploads) {
+        const statusRes: any = await ipcSafe.invoke('mixing-get-status', { episode: currentEpisode }).catch(() => null);
+        let manifestDubberTracks = statusRes?.manifest?.sourceFiles?.dubberTracks || [];
 
-        if (importRes?.manifest?.sourceFiles?.dubberTracks) {
-          manifestDubberTracks = importRes.manifest.sourceFiles.dubberTracks;
-        }
-      }
+        if (manifestDubberTracks.length === 0) {
+          updateProcess(
+            'Сборка дорожек из QA',
+            'Резервный поиск файлов на диске...',
+            28,
+            3,
+            5
+          );
+          const importRes: any = await ipcSafe.invoke('mixing-import-sound-engineer-files', {
+            episode: currentEpisode,
+            autoApplyFixes: false,
+            autoTiming: false
+          }).catch(() => null);
 
-      const cleanManifestTracks = manifestDubberTracks.filter((dt: any) => {
-        const p = dt.path || '';
-        const base = p.split(/[/\\]/).pop() || '';
-        if (base.toLowerCase().includes('slice') || base.toLowerCase().includes('temp_') || base.toLowerCase().includes('snippet')) {
-          return false;
+          if (importRes?.manifest?.sourceFiles?.dubberTracks) {
+            manifestDubberTracks = importRes.manifest.sourceFiles.dubberTracks;
+          }
         }
-        if (/^(0[1-9]|1[0-9])_(denoise|deepfilter|glue|compress|master|video_mux|eq|limiter|reverb|delay|mix)/i.test(base) || /^[\d\s._-]+$/.test(base.replace(/\.[^.]+$/, ''))) {
-          return false;
-        }
-        if (/(?:^|[_-])(?:master|glue|denoise|deepfilter|mix|compress|release|original_audio|original_vocals|original_instrumental)(?:[_.-]|$)/i.test(base)) {
-          return false;
-        }
-        const nick = (dt.dubberNick || '').trim();
-        if (!nick || /^[\d\s._-]+$/.test(nick)) {
-          return false;
-        }
-        return true;
-      });
 
-      const rawFetched = prepareQATracksForTiming(currentEpisode, cleanManifestTracks);
-      const fetchedTracks: Track[] = [];
-      for (const tr of rawFetched) {
-        fetchedTracks.push(tr);
-        const rawSnippets: any[] = (tr as any).patchSnippets && (tr as any).patchSnippets.length > 0
-          ? (tr as any).patchSnippets
-          : ((tr as any).patchSnippet && (tr as any).patchSnippet.path ? [(tr as any).patchSnippet] : []);
-
-        const seenSnippetPaths = new Set<string>();
-        const snippets = rawSnippets.filter((snip) => {
-          if (!snip || !snip.path) return false;
-          const normPath = normalizeSlashes(snip.path).trim().toLowerCase();
-          if (seenSnippetPaths.has(normPath)) return false;
-          seenSnippetPaths.add(normPath);
+        cleanManifestTracks = manifestDubberTracks.filter((dt: any) => {
+          const p = dt.path || '';
+          const base = p.split(/[/\\]/).pop() || '';
+          if (isTempOrSliceFileName(base)) return false;
+          if (/^(0[1-9]|1[0-9])_(denoise|deepfilter|glue|compress|master|video_mux|eq|limiter|reverb|delay|mix)/i.test(base) || /^[\d\s._-]+$/.test(base.replace(/\.[^.]+$/, ''))) {
+            return false;
+          }
+          if (/(?:^|[_-])(?:master|glue|denoise|deepfilter|mix|compress|release|original_audio|original_vocals|original_instrumental)(?:[_.-]|$)/i.test(base)) {
+            return false;
+          }
+          const nick = (dt.dubberNick || '').trim();
+          if (!nick || /^[\d\s._-]+$/.test(nick)) return false;
           return true;
         });
-
-        const usedFixIds = new Set<string>();
-        snippets.forEach((snip, sIdx) => {
-          const rawIdx = Number(snip.trackIndex);
-          const fixNum = Number.isInteger(rawIdx) && rawIdx >= 1 && rawIdx <= 99 ? rawIdx : (sIdx + 1);
-          let fixId = snippets.length > 1 ? `${tr.id}_fix_${fixNum}` : `${tr.id}_fix`;
-          if (usedFixIds.has(fixId)) {
-            fixId = `${tr.id}_fix_${sIdx + 1}`;
-          }
-          usedFixIds.add(fixId);
-          const fixLabel = snippets.length > 1 ? `${tr.participant} (Фикс ${fixNum})` : `${tr.participant} (Фикс)`;
-          fetchedTracks.push({
-            id: fixId,
-            targetMainTrackId: tr.id,
-            subTrackIndex: fixNum,
-            projectId: tr.projectId,
-            episodeId: tr.episodeId,
-            participant: fixLabel,
-            character: tr.character,
-            dubberName: tr.dubberName,
-            characterName: tr.characterName,
-            filePath: snip.path,
-            role: 'fix',
-            status: 'fixes_needed',
-            files: [{ id: snip.id || `${fixId}_file`, path: snip.path, createdAt: '', type: 'FIXES', isFix: true, targetTrackId: tr.id }],
-            selectedFileId: snip.id || `${fixId}_file`,
-            comments: tr.comments || []
-          } as any);
-        });
       }
 
+      const rawFetched = prepareQATracksForTiming(currentEpisode, cleanManifestTracks, true);
+      const fetchedTracks = expandQATracksForTiming(rawFetched);
+
       setTracks(fetchedTracks);
-      addLog(`Загружено ${fetchedTracks.length} уникальных мастер-дорожек дабберов (без дублирования и с приоритетом чистовых фиксов).`, fetchedTracks.length > 0 ? 'success' : 'warn');
+      addLog(
+        hasQaUploads
+          ? `Загружено ${fetchedTracks.length} дорожек строго из QA (источник правды: назначения и слоты QA).`
+          : `Загружено ${fetchedTracks.length} дорожек из резервного сканирования папки на диске.`,
+        fetchedTracks.length > 0 ? 'success' : 'warn'
+      );
 
       // 3. Decode Real AudioBuffers & Calculate QA Auto-Normalization
       const computedNormMetrics = await decodeFetchedTracksAudioBuffers({
@@ -553,6 +496,38 @@ export function useTimingEpisodeLoader({
       allCatalogTracksRef.current = fetchedTracks;
       isStateRestoredRef.current = true;
 
+      let discoveredOriginalStemsPayload: any = undefined;
+      try {
+        const stemRes: any = await ipcSafe.invoke('timing-discover-original-stems', {
+          episode: currentEpisode,
+          withPeaks: true
+        });
+        if (stemRes?.hasStems) {
+          discoveredOriginalStemsPayload = {
+            hasStems: true,
+            modelId: stemRes.modelId || 'htdemucs',
+            vocalsPath: stemRes.vocalsPath || undefined,
+            instrumentalPath: stemRes.instrumentalPath || undefined,
+            vocalsPeaks: Array.isArray(stemRes.vocalsPeaks) ? stemRes.vocalsPeaks : [],
+            instrumentalPeaks: Array.isArray(stemRes.instrumentalPeaks) ? stemRes.instrumentalPeaks : [],
+            vocalsVolume: 1,
+            instrumentalVolume: 1,
+            vocalsMuted: false,
+            instrumentalMuted: false,
+            vocalsSolo: false,
+            instrumentalSolo: false,
+            vocalsWaveScale: 1,
+            instrumentalWaveScale: 1,
+            isSeparating: false,
+            separationProgress: 100,
+            separationStatus: 'Подхвачено из QA'
+          };
+          setOriginalStems(prev => ({ ...prev, ...discoveredOriginalStemsPayload }));
+          if (stemRes.modelId) setSelectedStemModel(stemRes.modelId);
+          addLog(`✓ Автоматически подхвачены разделённые стемы оригинала из QA (${stemRes.modelId || 'AI'})!`, 'success');
+        }
+      } catch {}
+
       try {
         const freshStatePayload = {
           tracks: fetchedTracks,
@@ -573,7 +548,8 @@ export function useTimingEpisodeLoader({
           isOriginalMuted: false,
           zoomLevel: 30,
           trackHeightMode: 'standard',
-          timingSettings
+          timingSettings,
+          ...(discoveredOriginalStemsPayload ? { originalStems: discoveredOriginalStemsPayload } : {})
         };
         const saveRes: any = await ipcSafe.invoke('timing-save-state', {
           episode: currentEpisode,
@@ -615,6 +591,8 @@ export function useTimingEpisodeLoader({
   ]);
 
   return {
-    loadEpisodeData
+    loadEpisodeData,
+    qaSyncDiff,
+    dismissQaSyncDiff,
   };
 }

@@ -1,4 +1,5 @@
 import { Episode, Participant } from '../../types';
+import { analyzeReminderState } from './reminderMessageBuilder';
 
 export const DEFAULT_LINKS_TEMPLATE = `➪ Аниме 365: {linkAnime365}
 ➪ Телеграм: {linkTg}
@@ -405,28 +406,14 @@ export const getTemplateVariables = (episode: Episode, participants: Participant
       })
       .join('\n\n') || '';
 
-  vars.roadsMentions =
-    assignedDubbers
-      .filter(p => {
-        const pAssignments = assignments.filter(a => (a.substituteId || a.dubberId) === p.id);
-        const hasPending = pAssignments.some(a => a.status === 'PENDING');
-        const hasUpload = (episode.uploads || []).some(u => u.type === 'DUBBER_FILE' && u.uploadedById === p.id);
-        return hasPending && !hasUpload;
-      })
-      .map(p => {
-        const mention = p.telegram && p.telegram.startsWith('@') ? p.telegram : `@${p.telegram || p.nickname}`;
-        return `• ${mention}`;
-      })
-      .join('\n') || '• Все сдано!';
+  const reminderState = analyzeReminderState(episode, participants);
+  vars.reminderDeadline = reminderState.deadlineLines.join('\n');
+  vars.reminderWarning = reminderState.warningLines.join('\n');
+  vars.reminderSections = reminderState.sectionsText;
+  vars.smartDeadline = reminderState.smartDeadlineValue;
 
-  vars.fixesMentions =
-    assignedDubbers
-      .filter(p => assignments.some(a => (a.substituteId || a.dubberId) === p.id && a.status === 'FIXES_NEEDED'))
-      .map(p => {
-        const mention = p.telegram && p.telegram.startsWith('@') ? p.telegram : `@${p.telegram || p.nickname}`;
-        return `• ${mention}`;
-      })
-      .join('\n') || '• Фиксов нет!';
+  vars.roadsMentions = reminderState.roadsMentions || '• Все сдано!';
+  vars.fixesMentions = reminderState.fixesMentions || '• Фиксов нет!';
 
   return vars;
 };

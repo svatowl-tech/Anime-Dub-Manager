@@ -68,11 +68,12 @@ class VoiceSignatureService {
       log.info(`[VoiceSignatureService] Running: python ${fullArgs.join(' ')}`);
 
       const ModelMirrorService = require('./ModelMirrorService.cjs');
+      const { applyLegacyCpuEnv } = require('../lib/cpuCompat.cjs');
       const child = spawn(pythonPath, fullArgs, {
-        env: {
+        env: applyLegacyCpuEnv({
           ...process.env,
           ...ModelMirrorService.getAiModelsEnv(),
-        },
+        }),
         windowsHide: true,
       });
       trackProcess(child);

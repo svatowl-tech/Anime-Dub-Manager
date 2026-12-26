@@ -78,7 +78,9 @@ export default function CreateProjectModal({ isOpen, onClose, onCreate }: Create
       }
       setNewProjectTypeAndSeason(typeSeason);
     } else {
-      setNewProjectOriginalTitle(anime.original_title || anime.title);
+      setNewProjectOriginalTitle(
+        anime.original_title || (/[\u0400-\u04FF]/.test(anime.title || '') ? '' : (anime.title || ''))
+      );
       setNewProjectPosterUrl(anime.image || '');
       setNewProjectTotalEpisodes(anime.episodes || 12);
       setNewProjectIsOngoing(anime.status === 'Currently Airing' || anime.status === 'ongoing');

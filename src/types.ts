@@ -140,6 +140,7 @@ export interface Participant {
   tgChannel: string;
   vkLink: string;
   roles: string[];
+  filenameAliases?: string[];
 }
 
 declare global {
@@ -356,6 +357,7 @@ export interface TrackFileEntry {
 
 export interface Track {
   id: string;
+  dubberId?: string;
   participant: string;
   character: string;
   dubberName?: string;
@@ -366,6 +368,8 @@ export interface Track {
   projectId?: string;
   episodeId?: string;
   role?: string;
+  type?: 'DUBBER_FILE' | 'FIXES' | 'SOUND_ENGINEER_FILE';
+  isFix?: boolean;
   status: 'pending' | 'approved' | 'rejected' | 'fixes_needed' | 'recorded';
   files?: TrackFileEntry[];
   selectedFileId?: string;

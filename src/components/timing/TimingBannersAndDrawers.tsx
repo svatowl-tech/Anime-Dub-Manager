@@ -159,6 +159,68 @@ export const TimingQAPassportBanner: React.FC<TimingQAPassportBannerProps> = ({
   );
 };
 
+export interface TimingQASyncDiffBannerProps {
+  diff: {
+    hasDiff: boolean;
+    qaCount: number;
+    savedCount: number;
+    addedCount: number;
+    removedCount: number;
+    replacedCount: number;
+    typeChangedCount: number;
+    details: string[];
+  } | null;
+  onSyncWithQA: () => void;
+  onDismiss: () => void;
+}
+
+export const TimingQASyncDiffBanner: React.FC<TimingQASyncDiffBannerProps> = ({
+  diff,
+  onSyncWithQA,
+  onDismiss
+}) => {
+  if (!diff || !diff.hasDiff) return null;
+
+  const parts: string[] = [];
+  if (diff.addedCount > 0) parts.push(`новых: ${diff.addedCount}`);
+  if (diff.removedCount > 0) parts.push(`удалено: ${diff.removedCount}`);
+  if (diff.replacedCount > 0) parts.push(`заменено: ${diff.replacedCount}`);
+  if (diff.typeChangedCount > 0) parts.push(`смена типа: ${diff.typeChangedCount}`);
+
+  return (
+    <div className="bg-amber-950/60 border-b border-amber-500/40 px-4 py-1.5 flex items-center justify-between gap-3 text-xs text-amber-200 shrink-0">
+      <div className="flex items-center gap-2 min-w-0">
+        <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
+        <div className="truncate" title={diff.details.join('\n')}>
+          <span className="font-bold text-white">Дорожки в QA изменились:</span>{' '}
+          <span className="font-mono">
+            в QA {diff.qaCount}, в тайминге {diff.savedCount}
+          </span>
+          {parts.length > 0 && <span className="text-amber-300"> ({parts.join(', ')})</span>}
+        </div>
+      </div>
+      <div className="flex items-center gap-2 shrink-0">
+        <button
+          type="button"
+          onClick={onSyncWithQA}
+          className="h-7 px-2.5 bg-amber-500 hover:bg-amber-400 text-neutral-950 rounded-lg text-[11px] font-bold transition inline-flex items-center gap-1"
+          title="Пересобрать список дорожек строго по текущему QA (ручная нарезка этого тайминга будет заменена)"
+        >
+          <RefreshCw className="w-3 h-3" />
+          <span>Синхронизировать с QA</span>
+        </button>
+        <button
+          type="button"
+          onClick={onDismiss}
+          className="h-7 px-2 bg-neutral-800 hover:bg-neutral-700 text-neutral-300 rounded-lg text-[11px] font-medium transition"
+        >
+          Скрыть
+        </button>
+      </div>
+    </div>
+  );
+};
+
 export interface TimingIssuesDrawerProps {
   isOpen: boolean;
   timingIssues: TimingIssue[];

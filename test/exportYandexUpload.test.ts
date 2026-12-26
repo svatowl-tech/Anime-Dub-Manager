@@ -129,4 +129,48 @@ describe('ExportYandexUploadService clean deliverables & role folder upload', ()
     expect(store['episodes.json'][0].yandexUrl).toBe('https://disk.yandex.ru/d/CLEAN_FOLDER_LINK_123');
     expect(store['episodes.json'][0].yandexUrlSoundEngineer).toBe('https://disk.yandex.ru/d/CLEAN_FOLDER_LINK_123');
   });
+
+  it('skips unchanged files matching remote size+MD5 and uploads new files without hard 10-minute timeout', async () => {
+    const crypto = await import('node:crypto');
+    const exportDir = path.join(tmpRoot, 'se_resume');
+    await fs.mkdir(exportDir, { recursive: true });
+
+    const videoBuf = Buffer.alloc(2048, 42);
+    const audioBuf = Buffer.alloc(1024, 99);
+    const videoMd5 = crypto.createHash('md5').update(videoBuf).digest('hex');
+
+    await fs.writeFile(path.join(exportDir, 'already_uploaded.mp4'), videoBuf);
+    await fs.writeFile(path.join(exportDir, 'needs_upload.wav'), audioBuf);
+
+    const uploadedOptions: Array<{ name: string; opts: any }> = [];
+    const fakeYandexService = {
+      cleanFolderExcept: async () => [],
+      listFolder: async () => [
+        { type: 'file', name: 'already_uploaded.mp4', size: videoBuf.length, md5: videoMd5 },
+        { type: 'file', name: 'needs_upload.wav', size: audioBuf.length, md5: '0'.repeat(32) },
+      ],
+      uploadFile: async (_token: string, localPath: string, _remotePath: string, opts: any) => {
+        uploadedOptions.push({ name: path.basename(localPath), opts });
+      },
+      publishAndGetPublicUrl: async () => ({ publicUrl: 'https://disk.yandex.ru/d/RESUMED_OK' }),
+    };
+
+    const res = await ExportYandexUploadService.uploadExportAndResolveLink({
+      episode: { id: 'ep-9', projectId: 'p-1', number: 9, status: 'SOUND_ENGINEERING' },
+      exportDir,
+      role: 'SOUND_ENGINEER',
+      config: { yandexToken: 'token-ok' },
+      getData: async () => [],
+      saveData: async () => {},
+      projectsData: [{ id: 'p-1', title: 'Item' }],
+      yandexService: fakeYandexService,
+    });
+
+    expect(res.yandexUrl).toBe('https://disk.yandex.ru/d/RESUMED_OK');
+    expect(uploadedOptions).toHaveLength(1);
+    expect(uploadedOptions[0].name).toBe('needs_upload.wav');
+    expect(uploadedOptions[0].opts.timeoutMs).toBe(0);
+    expect(uploadedOptions[0].opts.stallTimeoutMs).toBeGreaterThan(0);
+    expect(uploadedOptions[0].opts.retries).toBeGreaterThanOrEqual(2);
+  });
 });

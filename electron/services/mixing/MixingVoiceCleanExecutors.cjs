@@ -251,7 +251,7 @@ class MixingVoiceCleanExecutors {
         if (preserveFormants) {
           filterChain += `,equalizer=f=3400:t=q:w=1.2:g=1.2,equalizer=f=10500:t=h:g=0.8`;
         }
-        filterChain += `[filt]; [orig]volume=${dryVal}[dry]; [filt]volume=${wetVal}[wet]; [dry][wet]amix=inputs=2:duration=first:dropout_transition=0`;
+        filterChain += `[filt]; [orig]volume=${dryVal}[dry]; [filt]volume=${wetVal}[wet]; [dry][wet]amix=inputs=2:duration=first:dropout_transition=0:normalize=0`;
       } else {
         filterChain = `highpass=f=65,afftdn=nr=${fftNr.toFixed(1)}:nf=${fftFloor}:tn=${tnVal}:tr=${trVal}:om=o`;
         if (preserveFormants) {
@@ -428,7 +428,7 @@ class MixingVoiceCleanExecutors {
         if (preserveBody) {
           filterChain += `,equalizer=f=260:t=q:w=1.0:g=1.0,equalizer=f=420:t=q:w=1.2:g=0.8`;
         }
-        filterChain += `[filt]; [orig]volume=${dryVal}[dry]; [filt]volume=${wetVal}[wet]; [dry][wet]amix=inputs=2:duration=first:dropout_transition=0`;
+        filterChain += `[filt]; [orig]volume=${dryVal}[dry]; [filt]volume=${wetVal}[wet]; [dry][wet]amix=inputs=2:duration=first:dropout_transition=0:normalize=0`;
       } else {
         filterChain = `highpass=f=60,afftdn=nr=${nrAmount}:nf=-52:tn=${tnVal}:tr=${trVal}:om=o,equalizer=f=3200:t=q:w=2.0:g=${notchGain},equalizer=f=4800:t=q:w=2.5:g=${notchGain}`;
         if (preserveBody) {
@@ -601,7 +601,7 @@ class MixingVoiceCleanExecutors {
     if (instBlend < 100.0) {
       const origWeight = (1.0 - instBlend / 100.0).toFixed(2);
       const vocWeight = (instBlend / 100.0).toFixed(2);
-      vocFilters = `asplit[orig_audio][to_filt]; [to_filt]${vocFilters}[filtered_vocal]; [orig_audio]volume=${origWeight}[dry]; [filtered_vocal]volume=${vocWeight}[wet]; [dry][wet]amix=inputs=2:duration=first:dropout_transition=0`;
+      vocFilters = `asplit[orig_audio][to_filt]; [to_filt]${vocFilters}[filtered_vocal]; [orig_audio]volume=${origWeight}[dry]; [filtered_vocal]volume=${vocWeight}[wet]; [dry][wet]amix=inputs=2:duration=first:dropout_transition=0:normalize=0`;
     }
 
     const results = [];
@@ -630,7 +630,12 @@ class MixingVoiceCleanExecutors {
     results.push({ name: vocalsName, path: vocalsPath, size: vocSt.size, type: 'vocals' });
 
     const notchDepth = -(sensitivity * 2.5).toFixed(1);
-    const instFilters = `highpass=f=25,equalizer=f=1000:t=q:w=1.0:g=${(notchDepth * 0.4).toFixed(1)},equalizer=f=3200:t=q:w=2.0:g=${notchDepth}`;
+    let instFilters = `highpass=f=25,equalizer=f=1000:t=q:w=1.0:g=${(notchDepth * 0.4).toFixed(1)},equalizer=f=3200:t=q:w=2.0:g=${notchDepth}`;
+    if (instBlend < 100.0) {
+      const origWeight = (1.0 - instBlend / 100.0).toFixed(2);
+      const instWeight = (instBlend / 100.0).toFixed(2);
+      instFilters = `asplit[orig_inst][to_inst]; [to_inst]${instFilters}[filtered_inst]; [orig_inst]volume=${origWeight}[dry_i]; [filtered_inst]volume=${instWeight}[wet_i]; [dry_i][wet_i]amix=inputs=2:duration=first:dropout_transition=0:normalize=0`;
+    }
 
     const instCmd = ffmpeg(sourceAudioPath)
       .audioFilters(instFilters)

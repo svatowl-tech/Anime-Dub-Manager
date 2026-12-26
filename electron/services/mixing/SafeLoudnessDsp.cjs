@@ -387,16 +387,23 @@ function buildSafePhraseLevelerFilter({
   }
 
   // Default: zero-lookahead speech-only compand curve (immune to pre-phrase Gaussian noise bursts).
-  // Clamp compand release tighter than gate release so tails return cleanly to attenuated pause floor.
+  // Map frameLenMs -> envelope attack/release scale, gaussSize -> soft-knee width, compress -> quiet-speech lift strength.
+  const safeFrameLen = clamp(frameLenMs, 50, 1000, 200);
+  const frameScale = clamp(safeFrameLen / 200.0, 0.55, 1.55, 1.0);
+  const safeGauss = clamp(gaussSize, 3, 61, 25);
+  const gaussKneeDelta = ((safeGauss - 25.0) / 36.0) * 1.4; // smoother knee for wider gaussSize
+  const safeCompress = clamp(compress, 0.5, 30.0, 9.0);
+  const compressLiftFactor = clamp(0.65 + (safeCompress / 20.0) * 0.55, 0.65, 1.25, 1.0);
+  const effectiveMaxBoost = clamp(safeMaxBoostDb * compressLiftFactor, 0.5, safeMaxBoostDb, safeMaxBoostDb);
   const compand = buildSafeSpeechCompandFilter({
     gateThresholdDb,
     targetLevelDb,
-    maxBoostDb: safeMaxBoostDb,
+    maxBoostDb: effectiveMaxBoost,
     maxCutDb: safeMaxCutDb,
     peakCeilingDb: safeCeilingDb,
-    attackMs: Math.max(12, Math.min(30, attackMs)),
-    releaseMs: Math.max(120, Math.min(180, Math.round(releaseMs * 0.72))),
-    softKnee: Math.max(3.0, Math.min(5.0, knee)),
+    attackMs: Math.max(10, Math.min(35, Math.round(attackMs * frameScale))),
+    releaseMs: Math.max(100, Math.min(260, Math.round(releaseMs * 0.72 * frameScale))),
+    softKnee: Math.max(2.0, Math.min(6.0, knee + gaussKneeDelta)),
   });
 
   const coreFilter = [gateFilter, compand.filter, limiterFilter].join(',');
@@ -408,8 +415,8 @@ function buildSafePhraseLevelerFilter({
       gateThresholdDb,
       pauseAttenDb: Number(pauseAttenDb),
       preGainDb: 0.0,
-      dynMaxGainDb: Number(safeMaxBoostDb.toFixed(1)),
-      dynMaxGainLinear: Number(dbToLinear(safeMaxBoostDb).toFixed(2)),
+      dynMaxGainDb: Number(effectiveMaxBoost.toFixed(1)),
+      dynMaxGainLinear: Number(dbToLinear(effectiveMaxBoost).toFixed(2)),
       dynThresholdDb: compand.meta.holdDb,
       dynThresholdLinear: Number(dbToLinear(compand.meta.holdDb).toFixed(4)),
       peakCeilingDb: safeCeilingDb,

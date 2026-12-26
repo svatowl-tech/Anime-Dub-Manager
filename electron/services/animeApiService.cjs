@@ -379,11 +379,231 @@ async function getEpisodesMetadata(title, originalTitle, anime365Id) {
   return metadataMap;
 }
 
+function hasCyrillic(value) {
+  return /[\u0400-\u04FF]/.test(String(value || ''));
+}
+
+function isValidOriginalTitle(value) {
+  const trimmed = String(value || '').trim();
+  if (!trimmed) return false;
+  if (hasCyrillic(trimmed)) return false;
+  return /[a-z]/i.test(trimmed);
+}
+
+function pickOriginalTitleFromAnime365(seriesDetails) {
+  if (!seriesDetails || typeof seriesDetails !== 'object') return '';
+  const candidates = [
+    seriesDetails.titles?.en,
+    seriesDetails.titles?.romaji,
+    seriesDetails.title
+  ];
+  for (const candidate of candidates) {
+    if (isValidOriginalTitle(candidate)) {
+      return String(candidate).trim();
+    }
+  }
+  return '';
+}
+
+function pickOriginalTitleFromShikimori(item) {
+  if (!item || typeof item !== 'object') return '';
+  const englishList = Array.isArray(item.english) ? item.english : [];
+  const candidates = [
+    ...englishList,
+    item.name
+  ];
+  for (const candidate of candidates) {
+    if (isValidOriginalTitle(candidate)) {
+      return String(candidate).trim();
+    }
+  }
+  return '';
+}
+
+function pickOriginalTitleFromJikan(item) {
+  if (!item || typeof item !== 'object') return '';
+  const candidates = [
+    item.title_english,
+    item.title
+  ];
+  for (const candidate of candidates) {
+    if (isValidOriginalTitle(candidate)) {
+      return String(candidate).trim();
+    }
+  }
+  return '';
+}
+
+function parseLinksObject(links) {
+  if (!links) return {};
+  if (typeof links === 'object' && !Array.isArray(links)) return links;
+  if (typeof links === 'string') {
+    try {
+      const parsed = JSON.parse(links);
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+    } catch (_) {
+      return {};
+    }
+  }
+  return {};
+}
+
+function extractShikimoriId(url) {
+  const match = String(url || '').match(/animes\/[a-z]*(\d+)/i);
+  return match ? match[1] : null;
+}
+
+function extractMalId(url) {
+  const match = String(url || '').match(/anime\/(\d+)/i);
+  return match ? match[1] : null;
+}
+
+function isDirectTorrentQuery(query) {
+  const trimmed = String(query || '').trim();
+  return (
+    trimmed.startsWith('magnet:?') ||
+    trimmed.startsWith('http://') ||
+    trimmed.startsWith('https://') ||
+    /^[0-9a-fA-F]{40}$/.test(trimmed)
+  );
+}
+
+function splitQueryAndEpisode(query) {
+  const trimmed = String(query || '').trim().replace(/\s+/g, ' ');
+  const match = trimmed.match(/^(.*?)\s+(\d{1,4})$/);
+  if (match && match[1] && !/^\d+$/.test(match[1])) {
+    return { baseTitle: match[1].trim(), episodePart: match[2] };
+  }
+  return { baseTitle: trimmed, episodePart: '' };
+}
+
+function normalizeTitleForCompare(value) {
+  return String(value || '')
+    .toLowerCase()
+    .replace(/ё/g, 'е')
+    .replace(/[^a-z0-9а-я]+/gi, ' ')
+    .trim();
+}
+
+function pickBestSearchMatch(results, query) {
+  if (!Array.isArray(results) || results.length === 0) return null;
+  const normQ = normalizeTitleForCompare(query);
+  if (!normQ) return results[0];
+  return (
+    results.find(item => {
+      const names = [item.russian, item.name, item.title_english, item.title];
+      return names.some(n => normalizeTitleForCompare(n) === normQ);
+    }) || results[0]
+  );
+}
+
+async function resolveOriginalTitleFromApis({
+  title = '',
+  originalTitle = '',
+  anime365Details = null,
+  links = null,
+  httpClient = null
+} = {}) {
+  if (isValidOriginalTitle(originalTitle)) {
+    return String(originalTitle).trim();
+  }
+
+  const fromAnime365 = pickOriginalTitleFromAnime365(anime365Details);
+  if (fromAnime365) {
+    return fromAnime365;
+  }
+
+  const client = httpClient || axiosInstance;
+  const parsedLinks = parseLinksObject(links);
+  const searchQueries = Array.from(
+    new Set(
+      [originalTitle, title]
+        .map(v => String(v || '').trim())
+        .filter(Boolean)
+    )
+  );
+
+  // 1. Shikimori direct ID lookup
+  const shikiId = extractShikimoriId(parsedLinks.shikimori);
+  if (shikiId) {
+    try {
+      const res = await client.get(`${SHIKIMORI_BASE}/animes/${shikiId}`, { timeout: 4000 });
+      const resolved = pickOriginalTitleFromShikimori(res?.data);
+      if (resolved) return resolved;
+    } catch (err) {
+      console.error('[OriginalTitle] Shikimori ID lookup failed:', err.message);
+    }
+  }
+
+  // 2. Shikimori search lookup (+ details call to prefer English title if available)
+  for (const q of searchQueries) {
+    try {
+      const searchRes = await client.get(`${SHIKIMORI_BASE}/animes`, {
+        params: { search: q, limit: 5 },
+        timeout: 4000
+      });
+      const match = pickBestSearchMatch(searchRes?.data, q);
+      if (match) {
+        if (match.id) {
+          try {
+            const detailRes = await client.get(`${SHIKIMORI_BASE}/animes/${match.id}`, { timeout: 4000 });
+            const fromDetails = pickOriginalTitleFromShikimori(detailRes?.data);
+            if (fromDetails) return fromDetails;
+          } catch (_) {
+            // Fall through to search result fields
+          }
+        }
+        const fromMatch = pickOriginalTitleFromShikimori(match);
+        if (fromMatch) return fromMatch;
+      }
+    } catch (err) {
+      console.error('[OriginalTitle] Shikimori search failed:', err.message);
+    }
+  }
+
+  // 3. Jikan (MyAnimeList) direct ID lookup
+  const malId = extractMalId(parsedLinks.mal);
+  if (malId) {
+    try {
+      const res = await client.get(`${JIKAN_BASE}/anime/${malId}`, { timeout: 4000 });
+      const resolved = pickOriginalTitleFromJikan(res?.data?.data);
+      if (resolved) return resolved;
+    } catch (err) {
+      console.error('[OriginalTitle] Jikan ID lookup failed:', err.message);
+    }
+  }
+
+  // 4. Jikan search lookup
+  for (const q of searchQueries) {
+    try {
+      const res = await client.get(`${JIKAN_BASE}/anime`, {
+        params: { q, limit: 5 },
+        timeout: 4000
+      });
+      const match = pickBestSearchMatch(res?.data?.data, q);
+      const resolved = pickOriginalTitleFromJikan(match);
+      if (resolved) return resolved;
+    } catch (err) {
+      console.error('[OriginalTitle] Jikan search failed:', err.message);
+    }
+  }
+
+  return '';
+}
+
 module.exports = {
   searchAnime,
   getAnimeDetails,
   getAnimeCharacters,
   getNextEpisodeDate,
   getEpisodeTitle,
-  getEpisodesMetadata
+  getEpisodesMetadata,
+  hasCyrillic,
+  isValidOriginalTitle,
+  pickOriginalTitleFromAnime365,
+  pickOriginalTitleFromShikimori,
+  pickOriginalTitleFromJikan,
+  isDirectTorrentQuery,
+  splitQueryAndEpisode,
+  resolveOriginalTitleFromApis
 };

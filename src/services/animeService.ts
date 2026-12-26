@@ -350,7 +350,7 @@ export const checkNewEpisodesForProject = async (project: Project, forceRefresh 
         // Fallback to Nyaa below if originalTitle is present
       }
 
-      if (project.originalTitle) {
+      if (project.originalTitle && !/[\u0400-\u04FF]/.test(project.originalTitle)) {
         try {
           const results = await ipcSafe.invoke('search-nyaa-torrents', {
             query: project.originalTitle,

@@ -179,11 +179,12 @@ class WhisperXDiarizationService {
       // 5. Запуск дочернего процесса WhisperX
       await new Promise((resolve, reject) => {
         const ModelMirrorService = require('./ModelMirrorService.cjs');
-        const env = {
+        const { applyLegacyCpuEnv } = require('../lib/cpuCompat.cjs');
+        const env = applyLegacyCpuEnv({
           ...process.env,
           ...ModelMirrorService.getAiModelsEnv(),
           PYTHONIOENCODING: 'utf-8',
-        };
+        });
         if (effectiveToken) {
           env.HF_TOKEN = effectiveToken;
         }
@@ -485,11 +486,12 @@ class WhisperXDiarizationService {
       // 4. Запуск дочернего процесса WhisperX
       await new Promise((resolve, reject) => {
         const ModelMirrorService = require('./ModelMirrorService.cjs');
-        const env = {
+        const { applyLegacyCpuEnv } = require('../lib/cpuCompat.cjs');
+        const env = applyLegacyCpuEnv({
           ...process.env,
           ...ModelMirrorService.getAiModelsEnv(),
           PYTHONIOENCODING: 'utf-8',
-        };
+        });
         env.HF_TOKEN = tokenToUse;
         const ffmpegExec = getFfmpegPath();
         if (ffmpegExec) {

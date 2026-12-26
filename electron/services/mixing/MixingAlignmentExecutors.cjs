@@ -246,20 +246,22 @@ class MixingAlignmentExecutors {
           logFn(`  Фонетический отчет зафиксировал ${mfaReport.length} реплик. Проверка потребности подгонки тайм-стретча...`);
           
           let adjustedCount = 0;
+          let ratioSum = 0;
           for (const item of mfaReport) {
             const ratio = item.timeStretchRatio || 1.0;
             const drift = Math.abs(item.lipsyncDriftMs || 0.0);
             const conf = item.confidence || 0.0;
 
-            if (drift > maxDriftMs && conf >= confidenceThreshold && ratio !== 1.0) {
+            if (drift > maxDriftMs && conf >= confidenceThreshold && Math.abs(ratio - 1.0) > 0.005) {
               adjustedCount++;
-              logFn(`    • РЕПЛИКА "${item.text || item.phraseId}": drift=${item.lipsyncDriftMs}ms, ratio=${ratio}`, 'debug');
+              ratioSum += ratio;
+              logFn(`    • РЕПЛИКА "${item.text || item.phraseId}": drift=${item.lipsyncDriftMs}ms, conf=${conf}, ratio=${ratio}`, 'debug');
             }
           }
 
           if (adjustedCount > 0) {
-            logFn(`  Обнаружен рассинхрон в ${adjustedCount} репликах. Применение сбалансированной подгонки длительности (atempo [${minTimeStretch}..${maxTimeStretch}])...`);
-            const averageRatio = mfaReport.reduce((acc, cur) => acc + (cur.timeStretchRatio || 1.0), 0) / mfaReport.length;
+            logFn(`  Обнаружен рассинхрон в ${adjustedCount} репликах (confidence >= ${confidenceThreshold}). Применение сбалансированной подгонки длительности (atempo [${minTimeStretch}..${maxTimeStretch}])...`);
+            const averageRatio = ratioSum / adjustedCount;
             const clampedAvgRatio = Math.max(minTimeStretch, Math.min(maxTimeStretch, averageRatio));
 
             if (Math.abs(clampedAvgRatio - 1.0) > 0.01) {

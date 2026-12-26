@@ -1,5 +1,7 @@
 const path = require('path');
 const fs = require('fs/promises');
+const fsSync = require('fs');
+const crypto = require('crypto');
 const log = require('electron-log');
 const YandexDiskService = require('./YandexDiskService.cjs');
 const { sanitizeFolderName } = require('../lib/pathSanitizer.cjs');
@@ -209,10 +211,62 @@ async function uploadExportAndResolveLink({
     files.map(f => f.fileName)
   );
 
+  const computeFileMd5 = (filePath) => new Promise((resolve, reject) => {
+    const hash = crypto.createHash('md5');
+    const stream = fsSync.createReadStream(filePath);
+    stream.on('data', (chunk) => hash.update(chunk));
+    stream.on('end', () => resolve(hash.digest('hex').toLowerCase()));
+    stream.on('error', reject);
+  });
+
+  const formatMb = (bytes) => `${(Math.max(0, bytes) / (1024 * 1024)).toFixed(1)} МБ`;
+
+  const existingRemoteByName = new Map();
+  if (typeof service.listFolder === 'function') {
+    try {
+      const remoteItems = await service.listFolder(token, remoteFolder);
+      for (const item of remoteItems || []) {
+        if (item && item.type === 'file' && item.name) {
+          existingRemoteByName.set(String(item.name), item);
+        }
+      }
+    } catch (_) {
+      // Non-fatal: proceed with full upload if listing fails
+    }
+  }
+
   let completedBytesBeforeFile = 0;
   for (let i = 0; i < files.length; i++) {
     const file = files[i];
     const remoteFilePath = `${remoteFolder}/${file.fileName}`;
+
+    // Skip re-uploading files already present on Yandex.Disk with identical size and MD5
+    const existingRemote = existingRemoteByName.get(file.fileName);
+    if (
+      existingRemote &&
+      Number(existingRemote.size) === Number(file.sizeBytes) &&
+      typeof existingRemote.md5 === 'string' &&
+      existingRemote.md5.length === 32
+    ) {
+      try {
+        const localMd5 = await computeFileMd5(file.localPath);
+        if (localMd5 === existingRemote.md5.toLowerCase()) {
+          log.info(`[ExportYandexUploadService] Skipping unchanged file already on Yandex.Disk: ${file.fileName}`);
+          completedBytesBeforeFile += file.sizeBytes;
+          emitProgress({
+            stage: 'uploading',
+            currentFileIndex: i + 1,
+            currentFileName: file.fileName,
+            uploadedBytes: completedBytesBeforeFile,
+            percent: Math.min(90, 5 + Math.round((completedBytesBeforeFile / Math.max(1, totalBytes)) * 85)),
+            message: `Уже загружено (${i + 1}/${files.length}): ${file.fileName}`
+          });
+          continue;
+        }
+      } catch (_) {
+        // Proceed with upload if MD5 check fails
+      }
+    }
 
     emitProgress({
       stage: 'uploading',
@@ -220,13 +274,16 @@ async function uploadExportAndResolveLink({
       currentFileName: file.fileName,
       uploadedBytes: completedBytesBeforeFile,
       percent: 5 + Math.round((completedBytesBeforeFile / Math.max(1, totalBytes)) * 85),
-      message: `Загрузка на Яндекс.Диск (${i + 1}/${files.length}): ${file.fileName}`
+      message: `Загрузка на Яндекс.Диск (${i + 1}/${files.length}): ${file.fileName} (0.0 / ${formatMb(file.sizeBytes)})`
     });
 
     await service.uploadFile(token, file.localPath, remoteFilePath, {
-      timeoutMs: 600000,
+      timeoutMs: 0,
+      stallTimeoutMs: 180000,
+      retries: 3,
       onUploadProgress: (fileLoadedBytes) => {
-        const cumulative = completedBytesBeforeFile + Math.min(fileLoadedBytes, file.sizeBytes);
+        const clampedLoaded = Math.min(fileLoadedBytes, file.sizeBytes);
+        const cumulative = completedBytesBeforeFile + clampedLoaded;
         const pct = 5 + Math.round((cumulative / Math.max(1, totalBytes)) * 85);
         emitProgress({
           stage: 'uploading',
@@ -234,7 +291,7 @@ async function uploadExportAndResolveLink({
           currentFileName: file.fileName,
           uploadedBytes: cumulative,
           percent: Math.min(90, pct),
-          message: `Загрузка на Яндекс.Диск (${i + 1}/${files.length}): ${file.fileName}`
+          message: `Загрузка на Яндекс.Диск (${i + 1}/${files.length}): ${file.fileName} (${formatMb(clampedLoaded)} / ${formatMb(file.sizeBytes)})`
         });
       }
     });

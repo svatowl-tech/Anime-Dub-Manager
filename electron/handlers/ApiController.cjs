@@ -41,13 +41,23 @@ function registerApiHandlers(getData, saveData, mainWindow, taskQueue) {
   ipcMain.handle('anime365-update-project-data', wrapIpcHandler(async (event, { projectId }) => {
     if (!projectId) throw new Error('Missing project ID');
     const Anime365Service = require('../services/Anime365Service.cjs');
-    const { getNextEpisodeDate, getEpisodesMetadata } = require('../services/animeApiService.cjs');
+    const {
+      getNextEpisodeDate,
+      getEpisodesMetadata,
+      isValidOriginalTitle,
+      resolveOriginalTitleFromApis
+    } = require('../services/animeApiService.cjs');
     const projects = await getData('projects.json');
     const projectIndex = projects.findIndex(p => p.id === projectId);
     if (projectIndex === -1) throw new Error('Project not found');
     
     const project = projects[projectIndex];
     let anime365Id = project.anime365Id;
+    let seriesDetails = null;
+    let existingLinks = {};
+    try {
+      if (project.links) existingLinks = JSON.parse(project.links);
+    } catch(e) {}
     
     if (!anime365Id) {
       log.info(`[Anime365] Attempting auto-matching for project: ${project.title}`);
@@ -60,7 +70,7 @@ function registerApiHandlers(getData, saveData, mainWindow, taskQueue) {
     
     if (anime365Id) {
       log.info(`[Anime365] Fetching details for matched series: ${anime365Id}`);
-      const seriesDetails = await Anime365Service.getSeriesByID(anime365Id);
+      seriesDetails = await Anime365Service.getSeriesByID(anime365Id);
       if (seriesDetails) {
         project.synopsis = seriesDetails.descriptions?.[0]?.value || project.synopsis;
         project.posterUrl = seriesDetails.posterUrl || project.posterUrl;
@@ -71,11 +81,6 @@ function registerApiHandlers(getData, saveData, mainWindow, taskQueue) {
         if (seriesDetails.year) {
           project.year = seriesDetails.year;
         }
-
-        let existingLinks = {};
-        try {
-          if (project.links) existingLinks = JSON.parse(project.links);
-        } catch(e) {}
         
         if (seriesDetails.url) {
           existingLinks['anime365'] = seriesDetails.url;
@@ -100,10 +105,32 @@ function registerApiHandlers(getData, saveData, mainWindow, taskQueue) {
       }
     }
 
+    // 0. Ensure originalTitle (English/Romaji) is populated and not stuck empty or Cyrillic
+    if (!isValidOriginalTitle(project.originalTitle)) {
+      try {
+        const resolvedOriginal = await resolveOriginalTitleFromApis({
+          title: project.title,
+          originalTitle: project.originalTitle,
+          anime365Details: seriesDetails,
+          links: existingLinks
+        });
+        if (resolvedOriginal && isValidOriginalTitle(resolvedOriginal)) {
+          log.info(`[Anime365] Updated originalTitle for "${project.title}": "${project.originalTitle || ''}" -> "${resolvedOriginal}"`);
+          project.originalTitle = resolvedOriginal;
+        }
+      } catch (e) {
+        log.error('[Anime365] Error resolving originalTitle:', e.message);
+      }
+    }
+
+    const effectiveOriginalForSearch = isValidOriginalTitle(project.originalTitle)
+      ? project.originalTitle
+      : project.title;
+
     // 1. Fetch next episode date automatically of this anime
     try {
-      log.info(`[Anime365] Fetching next episode date for project: ${project.originalTitle || project.title}`);
-      const nextEp = await getNextEpisodeDate(project.originalTitle || project.title);
+      log.info(`[Anime365] Fetching next episode date for project: ${effectiveOriginalForSearch}`);
+      const nextEp = await getNextEpisodeDate(effectiveOriginalForSearch);
       if (nextEp) {
         project.nextEpisodeDate = nextEp;
       }
@@ -114,7 +141,7 @@ function registerApiHandlers(getData, saveData, mainWindow, taskQueue) {
     // 2. Fetch metadata (titles, real broadcast dates) for ALL episodes
     try {
       log.info(`[Anime365] Fetching episodes metadata for project: ${project.title}`);
-      const meta = await getEpisodesMetadata(project.title, project.originalTitle, project.anime365Id);
+      const meta = await getEpisodesMetadata(project.title, effectiveOriginalForSearch, project.anime365Id);
       
       const episodes = await getData('episodes.json');
       let updatedEpisodesCount = 0;
@@ -205,6 +232,64 @@ function registerApiHandlers(getData, saveData, mainWindow, taskQueue) {
     } catch (_) {}
     
     return project;
+  }));
+
+  // Resolve and optionally persist English/original anime title for existing projects
+  ipcMain.handle('resolve-original-title', wrapIpcHandler(async (event, { projectId, title, originalTitle, links } = {}) => {
+    const Anime365Service = require('../services/Anime365Service.cjs');
+    const { isValidOriginalTitle, resolveOriginalTitleFromApis } = require('../services/animeApiService.cjs');
+
+    if (projectId) {
+      const projects = await getData('projects.json');
+      const projectIndex = projects.findIndex(p => p.id === projectId);
+      if (projectIndex !== -1) {
+        const project = projects[projectIndex];
+        if (isValidOriginalTitle(project.originalTitle)) {
+          return { originalTitle: project.originalTitle.trim(), updated: false };
+        }
+
+        let anime365Details = null;
+        try {
+          let anime365Id = project.anime365Id;
+          if (!anime365Id) {
+            const matched = await Anime365Service.matchProjectToSeries(project.title, project.originalTitle);
+            if (matched) {
+              anime365Id = matched.id;
+              project.anime365Id = anime365Id;
+            }
+          }
+          if (anime365Id) {
+            anime365Details = await Anime365Service.getSeriesByID(anime365Id);
+          }
+        } catch (err) {
+          log.warn('[OriginalTitle] Anime365 lookup failed:', err.message);
+        }
+
+        const resolved = await resolveOriginalTitleFromApis({
+          title: project.title || title,
+          originalTitle: project.originalTitle || originalTitle,
+          anime365Details,
+          links: project.links || links
+        });
+
+        if (resolved && isValidOriginalTitle(resolved)) {
+          project.originalTitle = resolved;
+          project.updatedAt = new Date().toISOString();
+          projects[projectIndex] = project;
+          await saveData('projects.json', projects);
+          try {
+            const { upsertProjectDomainStores } = require('../services/ProjectDomainStoreService.cjs');
+            await upsertProjectDomainStores(getData, saveData, project, { forceOverwrite: true });
+          } catch (_) {}
+          log.info(`[OriginalTitle] Resolved & saved for "${project.title}" -> "${resolved}"`);
+          return { originalTitle: resolved, updated: true };
+        }
+        return { originalTitle: '', updated: false };
+      }
+    }
+
+    const resolved = await resolveOriginalTitleFromApis({ title, originalTitle, links });
+    return { originalTitle: isValidOriginalTitle(resolved) ? resolved : '', updated: false };
   }));
 
   // Anime 365 Direct Video/Raw Downloader map
@@ -1369,7 +1454,12 @@ function registerApiHandlers(getData, saveData, mainWindow, taskQueue) {
       targetProject = projects.find(p => p.id === projectId);
       if (targetProject) {
         effectiveTitle = effectiveTitle || targetProject.title;
-        effectiveOrig = effectiveOrig || targetProject.originalTitle;
+        const { isValidOriginalTitle } = require('../services/animeApiService.cjs');
+        if (!isValidOriginalTitle(effectiveOrig) && isValidOriginalTitle(targetProject.originalTitle)) {
+          effectiveOrig = targetProject.originalTitle;
+        } else {
+          effectiveOrig = effectiveOrig || targetProject.originalTitle;
+        }
         if (targetProject.links) {
           try {
             const parsed = JSON.parse(targetProject.links);
