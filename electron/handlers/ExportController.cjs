@@ -762,7 +762,8 @@ function registerExportHandlers(getData, mainWindow, saveData = null) {
                 timingMetadata,
                 renderFromClips: true,
                 exactTimelineRender: true,
-                timingExport: true
+                timingExport: true,
+                allowTimeStretch: cleanPhrases.some(p => Boolean(p.timeFitApplied) || (p.playbackRate || p.timeStretch || 1.0) > 1.005)
               });
             } catch (renderErr) {
               log.error(`[ExportController] Ошибка рендеринга ${outFilename}, выполняется резервное копирование оригинала:`, renderErr);
@@ -1449,7 +1450,8 @@ function registerExportHandlers(getData, mainWindow, saveData = null) {
               timingMetadata,
               renderFromClips: true,
               exactTimelineRender: true,
-              timingExport: true
+              timingExport: true,
+              allowTimeStretch: cleanPhrases.some(p => Boolean(p.timeFitApplied) || (p.playbackRate || p.timeStretch || 1.0) > 1.005)
             });
           } catch (renderErr) {
             log.error(`[ExportController] Ошибка рендеринга ${outFilename} для Сведения, выполняется резервное копирование оригинала:`, renderErr);

@@ -105,22 +105,21 @@ function registerApiHandlers(getData, saveData, mainWindow, taskQueue) {
       }
     }
 
-    // 0. Ensure originalTitle (English/Romaji) is populated and not stuck empty or Cyrillic
-    if (!isValidOriginalTitle(project.originalTitle)) {
-      try {
-        const resolvedOriginal = await resolveOriginalTitleFromApis({
-          title: project.title,
-          originalTitle: project.originalTitle,
-          anime365Details: seriesDetails,
-          links: existingLinks
-        });
-        if (resolvedOriginal && isValidOriginalTitle(resolvedOriginal)) {
-          log.info(`[Anime365] Updated originalTitle for "${project.title}": "${project.originalTitle || ''}" -> "${resolvedOriginal}"`);
-          project.originalTitle = resolvedOriginal;
-        }
-      } catch (e) {
-        log.error('[Anime365] Error resolving originalTitle:', e.message);
+    // 0. Refresh originalTitle preferring Japanese title in Latin script (romaji)
+    try {
+      const resolvedOriginal = await resolveOriginalTitleFromApis({
+        title: project.title,
+        originalTitle: project.originalTitle,
+        anime365Details: seriesDetails,
+        links: existingLinks,
+        forceRefresh: true
+      });
+      if (resolvedOriginal && isValidOriginalTitle(resolvedOriginal) && resolvedOriginal !== project.originalTitle) {
+        log.info(`[Anime365] Updated originalTitle for "${project.title}": "${project.originalTitle || ''}" -> "${resolvedOriginal}"`);
+        project.originalTitle = resolvedOriginal;
       }
+    } catch (e) {
+      log.error('[Anime365] Error resolving originalTitle:', e.message);
     }
 
     const effectiveOriginalForSearch = isValidOriginalTitle(project.originalTitle)
@@ -234,8 +233,8 @@ function registerApiHandlers(getData, saveData, mainWindow, taskQueue) {
     return project;
   }));
 
-  // Resolve and optionally persist English/original anime title for existing projects
-  ipcMain.handle('resolve-original-title', wrapIpcHandler(async (event, { projectId, title, originalTitle, links } = {}) => {
+  // Resolve and optionally persist Japanese romaji original anime title for existing projects
+  ipcMain.handle('resolve-original-title', wrapIpcHandler(async (event, { projectId, title, originalTitle, links, forceRefresh = false } = {}) => {
     const Anime365Service = require('../services/Anime365Service.cjs');
     const { isValidOriginalTitle, resolveOriginalTitleFromApis } = require('../services/animeApiService.cjs');
 
@@ -244,7 +243,7 @@ function registerApiHandlers(getData, saveData, mainWindow, taskQueue) {
       const projectIndex = projects.findIndex(p => p.id === projectId);
       if (projectIndex !== -1) {
         const project = projects[projectIndex];
-        if (isValidOriginalTitle(project.originalTitle)) {
+        if (!forceRefresh && isValidOriginalTitle(project.originalTitle)) {
           return { originalTitle: project.originalTitle.trim(), updated: false };
         }
 
@@ -269,26 +268,30 @@ function registerApiHandlers(getData, saveData, mainWindow, taskQueue) {
           title: project.title || title,
           originalTitle: project.originalTitle || originalTitle,
           anime365Details,
-          links: project.links || links
+          links: project.links || links,
+          forceRefresh
         });
 
         if (resolved && isValidOriginalTitle(resolved)) {
-          project.originalTitle = resolved;
-          project.updatedAt = new Date().toISOString();
-          projects[projectIndex] = project;
-          await saveData('projects.json', projects);
-          try {
-            const { upsertProjectDomainStores } = require('../services/ProjectDomainStoreService.cjs');
-            await upsertProjectDomainStores(getData, saveData, project, { forceOverwrite: true });
-          } catch (_) {}
-          log.info(`[OriginalTitle] Resolved & saved for "${project.title}" -> "${resolved}"`);
-          return { originalTitle: resolved, updated: true };
+          if (resolved !== project.originalTitle) {
+            project.originalTitle = resolved;
+            project.updatedAt = new Date().toISOString();
+            projects[projectIndex] = project;
+            await saveData('projects.json', projects);
+            try {
+              const { upsertProjectDomainStores } = require('../services/ProjectDomainStoreService.cjs');
+              await upsertProjectDomainStores(getData, saveData, project, { forceOverwrite: true });
+            } catch (_) {}
+            log.info(`[OriginalTitle] Resolved & saved for "${project.title}" -> "${resolved}"`);
+            return { originalTitle: resolved, updated: true };
+          }
+          return { originalTitle: resolved, updated: false };
         }
         return { originalTitle: '', updated: false };
       }
     }
 
-    const resolved = await resolveOriginalTitleFromApis({ title, originalTitle, links });
+    const resolved = await resolveOriginalTitleFromApis({ title, originalTitle, links, forceRefresh });
     return { originalTitle: isValidOriginalTitle(resolved) ? resolved : '', updated: false };
   }));
 

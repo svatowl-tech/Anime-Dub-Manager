@@ -1,4 +1,5 @@
 import { SubtitleLine, RoleAssignment } from '../../types';
+import type { AudioClip } from './timing.types';
 import { normalizeSpeechText } from '../../lib/qa/whisperTextChecker';
 import { resolveLocalPath } from '../../lib/webFileSystem';
 
@@ -213,4 +214,108 @@ export async function getPlayableAudioUrl(filePath?: string | null): Promise<str
   }
   return `/api/local-file?path=${encodeURIComponent(normalized)}`;
 }
+
+/**
+ * Единый хелпер сбора всех .ass субтитров, покрываемых аудиоклипом:
+ * приоритетно проверяет `coveredSubIds`, затем `matchedSubId`, затем явный `fallbackSub` или поиск по тексту/времени.
+ */
+export function findSubtitlesForClip(
+  clip:
+    | Pick<
+        AudioClip,
+        | 'matchedSubId'
+        | 'coveredSubIds'
+        | 'clipStartSec'
+        | 'offsetSec'
+        | 'durationSec'
+        | 'text'
+        | 'targetSubStartSec'
+        | 'isPhysics'
+      >
+    | null
+    | undefined,
+  trackSubs: SubtitleLine[] = [],
+  allSubtitles: SubtitleLine[] = [],
+  options: {
+    fallbackSub?: SubtitleLine;
+    allowFallbackSearch?: boolean;
+    maxStartDistSec?: number;
+    useOverlapDistanceScore?: boolean;
+    skipPhysics?: boolean;
+  } = {}
+): SubtitleLine[] {
+  if (!clip || (options.skipPhysics && clip.isPhysics)) return [];
+
+  const found: SubtitleLine[] = [];
+  const seen = new Set<string>();
+  const pushSub = (s?: SubtitleLine) => {
+    if (!s) return;
+    const key =
+      s.id !== undefined
+        ? String(s.id)
+        : `${s.startSec.toFixed(3)}_${s.endSec.toFixed(3)}_${s.text}`;
+    if (!seen.has(key)) {
+      seen.add(key);
+      found.push(s);
+    }
+  };
+
+  const findById = (idStr: string) =>
+    trackSubs.find(s => String(s.id) === idStr) ||
+    allSubtitles.find(s => String(s.id) === idStr);
+
+  if (Array.isArray(clip.coveredSubIds) && clip.coveredSubIds.length > 0) {
+    for (const cid of clip.coveredSubIds) {
+      pushSub(findById(String(cid)));
+    }
+  }
+  if (clip.matchedSubId) {
+    pushSub(findById(String(clip.matchedSubId)));
+  }
+
+  if (found.length > 0) return found;
+
+  if (options.fallbackSub) {
+    pushSub(options.fallbackSub);
+    return found;
+  }
+
+  if (options.allowFallbackSearch === false) {
+    return found;
+  }
+
+  const pool = trackSubs.length > 0 ? trackSubs : allSubtitles;
+  if (pool.length === 0) return found;
+
+  const cs = clip.clipStartSec + (clip.offsetSec || 0);
+  const ce = cs + clip.durationSec;
+
+  if (options.useOverlapDistanceScore) {
+    const maxDist = options.maxStartDistSec ?? 1.35;
+    let best: SubtitleLine | undefined;
+    let bestDist = Infinity;
+    for (const s of pool) {
+      const ov = Math.min(ce, s.endSec) - Math.max(cs, s.startSec);
+      const dist = Math.abs(cs - s.startSec) - (ov > 0 ? ov * 0.5 : 0);
+      if (Math.abs(cs - s.startSec) <= maxDist && dist < bestDist) {
+        bestDist = dist;
+        best = s;
+      }
+    }
+    pushSub(best);
+    return found;
+  }
+
+  const startTol = options.maxStartDistSec ?? 0;
+  const fallback = pool.find(
+    s =>
+      s.text === clip.text ||
+      (typeof clip.targetSubStartSec === 'number' &&
+        Math.abs(s.startSec - clip.targetSubStartSec) < 0.25) ||
+      (startTol > 0 && Math.abs(s.startSec - cs) < startTol)
+  );
+  pushSub(fallback);
+  return found;
+}
+
 

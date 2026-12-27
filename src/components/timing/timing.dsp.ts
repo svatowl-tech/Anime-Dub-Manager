@@ -168,6 +168,7 @@ export function detectSpeechIntervals(
     manualThresholdDb,
     subLines,
     vocalsBuffer,
+    vocalsNoiseDbHint,
     onCalibration
   } = options;
 
@@ -378,7 +379,11 @@ export function detectSpeechIntervals(
       const isInsideSameSub = Boolean(
         subLines &&
         subLines.length > 0 &&
-        subLines.some(sub => last.endSec >= sub.startSec - 0.15 && interval.startSec <= sub.endSec + 0.15)
+        subLines.some(sub =>
+          last.startSec >= sub.startSec - 0.35 &&
+          last.endSec >= sub.startSec - 0.15 &&
+          interval.startSec <= sub.endSec + 0.15
+        )
       );
       const shouldMerge = gap < effectiveMinSilenceSec || (isInsideSameSub && gap <= minIntraSubSplitSec);
       if (shouldMerge) {
@@ -390,8 +395,8 @@ export function detectSpeechIntervals(
     }
   }
 
-  // Pass 3: Subtitle-Boundary Valley Splitting
-  if (!subLines || subLines.length < 2) {
+  // Pass 3: Pre-Subtitle Physics & Subtitle-Boundary Valley Splitting
+  if (!subLines || subLines.length === 0) {
     return mergedIntervals;
   }
 
@@ -402,16 +407,60 @@ export function detectSpeechIntervals(
     const overlappingSubs = sortedSubs.filter(
       s => s.startSec <= iv.endSec - 0.15 && s.endSec >= iv.startSec + 0.15
     );
-    if (overlappingSubs.length < 2 || iv.durationSec < 1.1) {
+    if (overlappingSubs.length === 0) {
       finalIntervals.push(iv);
       continue;
     }
 
     let currentStart = iv.startSec;
+
+    // Step 3A: Split attached pre-subtitle physics (sigh, breath, grunt, reaction) before the first overlapping subtitle
+    const firstSub = overlappingSubs[0];
+    if (firstSub && firstSub.startSec - currentStart >= 0.40 && iv.endSec >= firstSub.startSec + 0.25) {
+      const anchor = vocalsBuffer
+        ? findOriginalVocalsAnchorForSub(vocalsBuffer, firstSub.startSec, firstSub.endSec, vocalsNoiseDbHint)
+        : { anchorStartSec: firstSub.startSec, anchorEndSec: firstSub.endSec, hasRefVocal: false };
+      const preSplit = findPreSubPhysicsSplitInRms({
+        chunkRmsValues,
+        sampleRate,
+        chunkSize,
+        totalChunks,
+        triggerThresholdAmp,
+        edgeThresholdAmp,
+        clipStartSec: currentStart,
+        clipEndSec: iv.endSec,
+        subStartSec: firstSub.startSec,
+        subEndSec: firstSub.endSec,
+        anchorStartSec: anchor.anchorStartSec,
+        hasRefVocal: anchor.hasRefVocal,
+        minSpeechDurationSec,
+      });
+      if (preSplit) {
+        finalIntervals.push({
+          startSec: currentStart,
+          endSec: preSplit.leftEndSec,
+          durationSec: Number((preSplit.leftEndSec - currentStart).toFixed(2))
+        });
+        currentStart = preSplit.rightStartSec;
+      }
+    }
+
+    if (overlappingSubs.length < 2 || iv.endSec - currentStart < 1.1) {
+      if (iv.endSec - currentStart >= minSpeechDurationSec) {
+        finalIntervals.push({
+          startSec: currentStart,
+          endSec: iv.endSec,
+          durationSec: Number((iv.endSec - currentStart).toFixed(2))
+        });
+      }
+      continue;
+    }
+
     for (let sIdx = 0; sIdx < overlappingSubs.length - 1; sIdx++) {
       const subA = overlappingSubs[sIdx];
       const subB = overlappingSubs[sIdx + 1];
       if (subB.startSec < subA.endSec - 0.10) continue;
+      if (subA.endSec <= currentStart + 0.15) continue;
 
       const assBoundarySec = (subA.endSec + subB.startSec) / 2;
       let anchorBoundarySec = assBoundarySec;
@@ -516,6 +565,198 @@ export function detectSpeechIntervals(
   }
 
   return finalIntervals;
+}
+
+interface PreSubPhysicsSplitCandidate {
+  splitSec: number;
+  leftEndSec: number;
+  rightStartSec: number;
+}
+
+function findPreSubPhysicsSplitInRms(params: {
+  chunkRmsValues: Float32Array;
+  sampleRate: number;
+  chunkSize: number;
+  totalChunks: number;
+  triggerThresholdAmp: number;
+  edgeThresholdAmp: number;
+  clipStartSec: number;
+  clipEndSec: number;
+  subStartSec: number;
+  subEndSec: number;
+  anchorStartSec?: number;
+  hasRefVocal?: boolean;
+  minSpeechDurationSec?: number;
+}): PreSubPhysicsSplitCandidate | null {
+  const {
+    chunkRmsValues,
+    sampleRate,
+    chunkSize,
+    totalChunks,
+    triggerThresholdAmp,
+    edgeThresholdAmp,
+    clipStartSec,
+    clipEndSec,
+    subStartSec,
+    subEndSec,
+    anchorStartSec = subStartSec,
+    hasRefVocal = false,
+    minSpeechDurationSec = 0.14,
+  } = params;
+
+  if (subStartSec - clipStartSec < 0.40 || clipEndSec < subStartSec + 0.25) {
+    return null;
+  }
+
+  const boundaryMin = Math.min(subStartSec, anchorStartSec);
+  const boundaryMax = Math.max(subStartSec, anchorStartSec);
+  const searchStartSec = Math.max(clipStartSec + 0.16, boundaryMin - 0.65);
+  const searchEndSec = Math.min(clipEndSec - 0.20, boundaryMax + 0.35);
+  if (searchEndSec <= searchStartSec + 0.08) return null;
+
+  const cStart = Math.max(0, Math.floor((searchStartSec * sampleRate) / chunkSize));
+  const valleyChunks = hasRefVocal ? 2 : 3; // 40ms with vocal anchor, 60ms without to avoid chopping stop-consonants
+  const cEnd = Math.min(totalChunks - valleyChunks, Math.floor((searchEndSec * sampleRate) / chunkSize));
+  if (cEnd < cStart) return null;
+
+  let minValleyRms = Infinity;
+  let minValleyCenterChunk = -1;
+  for (let k = cStart; k <= cEnd; k++) {
+    let sum = 0;
+    for (let j = 0; j < valleyChunks; j++) {
+      sum += chunkRmsValues[k + j];
+    }
+    const avg = sum / valleyChunks;
+    if (avg < minValleyRms) {
+      minValleyRms = avg;
+      minValleyCenterChunk = k + valleyChunks / 2;
+    }
+  }
+
+  if (minValleyCenterChunk === -1) return null;
+
+  const splitSec = Number(((minValleyCenterChunk * chunkSize) / sampleRate).toFixed(2));
+  const leftEndSec = Number(Math.max(clipStartSec + 0.16, splitSec - 0.01).toFixed(2));
+  const rightStartSec = Number(Math.min(clipEndSec - 0.20, splitSec + 0.01).toFixed(2));
+  const minLeftDur = Math.min(minSpeechDurationSec, 0.16);
+  if (leftEndSec - clipStartSec < minLeftDur || clipEndSec - rightStartSec < minSpeechDurationSec) {
+    return null;
+  }
+
+  const leftStartChunk = Math.max(0, Math.floor((clipStartSec * sampleRate) / chunkSize));
+  const leftEndChunk = Math.min(totalChunks - 1, Math.floor((leftEndSec * sampleRate) / chunkSize));
+  const rightStartChunk = Math.max(0, Math.floor((rightStartSec * sampleRate) / chunkSize));
+  const rightEndChunk = Math.min(totalChunks - 1, Math.floor((Math.min(clipEndSec, subEndSec + 0.35) * sampleRate) / chunkSize));
+
+  let leftPeakRms = 0;
+  for (let k = leftStartChunk; k <= leftEndChunk; k++) {
+    if (chunkRmsValues[k] > leftPeakRms) leftPeakRms = chunkRmsValues[k];
+  }
+  let rightPeakRms = 0;
+  for (let k = rightStartChunk; k <= rightEndChunk; k++) {
+    if (chunkRmsValues[k] > rightPeakRms) rightPeakRms = chunkRmsValues[k];
+  }
+
+  const quietCeilingAmp = Math.max(triggerThresholdAmp * 1.15, edgeThresholdAmp * 1.45);
+  const hasRealLeftSound = leftPeakRms >= Math.max(edgeThresholdAmp, triggerThresholdAmp * 0.70);
+  const hasRealRightSpeech = rightPeakRms >= triggerThresholdAmp;
+  const isDeepValley =
+    minValleyRms <= quietCeilingAmp &&
+    minValleyRms <= leftPeakRms * 0.42 &&
+    minValleyRms <= rightPeakRms * 0.32;
+
+  if (!hasRealLeftSound || !hasRealRightSpeech || !isDeepValley) {
+    return null;
+  }
+
+  return { splitSec, leftEndSec, rightStartSec };
+}
+
+/**
+ * Attempts to split an already-cut clip [sourceStartSec .. sourceEndSec] into [pre-sub physics] + [dialogue]
+ * if a genuine quiet valley exists around the first subtitle boundary.
+ */
+export function trySplitPreSubPhysicsClip(params: {
+  audioBuffer: AudioBuffer | undefined;
+  sourceStartSec: number;
+  sourceEndSec: number;
+  subStartSec: number;
+  subEndSec: number;
+  anchorStartSec?: number;
+  hasRefVocal?: boolean;
+  minSpeechDurationSec?: number;
+}): { splitSec: number; leftEndSec: number; rightStartSec: number } | null {
+  const {
+    audioBuffer,
+    sourceStartSec,
+    sourceEndSec,
+    subStartSec,
+    subEndSec,
+    anchorStartSec = subStartSec,
+    hasRefVocal = false,
+    minSpeechDurationSec = 0.14,
+  } = params;
+
+  if (!audioBuffer || typeof audioBuffer.getChannelData !== 'function') return null;
+  if (subStartSec - sourceStartSec < 0.40 || sourceEndSec < subStartSec + 0.25) return null;
+
+  const sampleRate = audioBuffer.sampleRate;
+  const numChannels = Math.max(1, audioBuffer.numberOfChannels || 1);
+  const channels: Float32Array[] = [];
+  for (let c = 0; c < numChannels; c++) {
+    channels.push(audioBuffer.getChannelData(c));
+  }
+
+  const chunkSize = Math.max(128, Math.floor(sampleRate * 0.02));
+  const roomNoiseDb = getAudioBufferRoomNoiseDb(audioBuffer);
+  const triggerThresholdAmp = Math.pow(10, Math.max(-50, roomNoiseDb + 12.0) / 20);
+  const edgeThresholdAmp = Math.pow(10, Math.max(-60, roomNoiseDb + 4.5) / 20);
+
+  const sSample = Math.max(0, Math.floor(sourceStartSec * sampleRate));
+  const eSample = Math.min(channels[0].length, Math.ceil(sourceEndSec * sampleRate));
+  const totalChunks = Math.floor((eSample - sSample) / chunkSize);
+  if (totalChunks < 8) return null;
+
+  const chunkRmsValues = new Float32Array(totalChunks);
+  for (let i = 0; i < totalChunks; i++) {
+    const offset = sSample + i * chunkSize;
+    let maxRms = 0;
+    for (let c = 0; c < numChannels; c++) {
+      const ch = channels[c];
+      let sumSq = 0;
+      for (let j = 0; j < chunkSize; j++) {
+        const s = ch[offset + j];
+        sumSq += s * s;
+      }
+      const rms = Math.sqrt(sumSq / chunkSize);
+      if (rms > maxRms) maxRms = rms;
+    }
+    chunkRmsValues[i] = maxRms;
+  }
+
+  const relResult = findPreSubPhysicsSplitInRms({
+    chunkRmsValues,
+    sampleRate,
+    chunkSize,
+    totalChunks,
+    triggerThresholdAmp,
+    edgeThresholdAmp,
+    clipStartSec: 0,
+    clipEndSec: sourceEndSec - sourceStartSec,
+    subStartSec: subStartSec - sourceStartSec,
+    subEndSec: subEndSec - sourceStartSec,
+    anchorStartSec: anchorStartSec - sourceStartSec,
+    hasRefVocal,
+    minSpeechDurationSec,
+  });
+
+  if (!relResult) return null;
+
+  return {
+    splitSec: Number((sourceStartSec + relResult.splitSec).toFixed(2)),
+    leftEndSec: Number((sourceStartSec + relResult.leftEndSec).toFixed(2)),
+    rightStartSec: Number((sourceStartSec + relResult.rightStartSec).toFixed(2)),
+  };
 }
 
 const roomNoiseDbCache = new WeakMap<AudioBuffer, number>();

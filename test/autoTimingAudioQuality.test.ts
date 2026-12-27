@@ -200,9 +200,66 @@ describe('AutoTiming audio quality: zero metallic artifacts & zero phrase doubli
     expect(probed).toEqual({ sampleRate: 44100, channels: 1, bitDepth: 24 });
   });
 
-  it('never applies automatic atempo / metallic time-stretching by default in backend or frontend edge rules', async () => {
-    // 1. Backend applySoftTimeFitToTrackPhrases must never produce playbackRate > 1.0 even on colliding overlong phrase
-    const backendPhrases = [
+  it('applies safe pitch-preserving Soft Time-Fit (1.015x–1.18x) only when tail overhangs >25% without enough silence and preserves full sourceEndSec for allowTimeStretch', async () => {
+    interface TestBackendPhrase {
+      id: string;
+      trackId: string;
+      sourceStartSec: number;
+      sourceEndSec: number;
+      durationSec: number;
+      unscaledDurationSec: number;
+      targetStartSec: number;
+      targetEndSec: number;
+      subStartSec: number;
+      subEndSec: number;
+      speechOffsetSec: number;
+      playbackRate?: number;
+      timeStretch?: number;
+      timeFitApplied?: boolean;
+    }
+
+    // 1A. Backend applySoftTimeFitToTrackPhrases keeps playbackRate=1.0 when silent tail trim resolves overhang
+    const silentTailPhrases: TestBackendPhrase[] = [
+      {
+        id: 'b_trim_only',
+        trackId: 't1',
+        sourceStartSec: 1.0,
+        sourceEndSec: 3.0,
+        durationSec: 2.0,
+        unscaledDurationSec: 2.0,
+        targetStartSec: 1.0,
+        targetEndSec: 3.0,
+        subStartSec: 1.0,
+        subEndSec: 2.5,
+        speechOffsetSec: 1.45, // 550ms trailing silence -> trimming to 1.49s avoids collision at 2.7s!
+      },
+      {
+        id: 'b2_after_trim',
+        trackId: 't1',
+        sourceStartSec: 3.0,
+        sourceEndSec: 4.5,
+        durationSec: 1.5,
+        unscaledDurationSec: 1.5,
+        targetStartSec: 2.7,
+        targetEndSec: 4.2,
+        subStartSec: 2.7,
+        subEndSec: 4.2,
+        speechOffsetSec: 1.4,
+      },
+    ];
+    AutoTimingService.applySoftTimeFitToTrackPhrases(
+      silentTailPhrases,
+      silentTailPhrases,
+      new Set(),
+      0.12,
+      []
+    );
+    expect(silentTailPhrases[0].playbackRate).toBe(1.0);
+    expect(silentTailPhrases[0].timeFitApplied).toBe(false);
+    expect(silentTailPhrases[0].durationSec).toBeLessThan(2.0);
+
+    // 1B. Backend applySoftTimeFitToTrackPhrases enables safe playbackRate (1.015..1.18) when no silent tail remains and speech collides
+    const backendPhrases: TestBackendPhrase[] = [
       {
         id: 'b1',
         trackId: 't1',
@@ -214,9 +271,7 @@ describe('AutoTiming audio quality: zero metallic artifacts & zero phrase doubli
         targetEndSec: 3.0,
         subStartSec: 1.0,
         subEndSec: 2.5,
-        speechOffsetSec: 1.95,
-        playbackRate: 1.15,
-        timeStretch: 1.15,
+        speechOffsetSec: 1.98, // active speech runs all the way to the end -> cannot be solved by trimming
       },
       {
         id: 'b2',
@@ -239,10 +294,13 @@ describe('AutoTiming audio quality: zero metallic artifacts & zero phrase doubli
       0.12,
       []
     );
-    expect(backendPhrases[0].playbackRate).toBe(1.0);
-    expect(backendPhrases[0].timeStretch).toBe(1.0);
+    expect(backendPhrases[0].timeFitApplied).toBe(true);
+    expect(backendPhrases[0].playbackRate).toBeGreaterThanOrEqual(1.015);
+    expect(backendPhrases[0].playbackRate).toBeLessThanOrEqual(1.18);
+    expect(backendPhrases[0].timeStretch).toBe(backendPhrases[0].playbackRate);
+    expect(backendPhrases[0].durationSec).toBeCloseTo(2.0 / (backendPhrases[0].playbackRate || 1), 2);
 
-    // 2. Frontend applySoftTimeFitToTrackClips must never produce playbackRate > 1.0
+    // 2. Frontend applySoftTimeFitToTrackClips applies the same safe pitch-preserving rate when tail is tight
     const subs: SubtitleLine[] = [
       { id: 1, start: '0:00:01.00', end: '0:00:02.50', startSec: 1.0, endSec: 2.5, style: 'Default', name: 'A', text: 'Line 1', rawLineIndex: 0 },
       { id: 2, start: '0:00:02.70', end: '0:00:04.20', startSec: 2.7, endSec: 4.2, style: 'Default', name: 'A', text: 'Line 2', rawLineIndex: 1 },
@@ -256,10 +314,9 @@ describe('AutoTiming audio quality: zero metallic artifacts & zero phrase doubli
         sourceEndSec: 3.0,
         durationSec: 2.0,
         unscaledDurationSec: 2.0,
-        playbackRate: 1.16,
         matchedSubId: '1',
         targetSubEndSec: 2.5,
-        speechOffsetSec: 1.95,
+        speechOffsetSec: 1.98,
       } as AudioClip,
       {
         id: 'c2',
@@ -280,8 +337,31 @@ describe('AutoTiming audio quality: zero metallic artifacts & zero phrase doubli
       trackSubLinesMap: { tr1: subs },
       subtitles: subs,
     });
-    expect(fitRes.stretchedCount).toBe(0);
-    expect(clips[0].playbackRate).toBe(1.0);
+    expect(fitRes.stretchedCount).toBe(1);
+    expect(clips[0].timeFitApplied).toBe(true);
+    expect(clips[0].playbackRate).toBeGreaterThanOrEqual(1.015);
+    expect(clips[0].playbackRate).toBeLessThanOrEqual(1.18);
+    expect(clips[0].durationSec).toBeLessThan(2.0);
+    expect(clips[0].sourceEndSec).toBe(3.0);
+
+    // 2B. sanitizeSingleTrackRenderSegments preserves full sourceEndSec when allowTimeStretch=true (no double-truncation)
+    const sanitizedForStretch = AutoTimingService.sanitizeSingleTrackRenderSegments(
+      [
+        {
+          id: 'c1_stretch',
+          sourceAudioPath: 'a.wav',
+          sourceStartSec: 1.0,
+          sourceEndSec: 3.0,
+          durationSec: Number((2.0 / 1.18).toFixed(4)),
+          targetStartSec: 1.0,
+          playbackRate: 1.18,
+        },
+      ],
+      'a.wav',
+      true
+    );
+    expect(sanitizedForStretch[0].sourceEndSec).toBe(3.0);
+    expect(sanitizedForStretch[0].durationSec).toBeCloseTo(2.0 / 1.18, 3);
 
     // 3. assembleMultiSourceTrack ignores playbackRate/timeStretch unless allowTimeStretch === true
     const sampleRate = 48000;

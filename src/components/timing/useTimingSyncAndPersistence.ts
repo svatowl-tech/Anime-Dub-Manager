@@ -17,10 +17,13 @@ import {
 import {
   formatSeconds,
   isFixTrack,
+  findSubtitlesForClip,
 } from './timing.utils';
 import {
   bindTrackClipsToSubtitlesMonotonicallyService as bindTrackClipsToSubtitlesMonotonically,
 } from './timing.waveform';
+import { rescueCrossRoleMissingSubtitles } from './timing.edgeRules.service';
+import { evaluateCrossRoleClipMatch, doSubtitleSpansOverlapInAss, isDialogueSubtitleLine } from './timing.rules';
 
 export interface UseTimingSyncAndPersistenceParams {
   currentEpisode: Episode | null;
@@ -205,30 +208,21 @@ export function useTimingSyncAndPersistence({
               markedClips[tr.id] = bindTrackClipsToSubtitlesMonotonically(tr, list, trSubs, audioBuffersRef.current);
             }
           }
+          rescueCrossRoleMissingSubtitles({
+            tracks,
+            clipsMap: markedClips,
+            trackSubLinesMap,
+            audioBuffersMap: audioBuffersRef.current,
+            applyShift: false,
+            addLog,
+          });
         }
 
-        const findBestSubForClip = (clip: AudioClip): SubtitleLine | undefined => {
-          const trSubs = trackSubLinesMap[clip.trackId] || [];
-          if (clip.matchedSubId) {
-            const byId = trSubs.find(s => String(s.id) === String(clip.matchedSubId)) ||
-              subtitles.find(s => String(s.id) === String(clip.matchedSubId));
-            if (byId) return byId;
-          }
-          const cs = clip.clipStartSec + (clip.offsetSec || 0);
-          const ce = cs + clip.durationSec;
-          const pool = trSubs.length > 0 ? trSubs : subtitles;
-          let best: SubtitleLine | undefined;
-          let bestDist = Infinity;
-          for (const s of pool) {
-            const ov = Math.min(ce, s.endSec) - Math.max(cs, s.startSec);
-            const dist = Math.abs(cs - s.startSec) - (ov > 0 ? ov * 0.5 : 0);
-            if (Math.abs(cs - s.startSec) <= 1.35 && dist < bestDist) {
-              bestDist = dist;
-              best = s;
-            }
-          }
-          return best;
-        };
+        const findSubsForClip = (clip: AudioClip): SubtitleLine[] =>
+          findSubtitlesForClip(clip, trackSubLinesMap[clip.trackId] || [], subtitles, {
+            useOverlapDistanceScore: true,
+            maxStartDistSec: 1.35,
+          });
 
         const isSimultaneousOrContainedPair = (early: AudioClip, late: AudioClip): boolean => {
           const earlyStart = early.clipStartSec + (early.offsetSec || 0);
@@ -242,25 +236,18 @@ export function useTimingSyncAndPersistence({
             if (early.isIntentionalOverlap || late.isIntentionalOverlap || early.isUnisonPhrase || late.isUnisonPhrase) {
               return true;
             }
-            // Contained clip (e.g., short phrase inside a 7-9s yell/reaction) or simultaneous start or large overlap (> 0.48s)
+            const subsEarly = findSubsForClip(early);
+            const subsLate = findSubsForClip(late);
+            if (subsEarly.length > 0 && subsLate.length > 0) {
+              // Строго по .ass: пересекающиеся >= 50мс или одна фраза -> намеренный наезд; последовательные -> раздвигать!
+              return doSubtitleSpansOverlapInAss(subsEarly, subsLate);
+            }
+            // Фоллбэк только если для одной из дорожек не найдены субтитры
             if (lateStart - earlyStart <= 0.10 || lateEnd <= earlyEnd + 0.18 || ov > 0.48 || ov > minDur * 0.42) {
               return true;
             }
-            const subEarly = findBestSubForClip(early);
-            const subLate = findBestSubForClip(late);
-            if (subEarly && subLate) {
-              if (subEarly.id !== undefined && subLate.id !== undefined && String(subEarly.id) === String(subLate.id)) {
-                return true;
-              }
-              // If the two subtitles in .ass overlap at all (even by 0ms touch when speaking together)
-              const subOv = Math.min(subEarly.endSec, subLate.endSec) - Math.max(subEarly.startSec, subLate.startSec);
-              if (subOv > -0.02) return true;
-              // If the second subtitle is scheduled while the first clip still has > 0.45s left
-              if (earlyEnd - subLate.startSec > 0.45) return true;
-            }
-            // Check global subtitles: if two distinct .ass subtitles overlap in this window, two characters are meant to speak simultaneously
             const activeGlobalSubs = subtitles.filter(
-              s => s.endSec >= lateStart - 0.05 && s.startSec <= earlyEnd + 0.05
+              s => isDialogueSubtitleLine(s) && s.endSec >= lateStart - 0.05 && s.startSec <= earlyEnd + 0.05
             );
             for (let a = 0; a < activeGlobalSubs.length; a++) {
               for (let b = a + 1; b < activeGlobalSubs.length; b++) {
@@ -379,11 +366,23 @@ export function useTimingSyncAndPersistence({
               const trObj = tracks.find(t => t.id === tId);
               if (trObj && isFixTrack(trObj)) return false;
               return (markedClips[tId] || []).some(c => {
-                if (c.isPhysics || c.durationSec >= 90) return false;
+                if (c.durationSec >= 90) return false;
                 const cs = c.clipStartSec + (c.offsetSec || 0);
-                const ce = cs + c.durationSec;
-                const ov = Math.min(ce, mEnd + 0.25) - Math.max(cs, mStart - 0.25);
-                return ov >= Math.min(0.28, mDur * 0.35);
+                if (!c.isPhysics) {
+                  const ce = cs + c.durationSec;
+                  const ov = Math.min(ce, mEnd + 0.25) - Math.max(cs, mStart - 0.25);
+                  return ov >= Math.min(0.28, mDur * 0.35);
+                }
+                if (c.matchedSubId) return false;
+                const crossCheck = evaluateCrossRoleClipMatch({
+                  clipStartSec: cs,
+                  clipDurationSec: c.durationSec,
+                  speechOnsetOffsetSec: c.speechOnsetOffsetSec || 0,
+                  speechOffsetSec: c.speechOffsetSec,
+                  subStartSec: mStart,
+                  subEndSec: mEnd,
+                });
+                return crossCheck.matches && crossCheck.isDirectOverlap;
               });
             });
             if (!isVoicedByAnyDubber) {
@@ -488,11 +487,23 @@ export function useTimingSyncAndPersistence({
             const trObj = tracks.find(t => t.id === tId);
             if (trObj && isFixTrack(trObj)) return false;
             return (markedClips[tId] || []).some(c => {
-              if (c.isPhysics || c.durationSec >= 90) return false;
+              if (c.durationSec >= 90) return false;
               const cs = c.clipStartSec + (c.offsetSec || 0);
-              const ce = cs + c.durationSec;
-              const ov = Math.min(ce, m.endSec + 0.25) - Math.max(cs, m.startSec - 0.25);
-              return ov >= Math.min(0.28, mDur * 0.35);
+              if (!c.isPhysics) {
+                const ce = cs + c.durationSec;
+                const ov = Math.min(ce, m.endSec + 0.25) - Math.max(cs, m.startSec - 0.25);
+                return ov >= Math.min(0.28, mDur * 0.35);
+              }
+              if (c.matchedSubId) return false;
+              const crossCheck = evaluateCrossRoleClipMatch({
+                clipStartSec: cs,
+                clipDurationSec: c.durationSec,
+                speechOnsetOffsetSec: c.speechOnsetOffsetSec || 0,
+                speechOffsetSec: c.speechOffsetSec,
+                subStartSec: m.startSec,
+                subEndSec: m.endSec,
+              });
+              return crossCheck.matches && crossCheck.isDirectOverlap;
             });
           });
         });

@@ -1,20 +1,30 @@
 import { AudioClip } from './timing.types';
 import {
   TIMING_RULES,
+  ASS_INTENTIONAL_OVERLAP_MIN_SEC,
   getMaxSafeShiftSec,
   computeTargetClipStartSec,
   isPhraseTimingNotRequired,
+  isDialogueSubtitleLine,
+  doSubtitleSpansOverlapInAss,
   isIntentionalOverlapDecision,
   evaluateSoftTimeFit,
+  evaluatePreSubPhysicsClipMatch,
+  evaluateCrossRoleClipMatch,
 } from '../../../shared/timingRules';
 
 export {
   TIMING_RULES,
+  ASS_INTENTIONAL_OVERLAP_MIN_SEC,
   getMaxSafeShiftSec,
   computeTargetClipStartSec,
   isPhraseTimingNotRequired,
+  isDialogueSubtitleLine,
+  doSubtitleSpansOverlapInAss,
   isIntentionalOverlapDecision,
   evaluateSoftTimeFit,
+  evaluatePreSubPhysicsClipMatch,
+  evaluateCrossRoleClipMatch,
 };
 
 export interface QuestionableTimingClipItem {

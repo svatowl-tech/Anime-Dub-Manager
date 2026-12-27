@@ -65,12 +65,23 @@ export interface TargetClipStartParams {
   currentStartSec?: number;
 }
 
+export interface SubtitleSpanLike {
+  id?: string | number;
+  startSec: number;
+  endSec: number;
+  name?: string;
+  style?: string;
+  text?: string;
+}
+
 export interface IntentionalOverlapCheckParams {
   overlapSec: number;
   earlyDurSec: number;
   lateDurSec: number;
-  sub1?: { id?: string | number; startSec: number; endSec: number } | null;
-  sub2?: { id?: string | number; startSec: number; endSec: number } | null;
+  sub1?: SubtitleSpanLike | null;
+  sub2?: SubtitleSpanLike | null;
+  subs1?: SubtitleSpanLike[] | null;
+  subs2?: SubtitleSpanLike[] | null;
   hasGlobalAssOverlap?: boolean;
 }
 
@@ -94,8 +105,46 @@ export interface SoftTimeFitEvaluationResult {
   recommendedRate: number;
 }
 
+export interface PreSubPhysicsMatchParams {
+  clipStartSec: number;
+  clipDurationSec: number;
+  subStartSec: number;
+  subEndSec: number;
+  anchorStartSec?: number;
+  anchorEndSec?: number;
+  prevSubEndSec?: number;
+  hasDialogueSpeechInsideSub?: boolean;
+}
+
+export interface PreSubPhysicsMatchResult {
+  matches: boolean;
+  overlapWithSubSec: number;
+  shouldKeepInPlace: boolean;
+}
+
+export interface CrossRoleClipMatchParams {
+  clipStartSec: number;
+  clipDurationSec: number;
+  speechOnsetOffsetSec?: number;
+  speechOffsetSec?: number;
+  subStartSec: number;
+  subEndSec: number;
+  anchorStartSec?: number;
+  anchorEndSec?: number;
+  hasDialogueSpeechInsideSub?: boolean;
+}
+
+export interface CrossRoleClipMatchResult {
+  matches: boolean;
+  isDirectOverlap: boolean;
+  shouldKeepInPlace: boolean;
+  score: number;
+  overlapWithSubSec: number;
+}
+
 interface TimingRulesModuleShape {
   TIMING_RULES: TimingRulesConstants;
+  ASS_INTENTIONAL_OVERLAP_MIN_SEC: number;
   getMaxSafeShiftSec: (hasVocalOrWhisperConfirmation: boolean) => number;
   computeTargetClipStartSec: (params: TargetClipStartParams) => number;
   isPhraseTimingNotRequired: (
@@ -107,15 +156,24 @@ interface TimingRulesModuleShape {
     speechOffsetSec?: number,
     hasRefVocal?: boolean
   ) => PhraseTimingExemptResult;
+  isDialogueSubtitleLine: (sub: Partial<SubtitleSpanLike> | null | undefined) => boolean;
+  doSubtitleSpansOverlapInAss: (subsA: SubtitleSpanLike[], subsB: SubtitleSpanLike[], minOverlapSec?: number) => boolean;
   isIntentionalOverlapDecision: (params: IntentionalOverlapCheckParams) => boolean;
   evaluateSoftTimeFit: (params: SoftTimeFitEvaluationParams) => SoftTimeFitEvaluationResult;
+  evaluatePreSubPhysicsClipMatch: (params: PreSubPhysicsMatchParams) => PreSubPhysicsMatchResult;
+  evaluateCrossRoleClipMatch: (params: CrossRoleClipMatchParams) => CrossRoleClipMatchResult;
 }
 
 const TimingRulesConfig = TimingRulesConfigRaw as unknown as TimingRulesModuleShape;
 
 export const TIMING_RULES = TimingRulesConfig.TIMING_RULES;
+export const ASS_INTENTIONAL_OVERLAP_MIN_SEC = TimingRulesConfig.ASS_INTENTIONAL_OVERLAP_MIN_SEC;
 export const getMaxSafeShiftSec = TimingRulesConfig.getMaxSafeShiftSec;
 export const computeTargetClipStartSec = TimingRulesConfig.computeTargetClipStartSec;
 export const isPhraseTimingNotRequired = TimingRulesConfig.isPhraseTimingNotRequired;
+export const isDialogueSubtitleLine = TimingRulesConfig.isDialogueSubtitleLine;
+export const doSubtitleSpansOverlapInAss = TimingRulesConfig.doSubtitleSpansOverlapInAss;
 export const isIntentionalOverlapDecision = TimingRulesConfig.isIntentionalOverlapDecision;
 export const evaluateSoftTimeFit = TimingRulesConfig.evaluateSoftTimeFit;
+export const evaluatePreSubPhysicsClipMatch = TimingRulesConfig.evaluatePreSubPhysicsClipMatch;
+export const evaluateCrossRoleClipMatch = TimingRulesConfig.evaluateCrossRoleClipMatch;

@@ -11,7 +11,7 @@ import {
 import { TimingSettings } from '../TimingSettingsModal';
 import { NormalizationMetrics } from '../../lib/qa/audioNormalizer';
 import { normalizeSpeechText } from '../../lib/qa/whisperTextChecker';
-import { formatSeconds } from './timing.utils';
+import { formatSeconds, findSubtitlesForClip } from './timing.utils';
 import {
   analyzeTrackAudioNoiseFloor,
   detectClipSpeechBounds,
@@ -28,7 +28,7 @@ import {
   extractFallbackWebAudioPeaks,
   bindTrackClipsToSubtitlesMonotonicallyService
 } from './timing.waveform';
-import { TIMING_RULES, computeTargetClipStartSec, isIntentionalOverlapDecision } from './timing.rules';
+import { TIMING_RULES, computeTargetClipStartSec, isIntentionalOverlapDecision, doSubtitleSpansOverlapInAss, isDialogueSubtitleLine } from './timing.rules';
 
 /**
  * Surgical Overlap & Collision Resolver (Intra-Track & Inter-Track):
@@ -81,31 +81,16 @@ export function separateOverlappingClipPairService(params: {
     return false;
   }
 
-  const findBestSubForClip = (clip: AudioClip): SubtitleLine | undefined => {
-    const trSubs = trackSubLinesMap[clip.trackId] || [];
-    if (clip.matchedSubId) {
-      const byId = trSubs.find(s => String(s.id) === String(clip.matchedSubId)) ||
-        subtitles.find(s => String(s.id) === String(clip.matchedSubId));
-      if (byId) return byId;
-    }
-    const cs = clip.clipStartSec + (clip.offsetSec || 0);
-    const ce = cs + clip.durationSec;
-    const pool = trSubs.length > 0 ? trSubs : subtitles;
-    let best: SubtitleLine | undefined;
-    let bestDist = Infinity;
-    for (const s of pool) {
-      const ov = Math.min(ce, s.endSec) - Math.max(cs, s.startSec);
-      const dist = Math.abs(cs - s.startSec) - (ov > 0 ? ov * 0.5 : 0);
-      if (Math.abs(cs - s.startSec) <= 1.35 && dist < bestDist) {
-        bestDist = dist;
-        best = s;
-      }
-    }
-    return best;
-  };
-
-  const subEarly = findBestSubForClip(earlyClip);
-  const subLate = findBestSubForClip(lateClip);
+  const subsEarly = findSubtitlesForClip(earlyClip, trackSubLinesMap[earlyClip.trackId] || [], subtitles, {
+    useOverlapDistanceScore: true,
+    maxStartDistSec: 1.35,
+  });
+  const subsLate = findSubtitlesForClip(lateClip, trackSubLinesMap[lateClip.trackId] || [], subtitles, {
+    useOverlapDistanceScore: true,
+    maxStartDistSec: 1.35,
+  });
+  const subEarly = subsEarly[0];
+  const subLate = subsLate[0];
   const isDifferentTrack = earlyClip.trackId !== lateClip.trackId;
   const targetGapSec = isDifferentTrack
     ? TIMING_RULES.MIN_INTER_TRACK_GAP_SEC
@@ -118,38 +103,41 @@ export function separateOverlappingClipPairService(params: {
       earlyClip.overlapRole ||
       lateClip.overlapRole ||
       earlyClip.isUnisonPhrase ||
-      lateClip.isUnisonPhrase ||
-      (earlyClip.timingNotRequired && lateClip.timingNotRequired)
+      lateClip.isUnisonPhrase
     ) {
       clearCollisionFlags();
       return false;
     }
 
+    const hasBothAssSubs = subsEarly.length > 0 && subsLate.length > 0;
     let hasGlobalAssOverlap = false;
-    const activeGlobalSubs = subtitles.filter(
-      s => s.endSec >= lateStart - 0.05 && s.startSec <= earlyEnd + 0.05
-    );
-    for (let a = 0; a < activeGlobalSubs.length; a++) {
-      for (let b = a + 1; b < activeGlobalSubs.length; b++) {
-        const gOv = Math.min(activeGlobalSubs[a].endSec, activeGlobalSubs[b].endSec) -
-          Math.max(activeGlobalSubs[a].startSec, activeGlobalSubs[b].startSec);
-        if (gOv >= 0.04) {
-          hasGlobalAssOverlap = true;
-          break;
+    if (!hasBothAssSubs) {
+      const activeGlobalSubs = subtitles.filter(
+        s => isDialogueSubtitleLine(s) && s.endSec >= lateStart - 0.05 && s.startSec <= earlyEnd + 0.05
+      );
+      for (let a = 0; a < activeGlobalSubs.length; a++) {
+        for (let b = a + 1; b < activeGlobalSubs.length; b++) {
+          const gOv = Math.min(activeGlobalSubs[a].endSec, activeGlobalSubs[b].endSec) -
+            Math.max(activeGlobalSubs[a].startSec, activeGlobalSubs[b].startSec);
+          if (gOv >= 0.05) {
+            hasGlobalAssOverlap = true;
+            break;
+          }
         }
+        if (hasGlobalAssOverlap) break;
       }
-      if (hasGlobalAssOverlap) break;
     }
 
     if (
-      lateStart - earlyStart <= 0.12 ||
-      lateEnd <= earlyEnd + 0.15 ||
+      (!hasBothAssSubs && (lateStart - earlyStart <= 0.12 || lateEnd <= earlyEnd + 0.15)) ||
       isIntentionalOverlapDecision({
         overlapSec: overlap,
         earlyDurSec: earlyClip.durationSec,
         lateDurSec: lateClip.durationSec,
         sub1: subEarly,
         sub2: subLate,
+        subs1: subsEarly,
+        subs2: subsLate,
         hasGlobalAssOverlap,
       })
     ) {
@@ -157,7 +145,7 @@ export function separateOverlappingClipPairService(params: {
       return false;
     }
   } else {
-    if (overlap > 0.50) {
+    if (overlap > 0.85) {
       clearCollisionFlags();
       return false;
     }
@@ -167,8 +155,11 @@ export function separateOverlappingClipPairService(params: {
   let remaining = needed;
   let movedOrTrimmed = false;
 
-  if (earlyClip.durationSec - 0.10 >= 0.28) {
-    const maxSafeTrim = Math.min(0.10, earlyClip.durationSec - 0.28);
+  const earlySpeechFloor = typeof earlyClip.speechOffsetSec === 'number' && earlyClip.speechOffsetSec > 0
+    ? Math.max(0.20, earlyClip.speechOffsetSec + 0.025)
+    : Math.max(0.28, earlyClip.durationSec - 0.10);
+  const maxSafeTrim = Math.max(0, earlyClip.durationSec - earlySpeechFloor);
+  if (maxSafeTrim > 0.015) {
     const trim = Math.min(remaining, maxSafeTrim);
     if (trim >= 0.015) {
       const pauseSaved = earlyClip.internalPauseEdit && earlyClip.internalPauseEdit.pauseEndSec > earlyClip.internalPauseEdit.pauseStartSec
@@ -262,8 +253,9 @@ export function separateOverlappingClipPairService(params: {
     }
 
     const maxByNextClip = Math.max(0, nextAnyTrackStart - (lateStart + lateClip.durationSec));
-    const maxByOrigPos = Math.max(0, (origLateStart + 0.25) - lateStart);
-    const maxBySubPos = subLate ? Math.max(0, (subLate.startSec + 0.28) - lateStart) : 0.25;
+    const maxPushBudget = Math.max(TIMING_RULES.MAX_SAFE_SHIFT_WITHOUT_VOCALS_SEC, 0.65);
+    const maxByOrigPos = Math.max(0, (origLateStart + maxPushBudget) - lateStart);
+    const maxBySubPos = subLate ? Math.max(0, (subLate.startSec + maxPushBudget) - lateStart) : maxPushBudget;
     const maxPushLateForward = Math.min(maxByNextClip, maxByOrigPos, maxBySubPos);
 
     if (maxPushLateForward >= 0.015) {
@@ -308,19 +300,8 @@ export function buildExportIntentionalOverlapsAndSyncUnisonService(
     if (ov.id && ov.priorityTrackKey) existingPriorityById[ov.id] = ov.priorityTrackKey;
   });
 
-  const findSub = (trId: string, clip: AudioClip) => {
-    const list = trackSubLinesMap[trId] || [];
-    const cStart = clip.clipStartSec + (clip.offsetSec || 0);
-    if (clip.matchedSubId) {
-      const byId = list.find(s => String(s.id) === clip.matchedSubId);
-      if (byId) return byId;
-    }
-    return list.find(s =>
-      s.text === clip.text ||
-      (typeof clip.targetSubStartSec === 'number' && Math.abs(s.startSec - clip.targetSubStartSec) < 0.25) ||
-      Math.abs(s.startSec - cStart) < 1.2
-    );
-  };
+  const findSubs = (trId: string, clip: AudioClip): SubtitleLine[] =>
+    findSubtitlesForClip(clip, trackSubLinesMap[trId] || [], [], { maxStartDistSec: 1.2 });
 
   const overlapsMap = new Map<string, IntentionalOverlapMoment>();
 
@@ -332,12 +313,14 @@ export function buildExportIntentionalOverlapsAndSyncUnisonService(
       for (const c1 of tr1Clips) {
         const c1Start = c1.clipStartSec + (c1.offsetSec || 0);
         const c1End = c1Start + c1.durationSec;
-        const sub1 = findSub(trackIds[i], c1);
+        const subs1 = findSubs(trackIds[i], c1);
+        const sub1 = subs1[0];
 
         for (const c2 of tr2Clips) {
           const c2Start = c2.clipStartSec + (c2.offsetSec || 0);
           const c2End = c2Start + c2.durationSec;
-          const sub2 = findSub(trackIds[j], c2);
+          const subs2 = findSubs(trackIds[j], c2);
+          const sub2 = subs2[0];
 
           if (!sub1 || !sub2) continue;
 
@@ -358,9 +341,7 @@ export function buildExportIntentionalOverlapsAndSyncUnisonService(
             continue;
           }
 
-          const subOvStart = Math.max(sub1.startSec, sub2.startSec);
-          const subOvEnd = Math.min(sub1.endSec, sub2.endSec);
-          if (subOvEnd > subOvStart + 0.05) {
+          if (doSubtitleSpansOverlapInAss(subs1, subs2)) {
             c1.isIntentionalOverlap = true;
             c2.isIntentionalOverlap = true;
 

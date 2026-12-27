@@ -393,9 +393,9 @@ function isValidOriginalTitle(value) {
 function pickOriginalTitleFromAnime365(seriesDetails) {
   if (!seriesDetails || typeof seriesDetails !== 'object') return '';
   const candidates = [
-    seriesDetails.titles?.en,
     seriesDetails.titles?.romaji,
-    seriesDetails.title
+    seriesDetails.title,
+    seriesDetails.titles?.en
   ];
   for (const candidate of candidates) {
     if (isValidOriginalTitle(candidate)) {
@@ -405,12 +405,26 @@ function pickOriginalTitleFromAnime365(seriesDetails) {
   return '';
 }
 
+function pickRomajiTitleFromAnime365(seriesDetails) {
+  if (!seriesDetails || typeof seriesDetails !== 'object') return '';
+  const romaji = String(seriesDetails.titles?.romaji || '').trim();
+  if (isValidOriginalTitle(romaji)) {
+    return romaji;
+  }
+  const enLower = String(seriesDetails.titles?.en || '').trim().toLowerCase();
+  const baseTitle = String(seriesDetails.title || '').trim();
+  if (isValidOriginalTitle(baseTitle) && (!enLower || baseTitle.toLowerCase() !== enLower)) {
+    return baseTitle;
+  }
+  return '';
+}
+
 function pickOriginalTitleFromShikimori(item) {
   if (!item || typeof item !== 'object') return '';
   const englishList = Array.isArray(item.english) ? item.english : [];
   const candidates = [
-    ...englishList,
-    item.name
+    item.name,
+    ...englishList
   ];
   for (const candidate of candidates) {
     if (isValidOriginalTitle(candidate)) {
@@ -423,8 +437,8 @@ function pickOriginalTitleFromShikimori(item) {
 function pickOriginalTitleFromJikan(item) {
   if (!item || typeof item !== 'object') return '';
   const candidates = [
-    item.title_english,
-    item.title
+    item.title,
+    item.title_english
   ];
   for (const candidate of candidates) {
     if (isValidOriginalTitle(candidate)) {
@@ -502,28 +516,31 @@ async function resolveOriginalTitleFromApis({
   originalTitle = '',
   anime365Details = null,
   links = null,
-  httpClient = null
+  httpClient = null,
+  forceRefresh = false
 } = {}) {
-  if (isValidOriginalTitle(originalTitle)) {
-    return String(originalTitle).trim();
+  const existingValid = isValidOriginalTitle(originalTitle) ? String(originalTitle).trim() : '';
+  if (!forceRefresh && existingValid) {
+    return existingValid;
   }
 
-  const fromAnime365 = pickOriginalTitleFromAnime365(anime365Details);
-  if (fromAnime365) {
-    return fromAnime365;
+  const romajiFromAnime365 = pickRomajiTitleFromAnime365(anime365Details);
+  if (romajiFromAnime365) {
+    return romajiFromAnime365;
   }
+  const fallbackFromAnime365 = pickOriginalTitleFromAnime365(anime365Details);
 
   const client = httpClient || axiosInstance;
   const parsedLinks = parseLinksObject(links);
   const searchQueries = Array.from(
     new Set(
-      [originalTitle, title]
+      [title, originalTitle]
         .map(v => String(v || '').trim())
         .filter(Boolean)
     )
   );
 
-  // 1. Shikimori direct ID lookup
+  // 1. Shikimori direct ID lookup (item.name is the official Japanese romaji title)
   const shikiId = extractShikimoriId(parsedLinks.shikimori);
   if (shikiId) {
     try {
@@ -535,7 +552,7 @@ async function resolveOriginalTitleFromApis({
     }
   }
 
-  // 2. Shikimori search lookup (+ details call to prefer English title if available)
+  // 2. Shikimori search lookup (+ details fallback; prefer romaji item.name over English)
   for (const q of searchQueries) {
     try {
       const searchRes = await client.get(`${SHIKIMORI_BASE}/animes`, {
@@ -544,6 +561,8 @@ async function resolveOriginalTitleFromApis({
       });
       const match = pickBestSearchMatch(searchRes?.data, q);
       if (match) {
+        const fromMatch = pickOriginalTitleFromShikimori(match);
+        if (fromMatch && isValidOriginalTitle(match.name)) return fromMatch;
         if (match.id) {
           try {
             const detailRes = await client.get(`${SHIKIMORI_BASE}/animes/${match.id}`, { timeout: 4000 });
@@ -553,7 +572,6 @@ async function resolveOriginalTitleFromApis({
             // Fall through to search result fields
           }
         }
-        const fromMatch = pickOriginalTitleFromShikimori(match);
         if (fromMatch) return fromMatch;
       }
     } catch (err) {
@@ -561,7 +579,7 @@ async function resolveOriginalTitleFromApis({
     }
   }
 
-  // 3. Jikan (MyAnimeList) direct ID lookup
+  // 3. Jikan (MyAnimeList) direct ID lookup (item.title is the official Japanese romaji title)
   const malId = extractMalId(parsedLinks.mal);
   if (malId) {
     try {
@@ -588,7 +606,7 @@ async function resolveOriginalTitleFromApis({
     }
   }
 
-  return '';
+  return fallbackFromAnime365 || existingValid || '';
 }
 
 module.exports = {

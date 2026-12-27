@@ -28,17 +28,17 @@ describe('originalTitle validation & extraction', () => {
     expect(isValidOriginalTitle('Cyberpunk: Edgerunners 2')).toBe(true);
   });
 
-  it('extracts English or Romaji title from Anime365 seriesDetails', () => {
+  it('extracts Japanese romaji title first from Anime365 seriesDetails and falls back to English', () => {
     expect(
       pickOriginalTitleFromAnime365({
         title: 'Некий ITEM тёмной стороны',
         titles: {
           ru: 'Некий ITEM тёмной стороны',
           romaji: 'Toaru Anbu no ITEM',
-          en: 'A Certain Dark Side\'s ITEM'
+          en: "A Certain Dark Side's ITEM"
         }
       })
-    ).toBe("A Certain Dark Side's ITEM");
+    ).toBe('Toaru Anbu no ITEM');
 
     expect(
       pickOriginalTitleFromAnime365({
@@ -50,6 +50,17 @@ describe('originalTitle validation & extraction', () => {
         }
       })
     ).toBe('Sousou no Frieren');
+
+    expect(
+      pickOriginalTitleFromAnime365({
+        title: 'Маска вермильона',
+        titles: {
+          ru: 'Маска вермильона',
+          romaji: '',
+          en: 'The Vermilion Mask'
+        }
+      })
+    ).toBe('The Vermilion Mask');
 
     expect(
       pickOriginalTitleFromAnime365({
@@ -81,7 +92,7 @@ describe('originalTitle validation & extraction', () => {
 });
 
 describe('resolveOriginalTitleFromApis', () => {
-  it('preserves an existing valid originalTitle without calling external APIs', async () => {
+  it('preserves an existing valid originalTitle without calling external APIs when forceRefresh is false', async () => {
     const httpClient = { get: vi.fn() };
     const result = await resolveOriginalTitleFromApis({
       title: 'Провожающая в последний путь Фрирен',
@@ -92,7 +103,7 @@ describe('resolveOriginalTitleFromApis', () => {
     expect(httpClient.get).not.toHaveBeenCalled();
   });
 
-  it('repairs missing or Cyrillic originalTitle from Anime365 seriesDetails first', async () => {
+  it('repairs missing or Cyrillic originalTitle from Anime365 seriesDetails using romaji first', async () => {
     const httpClient = { get: vi.fn() };
     const result = await resolveOriginalTitleFromApis({
       title: 'Некий ITEM тёмной стороны',
@@ -106,11 +117,56 @@ describe('resolveOriginalTitleFromApis', () => {
       },
       httpClient
     });
-    expect(result).toBe("A Certain Dark Side's ITEM");
+    expect(result).toBe('Toaru Anbu no ITEM');
     expect(httpClient.get).not.toHaveBeenCalled();
   });
 
-  it('resolves via Shikimori direct ID from project links', async () => {
+  it('replaces an existing English originalTitle with Japanese romaji when forceRefresh is true', async () => {
+    const httpClient = {
+      get: vi.fn().mockResolvedValue({
+        data: [
+          { id: 99999, name: 'Shu no Kamen', russian: 'Маска вермильона', english: ['The Vermilion Mask'] }
+        ]
+      })
+    };
+
+    const result = await resolveOriginalTitleFromApis({
+      title: 'Маска вермильона',
+      originalTitle: 'The Vermilion Mask',
+      anime365Details: {
+        titles: {
+          ru: 'Маска вермильона',
+          romaji: '',
+          en: 'The Vermilion Mask'
+        }
+      },
+      forceRefresh: true,
+      httpClient
+    });
+
+    expect(result).toBe('Shu no Kamen');
+    expect(httpClient.get).toHaveBeenCalledWith(
+      'https://shikimori.io/api/animes',
+      expect.objectContaining({ params: { search: 'Маска вермильона', limit: 5 } })
+    );
+  });
+
+  it('preserves existing valid originalTitle if forceRefresh APIs return nothing', async () => {
+    const httpClient = {
+      get: vi.fn().mockResolvedValue({ data: [] })
+    };
+
+    const result = await resolveOriginalTitleFromApis({
+      title: 'Маска вермильона',
+      originalTitle: 'The Vermilion Mask',
+      forceRefresh: true,
+      httpClient
+    });
+
+    expect(result).toBe('The Vermilion Mask');
+  });
+
+  it('resolves Japanese romaji via Shikimori direct ID from project links', async () => {
     const httpClient = {
       get: vi.fn().mockResolvedValue({
         data: {
@@ -128,28 +184,20 @@ describe('resolveOriginalTitleFromApis', () => {
       httpClient
     });
 
-    expect(result).toBe("Frieren: Beyond Journey's End");
+    expect(result).toBe('Sousou no Frieren');
     expect(httpClient.get).toHaveBeenCalledWith(
       'https://shikimori.io/api/animes/52991',
       expect.any(Object)
     );
   });
 
-  it('resolves via Shikimori search and details when links are absent', async () => {
+  it('resolves Japanese romaji via Shikimori search without needing extra details call', async () => {
     const httpClient = {
-      get: vi.fn()
-        .mockResolvedValueOnce({
-          data: [
-            { id: 12345, name: 'Toaru Anbu no ITEM', russian: 'Некий ITEM тёмной стороны' }
-          ]
-        })
-        .mockResolvedValueOnce({
-          data: {
-            id: 12345,
-            name: 'Toaru Anbu no ITEM',
-            english: ["A Certain Dark Side's ITEM"]
-          }
-        })
+      get: vi.fn().mockResolvedValueOnce({
+        data: [
+          { id: 12345, name: 'Toaru Anbu no ITEM', russian: 'Некий ITEM тёмной стороны' }
+        ]
+      })
     };
 
     const result = await resolveOriginalTitleFromApis({
@@ -158,10 +206,11 @@ describe('resolveOriginalTitleFromApis', () => {
       httpClient
     });
 
-    expect(result).toBe("A Certain Dark Side's ITEM");
+    expect(result).toBe('Toaru Anbu no ITEM');
+    expect(httpClient.get).toHaveBeenCalledTimes(1);
   });
 
-  it('falls back to Jikan/MAL when Shikimori fails', async () => {
+  it('falls back to Jikan/MAL romaji when Shikimori fails', async () => {
     const httpClient = {
       get: vi.fn()
         .mockRejectedValueOnce(new Error('Shikimori down'))
@@ -180,7 +229,29 @@ describe('resolveOriginalTitleFromApis', () => {
       httpClient
     });
 
-    expect(result).toBe('Cyberpunk: Edgerunners II');
+    expect(result).toBe('Cyberpunk: Edgerunners 2');
+  });
+
+  it('falls back to English title when romaji is unavailable in API response', async () => {
+    const httpClient = {
+      get: vi.fn()
+        .mockRejectedValueOnce(new Error('Shikimori down'))
+        .mockResolvedValueOnce({
+          data: {
+            data: [
+              { title: 'とある暗部の少女共棲', title_english: "A Certain Dark Side's ITEM" }
+            ]
+          }
+        })
+    };
+
+    const result = await resolveOriginalTitleFromApis({
+      title: 'Некий ITEM тёмной стороны',
+      originalTitle: '',
+      httpClient
+    });
+
+    expect(result).toBe("A Certain Dark Side's ITEM");
   });
 
   it('never returns a Russian title when no API can resolve it', async () => {

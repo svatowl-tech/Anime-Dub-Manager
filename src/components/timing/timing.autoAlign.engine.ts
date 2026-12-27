@@ -25,8 +25,11 @@ import {
   TIMING_RULES,
   getMaxSafeShiftSec,
   computeTargetClipStartSec,
-  isIntentionalOverlapDecision
+  isIntentionalOverlapDecision,
+  findSubtitlesForClip,
 } from "./timingAudioUtils";
+import { evaluatePreSubPhysicsClipMatch, evaluateCrossRoleClipMatch } from "./timing.rules";
+import { measureClipActiveSpeechStats } from "./timing.dsp";
 
 export async function runStage1TimingAnalysisEngine(params: {
   tracks: Track[];
@@ -275,6 +278,50 @@ export async function runStage1TimingAnalysisEngine(params: {
       }
     }
 
+    // Overlap-aware rescue for unsplit [pre-sub physics + dialogue] clips
+    for (let sIdx = 0; sIdx < trSubs.length; sIdx++) {
+      if (assignedSubIndices.has(sIdx)) continue;
+      const sub = trSubs[sIdx];
+      const prevSub = sIdx > 0 ? trSubs[sIdx - 1] : null;
+      let bestCIdx = -1;
+      let bestOverlap = 0;
+
+      for (let cIdx = 0; cIdx < clips.length; cIdx++) {
+        if (clipMatchedSubIdx[cIdx] !== -1) continue;
+        const clip = clips[cIdx];
+        if (clip.physicsSynced) continue;
+        if (!isMonotonicCompatible(cIdx, sIdx)) continue;
+
+        const cStart = clip.clipStartSec + (clip.offsetSec || 0);
+        const timelineShift = cStart - clip.sourceStartSec;
+        const srcBuf = audioBuffersRef.current[clip.sourceAudioTrackId || track.id] || audioBuffersRef.current[track.id];
+        const srcWinStart = Math.max(clip.sourceStartSec, (sub.startSec - 0.20) - timelineShift);
+        const srcWinEnd = Math.min(clip.sourceEndSec, (sub.endSec + 0.20) - timelineShift);
+        const subAudioStats = srcBuf && srcWinEnd > srcWinStart + 0.08
+          ? measureClipActiveSpeechStats(srcBuf, srcWinStart, srcWinEnd)
+          : null;
+        const hasDialogueSpeechInsideSub = subAudioStats ? subAudioStats.activeWindows >= 3 : true;
+
+        const preMatch = evaluatePreSubPhysicsClipMatch({
+          clipStartSec: cStart,
+          clipDurationSec: clip.durationSec,
+          subStartSec: sub.startSec,
+          subEndSec: sub.endSec,
+          prevSubEndSec: prevSub?.endSec,
+          hasDialogueSpeechInsideSub,
+        });
+        if (preMatch.matches && preMatch.overlapWithSubSec > bestOverlap) {
+          bestOverlap = preMatch.overlapWithSubSec;
+          bestCIdx = cIdx;
+        }
+      }
+
+      if (bestCIdx !== -1) {
+        clipMatchedSubIdx[bestCIdx] = sIdx;
+        assignedSubIndices.add(sIdx);
+      }
+    }
+
     const mappedClips: AudioClip[] = [];
 
     for (let cIdx = 0; cIdx < clips.length; cIdx++) {
@@ -337,10 +384,22 @@ export async function runStage1TimingAnalysisEngine(params: {
           clip.speechOffsetSec,
           anchor.hasRefVocal
         );
+        const preSubCheck = evaluatePreSubPhysicsClipMatch({
+          clipStartSec: cStart,
+          clipDurationSec: clip.durationSec,
+          subStartSec: bestSub.startSec,
+          subEndSec: bestSub.endSec,
+          anchorStartSec: anchor.anchorStartSec,
+          anchorEndSec: anchor.anchorEndSec,
+          prevSubEndSec: bestSubIdx > 0 ? trSubs[bestSubIdx - 1]?.endSec : undefined,
+        });
 
-        if (timingExempt.notRequired) {
+        if (timingExempt.notRequired || (preSubCheck.matches && preSubCheck.shouldKeepInPlace)) {
+          clip.isPhysics = false;
           clip.timingNotRequired = true;
-          clip.timingNotRequiredReason = timingExempt.reason;
+          clip.timingNotRequiredReason = preSubCheck.matches && preSubCheck.shouldKeepInPlace
+            ? 'Предударная физика перед фразой: реплика уже звучит в окне субтитра'
+            : timingExempt.reason;
           clip.timingIssue = null;
           clip.timingIssueText = undefined;
           clip.targetSubStartSec = cStart;
@@ -444,7 +503,19 @@ export async function runStage1TimingAnalysisEngine(params: {
     updatedClips[track.id] = enforceSameTrackMinGapService(mappedClips, TIMING_RULES.MIN_SAME_TRACK_GAP_SEC);
   }
 
-  // Rule 1: Smart "Физика" Sync on unoccupied original_vocals.wav bursts (±1.0s)
+  // Rule 4: Cross-role rescue FIRST for unvoiced subtitles
+  const { rescuedSubKeys } = rescueCrossRoleMissingSubtitles({
+    tracks,
+    clipsMap: updatedClips,
+    trackSubLinesMap,
+    vocalsBuffer: vocalsBuf ?? undefined,
+    vocalsNoiseDbHint: vocalsNoiseDb,
+    audioBuffersMap: audioBuffersRef.current,
+    applyShift: false,
+    addLog
+  });
+
+  // Rule 1: Smart "Физика" Sync on remaining unoccupied original_vocals.wav bursts (±1.0s)
   applyPhysicsSmartSyncOnMap({
     tracks,
     clipsMap: updatedClips,
@@ -455,30 +526,49 @@ export async function runStage1TimingAnalysisEngine(params: {
     addLog
   });
 
-  // Rule 4: Cross-role rescue for unvoiced subtitles
-  const { rescuedSubKeys } = rescueCrossRoleMissingSubtitles({
-    tracks,
-    clipsMap: updatedClips,
-    trackSubLinesMap,
-    vocalsBuffer: vocalsBuf ?? undefined,
-    vocalsNoiseDbHint: vocalsNoiseDb,
-    applyShift: false,
-    addLog
-  });
-  if (rescuedSubKeys.size > 0) {
-    for (let mIdx = newMissingMarkers.length - 1; mIdx >= 0; mIdx--) {
-      const m = newMissingMarkers[mIdx];
-      if (rescuedSubKeys.has(`${m.trackId}_${m.subId}`)) {
-        newMissingMarkers.splice(mIdx, 1);
-      }
-    }
-    for (let iIdx = newIssues.length - 1; iIdx >= 0; iIdx--) {
-      const iss = newIssues[iIdx];
-      if (iss.type === 'missing') {
-        const matchedKey = Array.from(rescuedSubKeys).find(k => k.startsWith(`${iss.trackId}_`));
-        if (matchedKey && !newMissingMarkers.some(mm => mm.trackId === iss.trackId && Math.abs(mm.startSec - iss.timeSec) < 0.1)) {
-          newIssues.splice(iIdx, 1);
+  const isMarkerCoveredByOtherDubber = (trackId: string, subId: string, startSec: number, endSec: number): boolean => {
+    if (rescuedSubKeys.has(`${trackId}_${subId}`)) return true;
+    const subDur = Math.max(0.25, endSec - startSec);
+    return tracks.some(otherTr => {
+      if (otherTr.id === trackId || isFixTrack(otherTr)) return false;
+      return (updatedClips[otherTr.id] || []).some(oc => {
+        if (oc.matchedSubId === subId && oc.crossRoleTargetTrackId === trackId) return true;
+        if (oc.durationSec >= 90) return false;
+        const oStart = oc.clipStartSec + (oc.offsetSec || 0);
+        if (!oc.isPhysics) {
+          const oEnd = oStart + oc.durationSec;
+          const ov = Math.min(oEnd, endSec + 0.25) - Math.max(oStart, startSec - 0.25);
+          return ov >= Math.min(0.28, subDur * 0.35);
         }
+        if (oc.matchedSubId) return false;
+        const crossCheck = evaluateCrossRoleClipMatch({
+          clipStartSec: oStart,
+          clipDurationSec: oc.durationSec,
+          speechOnsetOffsetSec: oc.speechOnsetOffsetSec || 0,
+          speechOffsetSec: oc.speechOffsetSec,
+          subStartSec: startSec,
+          subEndSec: endSec,
+        });
+        return crossCheck.matches && crossCheck.isDirectOverlap;
+      });
+    });
+  };
+
+  for (let mIdx = newMissingMarkers.length - 1; mIdx >= 0; mIdx--) {
+    const m = newMissingMarkers[mIdx];
+    if (isMarkerCoveredByOtherDubber(m.trackId, m.subId, m.startSec, m.endSec)) {
+      newMissingMarkers.splice(mIdx, 1);
+    }
+  }
+  for (let iIdx = newIssues.length - 1; iIdx >= 0; iIdx--) {
+    const iss = newIssues[iIdx];
+    if (iss.type === 'missing') {
+      const mStart = iss.subStartSec ?? iss.timeSec;
+      const mEnd = iss.subEndSec ?? (mStart + (iss.durationSec || 1.2));
+      if (!newMissingMarkers.some(mm => mm.trackId === iss.trackId && Math.abs(mm.startSec - mStart) < 0.1)) {
+        newIssues.splice(iIdx, 1);
+      } else if (isMarkerCoveredByOtherDubber(iss.trackId, '', mStart, mEnd)) {
+        newIssues.splice(iIdx, 1);
       }
     }
   }
@@ -550,20 +640,19 @@ export async function runStage1TimingAnalysisEngine(params: {
           const overlapEnd = Math.min(c1End, c2End);
           const overlapDur = overlapEnd - overlapStart;
 
-          if (overlapDur > TIMING_RULES.MIN_INTER_TRACK_GAP_SEC) {
-            const sub1 = trackSubLinesMap[trackIds[i]]?.find(s =>
-              s.text === c1.text || (typeof c1.targetSubStartSec === 'number' && Math.abs(s.startSec - c1.targetSubStartSec) < 0.15)
-            );
-            const sub2 = trackSubLinesMap[trackIds[j]]?.find(s =>
-              s.text === c2.text || (typeof c2.targetSubStartSec === 'number' && Math.abs(s.startSec - c2.targetSubStartSec) < 0.15)
-            );
+          if (c1.isPhysics || c2.isPhysics) continue;
+          if (overlapDur > 0.03) {
+            const subs1 = findSubtitlesForClip(c1, trackSubLinesMap[trackIds[i]] || []);
+            const subs2 = findSubtitlesForClip(c2, trackSubLinesMap[trackIds[j]] || []);
 
             const isSpecifiedInSubtitles = isIntentionalOverlapDecision({
               overlapSec: overlapDur,
               earlyDurSec: c1.durationSec,
               lateDurSec: c2.durationSec,
-              sub1,
-              sub2,
+              sub1: subs1[0],
+              sub2: subs2[0],
+              subs1,
+              subs2,
             });
 
             if (isSpecifiedInSubtitles) {

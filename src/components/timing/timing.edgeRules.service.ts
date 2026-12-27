@@ -4,6 +4,7 @@ import {
   detectClipSpeechBounds,
   findOriginalVocalsAnchorForSub,
   getAudioBufferRoomNoiseDb,
+  measureClipActiveSpeechStats,
 } from './timing.dsp';
 import {
   OccupiedVocalInterval,
@@ -11,8 +12,8 @@ import {
   detectInternalPausesInClip,
   checkOriginalVocalsPauseInWindow,
 } from './timing.vocalsDsp';
-import { formatSeconds, isFixTrack } from './timing.utils';
-import { TIMING_RULES, evaluateSoftTimeFit } from './timing.rules';
+import { formatSeconds, isFixTrack, findSubtitlesForClip } from './timing.utils';
+import { TIMING_RULES, evaluateSoftTimeFit, evaluateCrossRoleClipMatch, doSubtitleSpansOverlapInAss } from './timing.rules';
 
 /**
  * Computes effective play duration accounting for internal pause compression and playbackRate.
@@ -364,7 +365,20 @@ export function applySoftTimeFitToTrackClips(params: {
 
   for (let i = 0; i < sorted.length; i++) {
     const clip = sorted[i];
+    const wasStretched = Boolean(clip.timeFitApplied) || (typeof clip.playbackRate === 'number' && clip.playbackRate > 1.005);
+    const pauseSavedInitial = clip.internalPauseEdit
+      ? Math.max(0, (clip.internalPauseEdit.pauseEndSec - clip.internalPauseEdit.pauseStartSec) - clip.internalPauseEdit.targetPauseSec)
+      : 0;
+    if (wasStretched) {
+      const restoredDur =
+        typeof clip.unscaledDurationSec === 'number' && clip.unscaledDurationSec > 0.05
+          ? clip.unscaledDurationSec
+          : Math.max(0.05, (clip.sourceEndSec - clip.sourceStartSec) - pauseSavedInitial);
+      clip.durationSec = Number(restoredDur.toFixed(3));
+    }
     clip.playbackRate = 1.0;
+    clip.timeFitApplied = false;
+
     if (
       clip.isPhysics ||
       clip.isSplitContinuation ||
@@ -377,9 +391,8 @@ export function applySoftTimeFitToTrackClips(params: {
     }
 
     const curStart = clip.clipStartSec + (clip.offsetSec || 0);
-    const matchedSub = clip.matchedSubId
-      ? (trSubs.find(s => String(s.id) === String(clip.matchedSubId)) || subtitles.find(s => String(s.id) === String(clip.matchedSubId)))
-      : undefined;
+    const clipSubs = findSubtitlesForClip(clip, trSubs, subtitles, { allowFallbackSearch: false });
+    const matchedSub = clipSubs[0];
 
     const anchorStart = clip.refVocalStartSec ?? matchedSub?.startSec ?? curStart;
     const anchorEnd = clip.refVocalEndSec ?? clip.targetSubEndSec ?? matchedSub?.endSec;
@@ -396,15 +409,14 @@ export function applySoftTimeFitToTrackClips(params: {
     let nextInterStart = Infinity;
     for (const [otherTrId, otherList] of Object.entries(clipsMap)) {
       if (otherTrId === trackId) continue;
+      const otherPool = trackSubLinesMap[otherTrId] || [];
       for (const oc of otherList) {
         if (oc.isPhysics || oc.isIntentionalOverlap || oc.overlapRole) continue;
         const oStart = oc.clipStartSec + (oc.offsetSec || 0);
         if (oStart <= curStart + 0.08 || oStart >= curStart + clip.durationSec + 0.5) continue;
-        // Skip if subtitles intentionally overlap
-        const oSub = oc.matchedSubId
-          ? ((trackSubLinesMap[otherTrId] || []).find(s => String(s.id) === String(oc.matchedSubId)) || subtitles.find(s => String(s.id) === String(oc.matchedSubId)))
-          : undefined;
-        if (matchedSub && oSub && Math.min(matchedSub.endSec, oSub.endSec) - Math.max(matchedSub.startSec, oSub.startSec) > -TIMING_RULES.INTENTIONAL_OVERLAP_ASS_TOLERANCE_SEC) {
+        // Skip ONLY if subtitles truly overlap in .ass (>= 50ms)
+        const oSubs = findSubtitlesForClip(oc, otherPool, subtitles, { allowFallbackSearch: false });
+        if (doSubtitleSpansOverlapInAss(clipSubs, oSubs)) {
           continue;
         }
         if (oStart - TIMING_RULES.MIN_INTER_TRACK_GAP_SEC < nextInterStart) {
@@ -425,10 +437,10 @@ export function applySoftTimeFitToTrackClips(params: {
       anchorStartSec: anchorStart,
       anchorEndSec: anchorEnd,
       speechOffsetSec: typeof clip.speechOffsetSec === 'number' && clip.speechOffsetSec > 0
-        ? (clip.speechOffsetSec / (clip.playbackRate || 1))
+        ? clip.speechOffsetSec
         : undefined,
       nextPhraseCeilingSec: nextPhraseCeiling,
-      playbackRate: clip.playbackRate || 1.0,
+      playbackRate: 1.0,
     });
 
     if (!preEval.collidesNext && !preEval.hasOverhangOver25) continue;
@@ -459,9 +471,38 @@ export function applySoftTimeFitToTrackClips(params: {
       }
     }
 
-    // Automatic atempo / playbackRate time-stretching is intentionally disabled:
-    // timing only shifts/trims phrases without altering pitch, formants, or frequencies.
-    if (clip.playbackRate && clip.playbackRate !== 1.0) {
+    // Step 2: If silent-tail trim was insufficient and phrase speech still overhangs >25% into next phrase,
+    // apply safe pitch-preserving playbackRate compression (1.015x .. 1.18x).
+    const postPauseSaved = clip.internalPauseEdit
+      ? Math.max(0, (clip.internalPauseEdit.pauseEndSec - clip.internalPauseEdit.pauseStartSec) - clip.internalPauseEdit.targetPauseSec)
+      : 0;
+    const postUnscaledDur = Number(
+      Math.max(0.20, clip.unscaledDurationSec ?? ((clip.sourceEndSec - clip.sourceStartSec) - postPauseSaved)).toFixed(3)
+    );
+    const postEval = evaluateSoftTimeFit({
+      curStartSec: curStart,
+      clipDurationSec: clip.durationSec,
+      unscaledDurationSec: postUnscaledDur,
+      anchorStartSec: anchorStart,
+      anchorEndSec: anchorEnd,
+      speechOffsetSec: typeof clip.speechOffsetSec === 'number' && clip.speechOffsetSec > 0
+        ? clip.speechOffsetSec
+        : undefined,
+      nextPhraseCeilingSec: nextPhraseCeiling,
+      playbackRate: 1.0,
+    });
+
+    if (postEval.shouldApply && postEval.recommendedRate >= TIMING_RULES.SOFT_TIME_FIT_APPLY_FLOOR_RATE) {
+      clip.unscaledDurationSec = postUnscaledDur;
+      clip.playbackRate = postEval.recommendedRate;
+      clip.durationSec = Number(Math.max(0.20, postUnscaledDur / postEval.recommendedRate).toFixed(3));
+      clip.timeFitApplied = true;
+      stretchedCount++;
+      addLog?.(
+        `⏱️ [Мягкое сжатие ×${postEval.recommendedRate.toFixed(2)}] «${clip.characterName}»: речь сжата (${postUnscaledDur.toFixed(2)}с ➔ ${clip.durationSec.toFixed(2)}с) без искажения тона`,
+        'info'
+      );
+    } else {
       clip.playbackRate = 1.0;
       clip.timeFitApplied = false;
     }
@@ -483,6 +524,7 @@ export function rescueCrossRoleMissingSubtitles(params: {
   trackSubLinesMap: Record<string, SubtitleLine[]>;
   vocalsBuffer?: AudioBuffer;
   vocalsNoiseDbHint?: number;
+  audioBuffersMap?: Record<string, AudioBuffer>;
   applyShift?: boolean;
   addLog?: (msg: string, level?: 'info' | 'success' | 'warn' | 'error') => void;
 }): { rescuedCount: number; rescuedSubKeys: Set<string> } {
@@ -492,6 +534,7 @@ export function rescueCrossRoleMissingSubtitles(params: {
     trackSubLinesMap,
     vocalsBuffer,
     vocalsNoiseDbHint,
+    audioBuffersMap,
     applyShift = true,
     addLog
   } = params;
@@ -535,13 +578,13 @@ export function rescueCrossRoleMissingSubtitles(params: {
       if (alreadyCoveredByOtherDialogue) continue;
 
       const anchor = findOriginalVocalsAnchorForSub(vocalsBuffer, sub.startSec, sub.endSec, vocalsNoiseDbHint);
-      const refDur = Math.max(0.20, anchor.anchorEndSec - anchor.anchorStartSec);
 
       let bestMatch: {
         trackB: Track;
         clipIdx: number;
         clip: AudioClip;
         score: number;
+        shouldKeepInPlace: boolean;
       } | null = null;
 
       for (const actorBTrack of nonFixTracks) {
@@ -550,36 +593,48 @@ export function rescueCrossRoleMissingSubtitles(params: {
 
         for (let cIdx = 0; cIdx < bClips.length; cIdx++) {
           const cand = bClips[cIdx];
-          // Must be unassigned (orphan or mistaken Physics) and not already cross-role rescued or synced physics
+          // Must be unassigned (orphan or mistaken Physics) and not already cross-role rescued or continuation
           const isUnassigned = cand.isPhysics || cand.timingIssue === 'orphan' || !cand.matchedSubId;
-          if (!isUnassigned || cand.crossRoleMatched || cand.isSplitContinuation || cand.physicsSynced) continue;
+          if (!isUnassigned || cand.crossRoleMatched || cand.isSplitContinuation) continue;
 
           const cStart = cand.clipStartSec + (cand.offsetSec || 0);
-          const cEnd = cStart + cand.durationSec;
-          const onsetOffset = cand.speechOnsetOffsetSec || 0;
-          const vocalAttack = cStart + onsetOffset;
+          let hasDialogueSpeechInsideSub = true;
+          if (audioBuffersMap) {
+            const srcBuf = audioBuffersMap[cand.sourceAudioTrackId || actorBTrack.id] || audioBuffersMap[actorBTrack.id];
+            if (srcBuf) {
+              const timelineShift = cStart - cand.sourceStartSec;
+              const srcWinStart = Math.max(cand.sourceStartSec, (sub.startSec - 0.25) - timelineShift);
+              const srcWinEnd = Math.min(cand.sourceEndSec, (sub.endSec + 0.25) - timelineShift);
+              if (srcWinEnd > srcWinStart + 0.08) {
+                const stats = measureClipActiveSpeechStats(srcBuf, srcWinStart, srcWinEnd);
+                hasDialogueSpeechInsideSub = stats.activeWindows >= 3;
+              }
+            }
+          }
 
-          // Within ±2.0s window of subtitle
-          const searchWin = TIMING_RULES.CROSS_ROLE_SEARCH_WINDOW_SEC;
-          const startDist = Math.abs(vocalAttack - anchor.anchorStartSec);
-          const inWindow =
-            startDist <= searchWin &&
-            cEnd >= sub.startSec - searchWin &&
-            cStart <= sub.endSec + searchWin;
-          if (!inWindow) continue;
+          const matchRes = evaluateCrossRoleClipMatch({
+            clipStartSec: cStart,
+            clipDurationSec: cand.durationSec,
+            speechOnsetOffsetSec: cand.speechOnsetOffsetSec || 0,
+            speechOffsetSec: cand.speechOffsetSec,
+            subStartSec: sub.startSec,
+            subEndSec: sub.endSec,
+            anchorStartSec: anchor.anchorStartSec,
+            anchorEndSec: anchor.anchorEndSec,
+            hasDialogueSpeechInsideSub,
+          });
+          if (!matchRes.matches) continue;
+          // If smart-physics already synced this as a standalone SFX burst, only reclaim if it directly overlaps the subtitle window
+          if (cand.physicsSynced && !matchRes.isDirectOverlap) continue;
 
-          // Duration similarity <= 40% difference vs original (check clip duration or active speech duration)
-          const speechDur = typeof cand.speechOffsetSec === 'number' && cand.speechOffsetSec > onsetOffset
-            ? Math.max(0.12, cand.speechOffsetSec - onsetOffset)
-            : cand.durationSec;
-          const clipDiffRatio = Math.abs(cand.durationSec - refDur) / Math.max(0.25, refDur);
-          const speechDiffRatio = Math.abs(speechDur - refDur) / Math.max(0.25, refDur);
-          const minDurDiffRatio = Math.min(clipDiffRatio, speechDiffRatio);
-          if (minDurDiffRatio > TIMING_RULES.CROSS_ROLE_MAX_DUR_DIFF_RATIO) continue;
-
-          const score = startDist + minDurDiffRatio * 1.5;
-          if (!bestMatch || score < bestMatch.score) {
-            bestMatch = { trackB: actorBTrack, clipIdx: cIdx, clip: cand, score };
+          if (!bestMatch || matchRes.score < bestMatch.score) {
+            bestMatch = {
+              trackB: actorBTrack,
+              clipIdx: cIdx,
+              clip: cand,
+              score: matchRes.score,
+              shouldKeepInPlace: matchRes.shouldKeepInPlace,
+            };
           }
         }
       }
@@ -598,11 +653,16 @@ export function rescueCrossRoleMissingSubtitles(params: {
           ? (bClips[bestMatch.clipIdx + 1].clipStartSec + (bClips[bestMatch.clipIdx + 1].offsetSec || 0) - TIMING_RULES.MIN_SAME_TRACK_GAP_SEC)
           : Infinity;
 
-        const safeTarget = Number(
-          Math.max(0, Math.max(prevEnd, Math.min(desiredStart, Math.max(prevEnd, nextStart - targetClip.durationSec)))).toFixed(3)
-        );
+        const safeTarget = bestMatch.shouldKeepInPlace
+          ? Number(cStart.toFixed(3))
+          : Number(
+              Math.max(0, Math.max(prevEnd, Math.min(desiredStart, Math.max(prevEnd, nextStart - targetClip.durationSec)))).toFixed(3)
+            );
 
         targetClip.isPhysics = false;
+        targetClip.physicsSynced = false;
+        targetClip.physicsBurstStartSec = undefined;
+        targetClip.physicsBurstEndSec = undefined;
         targetClip.crossRoleMatched = true;
         targetClip.crossRoleOriginalActor = aCharacter;
         targetClip.crossRoleTargetTrackId = actorATrack.id;
@@ -614,11 +674,12 @@ export function rescueCrossRoleMissingSubtitles(params: {
         targetClip.hasRefVocalAnchor = anchor.hasRefVocal;
         targetClip.targetSubStartSec = safeTarget;
         targetClip.targetSubEndSec = anchor.anchorEndSec;
+        targetClip.timingNotRequired = bestMatch.shouldKeepInPlace;
         targetClip.timingIssue = null;
         targetClip.timingIssueText = undefined;
         targetClip.timeDiffSec = Number(((safeTarget + onsetOffset) - anchor.anchorStartSec).toFixed(2));
 
-        if (applyShift && Math.abs(safeTarget - cStart) >= TIMING_RULES.MIN_EFFECTIVE_SHIFT_SEC) {
+        if (applyShift && !bestMatch.shouldKeepInPlace && Math.abs(safeTarget - cStart) >= TIMING_RULES.MIN_EFFECTIVE_SHIFT_SEC) {
           targetClip.clipStartSec = safeTarget;
           targetClip.offsetSec = 0;
         }

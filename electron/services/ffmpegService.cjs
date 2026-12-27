@@ -1,5 +1,10 @@
 const ffmpeg = require('fluent-ffmpeg');
-const { app } = require('electron');
+let app = null;
+try {
+  ({ app } = require('electron'));
+} catch {
+  app = null;
+}
 let ffmpegPath = require('ffmpeg-static');
 const fs = require('fs');
 const path = require('path');

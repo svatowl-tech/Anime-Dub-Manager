@@ -12,6 +12,8 @@ const {
   isPhraseTimingNotRequired: sharedIsPhraseTimingNotRequired,
   isIntentionalOverlapDecision,
   evaluateSoftTimeFit,
+  evaluatePreSubPhysicsClipMatch,
+  evaluateCrossRoleClipMatch,
 } = require('../lib/TimingRulesConfig.cjs');
 
 /**
@@ -1579,9 +1581,62 @@ class AutoTimingService {
       return intervals;
     }
 
-    // Шаг 2A: Разрезаем интервалы, объединившие 2 соседних субтитра (поиск 40-мс долины в оригинале ±0.45с)
+    // Шаг 2A.0: Отделение предударной физики (вздох/мычание/выдох перед репликой) по тихой долине у старта субтитра
     const sortedSubs = [...(charLines || [])].sort((a, b) => a.startSec - b.startSec);
-    let afterSplit2A = [...intervals];
+    let afterSplit2A = [];
+    for (const inv of intervals) {
+      const ovSubs = sortedSubs.filter(s => s.startSec <= inv.endSec - 0.20 && s.endSec >= inv.startSec + 0.15);
+      const firstSub = ovSubs[0];
+      if (firstSub && (firstSub.startSec - inv.startSec) >= 0.40 && inv.endSec >= firstSub.startSec + 0.25 && trackFramesData.rmsFrames && trackFramesData.rmsFrames.length > 8) {
+        const anchor = vocalsFramesData
+          ? this.findOriginalVocalsAnchor(vocalsFramesData, firstSub.startSec, firstSub.endSec)
+          : { anchorStartSec: firstSub.startSec, anchorEndSec: firstSub.endSec, hasRefVocal: false };
+        const boundaryMin = Math.min(firstSub.startSec, anchor.anchorStartSec);
+        const boundaryMax = Math.max(firstSub.startSec, anchor.anchorStartSec);
+        const vSearchStart = Math.max(inv.startSec + 0.16, boundaryMin - 0.65);
+        const vSearchEnd = Math.min(inv.endSec - 0.20, boundaryMax + 0.35);
+        const valley = this.findQuietValley40ms(trackFramesData, vSearchStart, vSearchEnd);
+
+        if (valley && valley.valleySec - inv.startSec >= 0.16 && inv.endSec - valley.valleySec >= 0.16) {
+          const { rmsFrames, frameDurSec, roomNoiseDb } = trackFramesData;
+          const trigAmp = Math.pow(10, Math.max(-50, (roomNoiseDb ?? -54) + 12) / 20);
+          const lStart = Math.max(0, Math.floor(inv.startSec / frameDurSec));
+          const lEnd = Math.min(rmsFrames.length, Math.ceil((valley.valleySec - 0.01) / frameDurSec));
+          const rStart = Math.max(0, Math.floor((valley.valleySec + 0.01) / frameDurSec));
+          const rEnd = Math.min(rmsFrames.length, Math.ceil(Math.min(inv.endSec, firstSub.endSec + 0.35) / frameDurSec));
+          let leftPeak = 0;
+          for (let f = lStart; f < lEnd; f++) if (rmsFrames[f] > leftPeak) leftPeak = rmsFrames[f];
+          let rightPeak = 0;
+          for (let f = rStart; f < rEnd; f++) if (rmsFrames[f] > rightPeak) rightPeak = rmsFrames[f];
+
+          if (
+            leftPeak >= trigAmp * 0.70 &&
+            rightPeak >= trigAmp &&
+            valley.valleyRms <= trigAmp * 1.15 &&
+            valley.valleyRms <= leftPeak * 0.42 &&
+            valley.valleyRms <= rightPeak * 0.32
+          ) {
+            const leftEnd = Number(Math.max(inv.startSec + 0.16, valley.valleySec - 0.01).toFixed(3));
+            const rightStart = Number(Math.min(inv.endSec - 0.16, valley.valleySec + 0.01).toFixed(3));
+            afterSplit2A.push({
+              startSec: inv.startSec,
+              endSec: leftEnd,
+              durationSec: Number((leftEnd - inv.startSec).toFixed(3))
+            });
+            afterSplit2A.push({
+              startSec: rightStart,
+              endSec: inv.endSec,
+              durationSec: Number((inv.endSec - rightStart).toFixed(3))
+            });
+            if (statsAcc) statsAcc.preSubPhysicsSplitCount = (statsAcc.preSubPhysicsSplitCount || 0) + 1;
+            continue;
+          }
+        }
+      }
+      afterSplit2A.push(inv);
+    }
+
+    // Шаг 2A: Разрезаем интервалы, объединившие 2 соседних субтитра (поиск 40-мс долины в оригинале ±0.45с)
     if (sortedSubs.length >= 2) {
       let splitHappened = true;
       let passes = 0;
@@ -1947,7 +2002,6 @@ class AutoTimingService {
         if (coveredByOtherDialogue) continue;
 
         const anchor = this.findOriginalVocalsAnchor(vocalsFramesData, sub.startSec, sub.endSec);
-        const refDur = Math.max(0.20, anchor.anchorEndSec - anchor.anchorStartSec);
 
         let bestMatch = null;
         for (const trB of nonFixTracks) {
@@ -1955,27 +2009,23 @@ class AutoTimingService {
           for (let pIdx = 0; pIdx < trB.phrases.length; pIdx++) {
             const cand = trB.phrases[pIdx];
             const isUnassigned = cand.isPhysics || !cand.hasMatchedSub;
-            if (!isUnassigned || cand.crossRoleMatched || cand.physicsSynced) continue;
+            if (!isUnassigned || cand.crossRoleMatched) continue;
 
-            const vocalAttack = cand.targetStartSec + (cand.speechOnsetOffsetSec || 0);
-            const startDist = Math.abs(vocalAttack - anchor.anchorStartSec);
-            const searchWin = TIMING_RULES.CROSS_ROLE_SEARCH_WINDOW_SEC;
-            if (startDist > searchWin || cand.targetEndSec < sub.startSec - searchWin || cand.targetStartSec > sub.endSec + searchWin) {
-              continue;
-            }
+            const matchRes = evaluateCrossRoleClipMatch({
+              clipStartSec: cand.targetStartSec,
+              clipDurationSec: cand.durationSec,
+              speechOnsetOffsetSec: cand.speechOnsetOffsetSec || 0,
+              speechOffsetSec: cand.speechOffsetSec,
+              subStartSec: sub.startSec,
+              subEndSec: sub.endSec,
+              anchorStartSec: anchor.anchorStartSec,
+              anchorEndSec: anchor.anchorEndSec,
+            });
+            if (!matchRes.matches) continue;
+            if (cand.physicsSynced && !matchRes.isDirectOverlap) continue;
 
-            const speechDur = typeof cand.speechOffsetSec === 'number' && cand.speechOffsetSec > (cand.speechOnsetOffsetSec || 0)
-              ? Math.max(0.12, cand.speechOffsetSec - (cand.speechOnsetOffsetSec || 0))
-              : cand.durationSec;
-            const minDurDiff = Math.min(
-              Math.abs(cand.durationSec - refDur) / Math.max(0.25, refDur),
-              Math.abs(speechDur - refDur) / Math.max(0.25, refDur)
-            );
-            if (minDurDiff > TIMING_RULES.CROSS_ROLE_MAX_DUR_DIFF_RATIO) continue;
-
-            const score = startDist + minDurDiff * 1.5;
-            if (!bestMatch || score < bestMatch.score) {
-              bestMatch = { trB, pIdx, cand, score };
+            if (!bestMatch || matchRes.score < bestMatch.score) {
+              bestMatch = { trB, pIdx, cand, score: matchRes.score, shouldKeepInPlace: matchRes.shouldKeepInPlace };
             }
           }
         }
@@ -1986,9 +2036,14 @@ class AutoTimingService {
           const desiredStart = Math.max(0, anchor.anchorStartSec - (targetP.speechOnsetOffsetSec || 0));
           const prevEnd = bestMatch.pIdx > 0 ? (bPhrases[bestMatch.pIdx - 1].targetEndSec + TIMING_RULES.MIN_SAME_TRACK_GAP_SEC) : 0;
           const nextStart = bestMatch.pIdx + 1 < bPhrases.length ? (bPhrases[bestMatch.pIdx + 1].targetStartSec - TIMING_RULES.MIN_SAME_TRACK_GAP_SEC) : Infinity;
-          const safeStart = Number(Math.max(0, Math.max(prevEnd, Math.min(desiredStart, Math.max(prevEnd, nextStart - targetP.durationSec)))).toFixed(3));
+          const safeStart = bestMatch.shouldKeepInPlace
+            ? Number(targetP.targetStartSec.toFixed(3))
+            : Number(Math.max(0, Math.max(prevEnd, Math.min(desiredStart, Math.max(prevEnd, nextStart - targetP.durationSec)))).toFixed(3));
 
           targetP.isPhysics = false;
+          targetP.physicsSynced = false;
+          targetP.physicsBurstStartSec = undefined;
+          targetP.physicsBurstEndSec = undefined;
           targetP.hasMatchedSub = true;
           targetP.crossRoleMatched = true;
           targetP.crossRoleOriginalActor = aCharacter;
@@ -1999,9 +2054,11 @@ class AutoTimingService {
           targetP.refVocalStartSec = anchor.refVocalStartSec;
           targetP.refVocalEndSec = anchor.refVocalEndSec;
           targetP.hasRefVocalAnchor = anchor.hasRefVocal;
-          targetP.targetStartSec = safeStart;
-          targetP.targetEndSec = Number((safeStart + targetP.durationSec).toFixed(3));
-          targetP.shiftDeltaSec = Number((safeStart - targetP.sourceStartSec).toFixed(3));
+          if (!bestMatch.shouldKeepInPlace) {
+            targetP.targetStartSec = safeStart;
+            targetP.targetEndSec = Number((safeStart + targetP.durationSec).toFixed(3));
+            targetP.shiftDeltaSec = Number((safeStart - targetP.sourceStartSec).toFixed(3));
+          }
           rescuedCount++;
 
           if (collisionLogs) {
@@ -2034,8 +2091,21 @@ class AutoTimingService {
     let fitCount = 0;
     for (let i = 0; i < phrases.length; i++) {
       const p = phrases[i];
+      const wasStretched = Boolean(p.timeFitApplied) || (p.playbackRate || p.timeStretch || 1.0) > 1.005;
+      const pauseSavedInitial = p.internalPauseEdit
+        ? Math.max(0, (p.internalPauseEdit.pauseEndSec - p.internalPauseEdit.pauseStartSec) - p.internalPauseEdit.targetPauseSec)
+        : 0;
+      if (wasStretched) {
+        const restoredDur =
+          typeof p.unscaledDurationSec === 'number' && p.unscaledDurationSec > 0.05
+            ? p.unscaledDurationSec
+            : Math.max(0.05, (p.sourceEndSec - p.sourceStartSec) - pauseSavedInitial);
+        p.durationSec = Number(restoredDur.toFixed(3));
+        p.targetEndSec = Number((p.targetStartSec + p.durationSec).toFixed(3));
+      }
       p.playbackRate = 1.0;
       p.timeStretch = 1.0;
+      p.timeFitApplied = false;
       if (p.isPhysics || p.isUnisonPhrase || p.isIntentionalSubOverlap || p.durationSec >= 25) {
         continue;
       }
@@ -2067,7 +2137,7 @@ class AutoTimingService {
         anchorEndSec: anchorEnd,
         speechOffsetSec: p.speechOffsetSec,
         nextPhraseCeilingSec: nextPhraseCeiling,
-        playbackRate: p.playbackRate || p.timeStretch || 1.0,
+        playbackRate: 1.0,
       });
 
       if (!evalInitial.collidesNext && !evalInitial.hasOverhangOver25) continue;
@@ -2076,8 +2146,7 @@ class AutoTimingService {
       const canPullLeft = Math.max(0, p.targetStartSec - Math.max(prevIntraEnd, alignedStart - 0.06));
       if (canPullLeft > TIMING_RULES.TARGET_ATTACK_ACCURACY_SEC && !evalInitial.hasOverhangOver25) continue;
 
-      // Шаг 1: Подрезка только пустого тихого хвоста в конце до speechOffsetSec + 40мс
-      // (без изменения темпа/частот и без atempo-растяжения, чтобы исключить металлические призвуки)
+      // Шаг 1: Подрезка пустого тихого хвоста в конце до speechOffsetSec + 40мс
       const pauseSaved = p.internalPauseEdit
         ? Math.max(0, (p.internalPauseEdit.pauseEndSec - p.internalPauseEdit.pauseStartSec) - p.internalPauseEdit.targetPauseSec)
         : 0;
@@ -2102,9 +2171,43 @@ class AutoTimingService {
         }
       }
 
-      // Тайминг никогда не применяет автоматический atempo / pitch-time-stretch — тембр голоса остается на 100% нетронутым
-      p.playbackRate = 1.0;
-      p.timeStretch = 1.0;
+      // Шаг 2: Если пустого хвоста недостаточно и речь по-прежнему вылетает >25% в следующую реплику —
+      // применяем мягкое питч-сохраняющее сжатие (1.015x .. 1.18x)
+      const postPauseSaved = p.internalPauseEdit
+        ? Math.max(0, (p.internalPauseEdit.pauseEndSec - p.internalPauseEdit.pauseStartSec) - p.internalPauseEdit.targetPauseSec)
+        : 0;
+      const postUnscaledDur = Number(
+        Math.max(0.20, p.unscaledDurationSec ?? ((p.sourceEndSec - p.sourceStartSec) - postPauseSaved)).toFixed(3)
+      );
+      const postEval = evaluateSoftTimeFit({
+        curStartSec: p.targetStartSec,
+        clipDurationSec: p.durationSec,
+        unscaledDurationSec: postUnscaledDur,
+        anchorStartSec: anchorStart,
+        anchorEndSec: anchorEnd,
+        speechOffsetSec: p.speechOffsetSec,
+        nextPhraseCeilingSec: nextPhraseCeiling,
+        playbackRate: 1.0,
+      });
+
+      if (postEval.shouldApply && postEval.recommendedRate >= TIMING_RULES.SOFT_TIME_FIT_APPLY_FLOOR_RATE) {
+        p.unscaledDurationSec = postUnscaledDur;
+        p.playbackRate = postEval.recommendedRate;
+        p.timeStretch = postEval.recommendedRate;
+        p.durationSec = Number(Math.max(0.20, postUnscaledDur / postEval.recommendedRate).toFixed(3));
+        p.targetEndSec = Number((p.targetStartSec + p.durationSec).toFixed(3));
+        p.timeFitApplied = true;
+        fitCount++;
+        if (Array.isArray(collisionLogs)) {
+          collisionLogs.push(
+            `[${formatSeconds(p.targetStartSec)}] Мягкое сжатие темпа ×${postEval.recommendedRate.toFixed(2)} для «${p.dubberNick || p.trackId}»: ${postUnscaledDur.toFixed(2)}с ➔ ${p.durationSec.toFixed(2)}с`
+          );
+        }
+      } else {
+        p.playbackRate = 1.0;
+        p.timeStretch = 1.0;
+        p.timeFitApplied = false;
+      }
     }
 
     return fitCount;
@@ -2251,6 +2354,57 @@ class AutoTimingService {
           matchedSubIdxByInterval[pair.k] = pair.sIdx;
           usedSubIdx.add(pair.sIdx);
         }
+
+        // Fallback pass for unsplit [pre-sub physics + dialogue] intervals starting > 0.70s before sub.startSec
+        for (let sIdx = 0; sIdx < charLines.length; sIdx++) {
+          if (usedSubIdx.has(sIdx)) continue;
+          const sub = charLines[sIdx];
+          const prevSub = sIdx > 0 ? charLines[sIdx - 1] : null;
+          let bestK = -1;
+          let bestOverlap = 0;
+
+          for (let k = 0; k < intervals.length; k++) {
+            if (matchedSubByInterval[k] !== null || intervals[k]._overrideSub) continue;
+            if (!isMonotonicCompatible(k, sIdx)) continue;
+
+            const iv = intervals[k];
+            let hasDialogueSpeechInsideSub = true;
+            if (trackFramesData && trackFramesData.rmsFrames && trackFramesData.rmsFrames.length > 0) {
+              const { rmsFrames, frameDurSec, roomNoiseDb } = trackFramesData;
+              const winS = Math.max(iv.startSec, sub.startSec - 0.20);
+              const winE = Math.min(iv.endSec, sub.endSec + 0.20);
+              if (winE > winS + 0.08) {
+                const fS = Math.max(0, Math.floor(winS / frameDurSec));
+                const fE = Math.min(rmsFrames.length, Math.ceil(winE / frameDurSec));
+                const actThresh = Math.max(0.008, Math.pow(10, Math.max(-52, (roomNoiseDb ?? -54) + 8) / 20));
+                let actCount = 0;
+                for (let f = fS; f < fE; f++) {
+                  if (rmsFrames[f] >= actThresh) actCount++;
+                }
+                hasDialogueSpeechInsideSub = actCount >= 6;
+              }
+            }
+
+            const preMatch = evaluatePreSubPhysicsClipMatch({
+              clipStartSec: iv.startSec,
+              clipDurationSec: iv.durationSec,
+              subStartSec: sub.startSec,
+              subEndSec: sub.endSec,
+              prevSubEndSec: prevSub ? prevSub.endSec : undefined,
+              hasDialogueSpeechInsideSub,
+            });
+            if (preMatch.matches && preMatch.overlapWithSubSec > bestOverlap) {
+              bestOverlap = preMatch.overlapWithSubSec;
+              bestK = k;
+            }
+          }
+
+          if (bestK !== -1) {
+            matchedSubByInterval[bestK] = sub;
+            matchedSubIdxByInterval[bestK] = sIdx;
+            usedSubIdx.add(sIdx);
+          }
+        }
       }
 
       for (let k = 0; k < intervals.length; k++) {
@@ -2316,7 +2470,15 @@ class AutoTimingService {
             speechOffsetSec,
             anchor.hasRefVocal
           );
-          if (!timingExempt.notRequired) {
+          const preSubCheck = evaluatePreSubPhysicsClipMatch({
+            clipStartSec: interval.startSec,
+            clipDurationSec: interval.durationSec,
+            subStartSec,
+            subEndSec: subEnd,
+            anchorStartSec: anchor.anchorStartSec,
+            anchorEndSec: anchor.anchorEndSec,
+          });
+          if (!timingExempt.notRequired && !(preSubCheck.matches && preSubCheck.shouldKeepInPlace)) {
             const desiredClipStart = computeTargetClipStartSec({
               anchorStartSec: anchor.anchorStartSec,
               anchorEndSec: anchor.anchorEndSec,
@@ -2394,11 +2556,11 @@ class AutoTimingService {
     let totalIntentionalOverlapsPreserved = 0;
     let unisonPhrasesCount = 0;
 
-    // Правило 1 (Граничный случай): Умная синхронизация «Физики» по окну ±1.0с на original_vocals.wav
-    edgeStats.physicsSyncedCount = this.applyPhysicsSmartSync(trackPhraseResults, vocalsFramesData, collisionLogs);
-
-    // Правило 4 (Граничный случай): Кросс-спасение пропущенных фраз между актёрами
+    // Правило 4 (Граничный случай): Кросс-спасение пропущенных фраз между актёрами (до синхронизации Физики!)
     edgeStats.crossRoleRescuedCount = this.rescueCrossRoleMissingPhrases(trackPhraseResults, vocalsFramesData, collisionLogs);
+
+    // Правило 1 (Граничный случай): Умная синхронизация «Физики» по окну ±1.0с на остаточных всплесках original_vocals.wav
+    edgeStats.physicsSyncedCount = this.applyPhysicsSmartSync(trackPhraseResults, vocalsFramesData, collisionLogs);
 
     // ПРАВИЛО 1: Если в сабах назначена на несколько дабберов ОДНА И ТА ЖЕ ФРАЗА,
     // такие фразы выравниваются в унисон по атаке голоса и эталону original_vocals.wav.
@@ -3091,7 +3253,7 @@ class AutoTimingService {
    * 1. Исключает повторное воспроизведение одного и того же исходного участка аудио («заевшая пластинка»).
    * 2. Исключает наложения сегментов по целевому времени на одной дорожке (главная причина гребенчатой фильтрации / металлического призвука).
    */
-  static sanitizeSingleTrackRenderSegments(rawSegments, defaultInputPath) {
+  static sanitizeSingleTrackRenderSegments(rawSegments, defaultInputPath, allowTimeStretch = false) {
     if (!Array.isArray(rawSegments) || rawSegments.length === 0) return [];
 
     const normalized = [];
@@ -3106,15 +3268,21 @@ class AutoTimingService {
       const srcSpan = srcEnd - srcStart;
       if (!Number.isFinite(srcStart) || !Number.isFinite(srcEnd) || srcSpan < 0.02) continue;
 
+      const rate = Number(seg.playbackRate || seg.timeStretch || 1.0);
+      const useTimeStretch = Boolean(allowTimeStretch && rate > 1.005);
       const trgStart = Math.max(0, Number(typeof seg.targetStartSec === 'number' ? seg.targetStartSec : srcStart));
-      const effectiveDur = Math.min(srcSpan, rawDur > 0.01 ? rawDur : srcSpan);
+      const effectiveDur = useTimeStretch
+        ? Number((rawDur > 0.01 ? Math.min(rawDur, srcSpan / rate + 0.05) : (srcSpan / rate)).toFixed(4))
+        : Math.min(srcSpan, rawDur > 0.01 ? rawDur : srcSpan);
       const trgEnd = trgStart + effectiveDur;
 
       normalized.push({
         ...seg,
         sourceAudioPath: srcPath,
         sourceStartSec: Number(srcStart.toFixed(4)),
-        sourceEndSec: Number((srcStart + effectiveDur).toFixed(4)),
+        sourceEndSec: useTimeStretch
+          ? Number(srcEnd.toFixed(4))
+          : Number((srcStart + effectiveDur).toFixed(4)),
         durationSec: Number(effectiveDur.toFixed(4)),
         targetStartSec: Number(trgStart.toFixed(4)),
         targetEndSec: Number(trgEnd.toFixed(4))
@@ -3130,6 +3298,9 @@ class AutoTimingService {
       const srcKey = path.resolve(seg.sourceAudioPath || defaultInputPath || '');
       const seenList = seenBySource.get(srcKey) || [];
       let dropped = false;
+      const segRate = Boolean(allowTimeStretch && Number(seg.playbackRate || seg.timeStretch || 1.0) > 1.005)
+        ? Number(seg.playbackRate || seg.timeStretch || 1.0)
+        : 1.0;
 
       for (let idx = 0; idx < seenList.length; idx++) {
         const prev = seenList[idx];
@@ -3152,18 +3323,20 @@ class AutoTimingService {
         // Частичное перекрытие с хвостом prev -> сдвигаем начало seg строго за конец prev
         if (seg.sourceStartSec >= prev.sourceStartSec && seg.sourceStartSec < prev.sourceEndSec) {
           const cutDelta = prev.sourceEndSec - seg.sourceStartSec;
-          const remainingDur = seg.sourceEndSec - prev.sourceEndSec;
+          const remainingSrcSpan = seg.sourceEndSec - prev.sourceEndSec;
+          const remainingDur = remainingSrcSpan / segRate;
           if (remainingDur < 0.025) {
             dropped = true;
             break;
           }
           seg.sourceStartSec = Number(prev.sourceEndSec.toFixed(4));
-          seg.targetStartSec = Number((seg.targetStartSec + cutDelta).toFixed(4));
+          seg.targetStartSec = Number((seg.targetStartSec + (cutDelta / segRate)).toFixed(4));
           seg.durationSec = Number(remainingDur.toFixed(4));
           seg.targetEndSec = Number((seg.targetStartSec + remainingDur).toFixed(4));
         } else if (seg.sourceStartSec < prev.sourceStartSec && seg.sourceEndSec > prev.sourceStartSec) {
           // Частичное перекрытие с началом prev -> обрезаем хвост seg до начала prev
-          const remainingDur = prev.sourceStartSec - seg.sourceStartSec;
+          const remainingSrcSpan = prev.sourceStartSec - seg.sourceStartSec;
+          const remainingDur = remainingSrcSpan / segRate;
           if (remainingDur < 0.025) {
             dropped = true;
             break;
@@ -3197,8 +3370,11 @@ class AutoTimingService {
           cleanSegments[cleanSegments.length - 1] = seg;
           continue;
         }
+        const prevRate = Boolean(allowTimeStretch && Number(prev.playbackRate || prev.timeStretch || 1.0) > 1.005)
+          ? Number(prev.playbackRate || prev.timeStretch || 1.0)
+          : 1.0;
         prev.durationSec = Number(newPrevDur.toFixed(4));
-        prev.sourceEndSec = Number((prev.sourceStartSec + newPrevDur).toFixed(4));
+        prev.sourceEndSec = Number((prev.sourceStartSec + newPrevDur * prevRate).toFixed(4));
         prev.targetEndSec = Number(seg.targetStartSec.toFixed(4));
       }
       cleanSegments.push(seg);
@@ -3247,15 +3423,21 @@ class AutoTimingService {
         const s1Dur = s1End - srcStart;
         const s2Dur = srcEnd - s2Start;
 
+        const segRate = (options.allowTimeStretch === true && Number(p.playbackRate || p.timeStretch || 1.0) > 1.005)
+          ? Number(p.playbackRate || p.timeStretch || 1.0)
+          : 1.0;
+
         if (s1Dur >= 0.04 && s2Dur >= 0.04) {
+          const s1OutDur = s1Dur / segRate;
+          const s2OutDur = s2Dur / segRate;
           expandedPhrases.push({
             ...p,
             id: `${p.id}_ps1`,
             sourceStartSec: Number(srcStart.toFixed(4)),
             sourceEndSec: Number(s1End.toFixed(4)),
-            durationSec: Number(s1Dur.toFixed(4)),
+            durationSec: Number(s1OutDur.toFixed(4)),
             targetStartSec: Number(trgStart.toFixed(4)),
-            targetEndSec: Number((trgStart + s1Dur).toFixed(4)),
+            targetEndSec: Number((trgStart + s1OutDur).toFixed(4)),
             suppressPostSafety: true
           });
           expandedPhrases.push({
@@ -3263,9 +3445,9 @@ class AutoTimingService {
             id: `${p.id}_ps2`,
             sourceStartSec: Number(s2Start.toFixed(4)),
             sourceEndSec: Number(srcEnd.toFixed(4)),
-            durationSec: Number(s2Dur.toFixed(4)),
-            targetStartSec: Number((trgStart + s1Dur).toFixed(4)),
-            targetEndSec: Number((trgStart + s1Dur + s2Dur).toFixed(4)),
+            durationSec: Number(s2OutDur.toFixed(4)),
+            targetStartSec: Number((trgStart + s1OutDur).toFixed(4)),
+            targetEndSec: Number((trgStart + s1OutDur + s2OutDur).toFixed(4)),
             suppressPreSafety: true
           });
           continue;
@@ -3276,7 +3458,11 @@ class AutoTimingService {
     }
 
     // 0B. Жесткая санитизация сегментов одной дорожки: ноль дублей исходника и ноль наложений по таймлайну
-    const renderPhrases = this.sanitizeSingleTrackRenderSegments(expandedPhrases, defaultInputPath);
+    const renderPhrases = this.sanitizeSingleTrackRenderSegments(
+      expandedPhrases,
+      defaultInputPath,
+      options.allowTimeStretch === true
+    );
 
     // 1. Сбор всех уникальных исходных путей
     const sourcePaths = new Set([defaultInputPath]);

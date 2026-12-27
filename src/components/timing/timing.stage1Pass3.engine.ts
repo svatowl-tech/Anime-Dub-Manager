@@ -15,6 +15,7 @@ import {
 import {
   formatSeconds,
   normalizeName,
+  findSubtitlesForClip,
 } from './timing.utils';
 import {
   detectClipSpeechBounds,
@@ -24,7 +25,7 @@ import {
 import { ensureOriginalVocalsBuffer } from './timing.waveform';
 import { enforceSameTrackMinGapService } from './timing.service';
 import { runStage1Pass1And2Engine } from './timing.stage1Pass1And2.engine';
-import { TIMING_RULES, isIntentionalOverlapDecision } from './timing.rules';
+import { TIMING_RULES, isIntentionalOverlapDecision, isDialogueSubtitleLine } from './timing.rules';
 
 export interface UseTimingStage1AnalysisParams {
   tracks: Track[];
@@ -160,18 +161,10 @@ export function useTimingStage1Analysis({
       });
       let unisonSyncedCount = 0;
 
-      const findSubForClip = (trId: string, clip: AudioClip) => {
-        if (clip.isPhysics) return undefined;
-        const list = trackSubLinesMap[trId] || [];
-        if (clip.matchedSubId) {
-          const byId = list.find(s => String(s.id) === clip.matchedSubId);
-          if (byId) return byId;
-        }
-        return list.find(s =>
-          s.text === clip.text ||
-          (typeof clip.targetSubStartSec === 'number' && Math.abs(s.startSec - clip.targetSubStartSec) < 0.25)
-        );
-      };
+      const findSubsForClip = (trId: string, clip: AudioClip): SubtitleLine[] =>
+        findSubtitlesForClip(clip, trackSubLinesMap[trId] || [], subtitles, { skipPhysics: true });
+
+      const findSubForClip = (trId: string, clip: AudioClip): SubtitleLine | undefined => findSubsForClip(trId, clip)[0];
 
       for (let i = 0; i < trackIds.length; i++) {
         for (let j = i + 1; j < trackIds.length; j++) {
@@ -314,32 +307,38 @@ export function useTimingStage1Analysis({
                 const earlyE = c1Start <= c2Start ? c1End : c2End;
                 const lateS = Math.max(c1Start, c2Start);
                 const lateE = c1Start <= c2Start ? c2End : c1End;
+                const earlySubs = earlyC === c1 ? findSubsForClip(trackIds[i], c1) : findSubsForClip(trackIds[j], c2);
+                const lateSubs = lateC === c2 ? findSubsForClip(trackIds[j], c2) : findSubsForClip(trackIds[i], c1);
+                const hasBothAssSubs = earlySubs.length > 0 && lateSubs.length > 0;
 
                 let hasGlobalAssOverlap = false;
-                const activeGlobal = subtitles.filter(
-                  s => s.endSec >= overlapStart - 0.05 && s.startSec <= overlapEnd + 0.05
-                );
-                for (let a = 0; a < activeGlobal.length; a++) {
-                  for (let b = a + 1; b < activeGlobal.length; b++) {
-                    const gOv = Math.min(activeGlobal[a].endSec, activeGlobal[b].endSec) -
-                      Math.max(activeGlobal[a].startSec, activeGlobal[b].startSec);
-                    if (gOv >= 0.05) {
-                      hasGlobalAssOverlap = true;
-                      break;
+                if (!hasBothAssSubs) {
+                  const activeGlobal = subtitles.filter(
+                    s => isDialogueSubtitleLine(s) && s.endSec >= overlapStart - 0.05 && s.startSec <= overlapEnd + 0.05
+                  );
+                  for (let a = 0; a < activeGlobal.length; a++) {
+                    for (let b = a + 1; b < activeGlobal.length; b++) {
+                      const gOv = Math.min(activeGlobal[a].endSec, activeGlobal[b].endSec) -
+                        Math.max(activeGlobal[a].startSec, activeGlobal[b].startSec);
+                      if (gOv >= 0.05) {
+                        hasGlobalAssOverlap = true;
+                        break;
+                      }
                     }
+                    if (hasGlobalAssOverlap) break;
                   }
-                  if (hasGlobalAssOverlap) break;
                 }
 
                 const isSpecifiedInSubtitles =
-                  lateS - earlyS <= 0.10 ||
-                  lateE <= earlyE + 0.18 ||
+                  (!hasBothAssSubs && (lateS - earlyS <= 0.10 || lateE <= earlyE + 0.18)) ||
                   isIntentionalOverlapDecision({
                     overlapSec: overlapDur,
                     earlyDurSec: earlyC.durationSec,
                     lateDurSec: lateC.durationSec,
-                    sub1,
-                    sub2,
+                    sub1: earlySubs[0] || sub1,
+                    sub2: lateSubs[0] || sub2,
+                    subs1: earlySubs,
+                    subs2: lateSubs,
                     hasGlobalAssOverlap,
                   });
 

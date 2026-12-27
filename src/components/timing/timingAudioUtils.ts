@@ -18,6 +18,7 @@ export {
   cleanDubberNick,
   isSubtitleForCharacter,
   getPlayableAudioUrl,
+  findSubtitlesForClip,
 } from './timing.utils';
 
 export {

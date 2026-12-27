@@ -228,12 +228,67 @@ function isPhraseTimingNotRequired(
   };
 }
 
+const ASS_INTENTIONAL_OVERLAP_MIN_SEC = 0.05;
+
+const SIGN_STYLE_OR_NAME_TOKENS = [
+  'надпись', 'надписи', 'sign', 'signs', 'text', 'текст',
+  'caption', 'captions', 'title', 'titles', 'info', 'logo',
+  'credit', 'credits', 'typeset', 'тайпсет', 'оформление',
+];
+
 /**
- * Единое правило распознавания намеренного наложения (диалог внахлёст, не раздвигать):
- *   - пересечение реплик в .ass (с допуском 0.02 с), ИЛИ
- *   - глобальные перекрывающиеся реплики в .ass на этом отрезке, ИЛИ
- *   - перекрытие > 0.35 с, ИЛИ
- *   - перекрытие > 35% от длительности более короткой фразы.
+ * Определяет, является ли строка .ass диалоговой репликой, а не экранной надписью / тайпсетом.
+ */
+function isDialogueSubtitleLine(sub) {
+  if (!sub || typeof sub !== 'object') return false;
+  const text = String(sub.text || '').trim();
+  if (!text) return false;
+  const name = String(sub.name || '').trim().toLowerCase();
+  const style = String(sub.style || '').trim().toLowerCase();
+
+  for (const kw of SIGN_STYLE_OR_NAME_TOKENS) {
+    if ((name && (name === kw || name.includes(kw))) || (style && (style === kw || style.includes(kw)))) {
+      return false;
+    }
+  }
+
+  if (!name && /\\(?:pos|move)\s*\(/i.test(text)) {
+    return false;
+  }
+
+  return true;
+}
+
+/**
+ * Проверяет, пересекаются ли два набора .ass субтитров во времени (>= 50 мс) или ссылаются на одну и ту же реплику.
+ * Последовательные стык-в-стык строки Aegisub (subOverlap === 0.00 с) пересечением НЕ считаются.
+ */
+function doSubtitleSpansOverlapInAss(subsA, subsB, minOverlapSec = ASS_INTENTIONAL_OVERLAP_MIN_SEC) {
+  if (!Array.isArray(subsA) || !Array.isArray(subsB) || subsA.length === 0 || subsB.length === 0) {
+    return false;
+  }
+  for (const sa of subsA) {
+    if (!sa || typeof sa.startSec !== 'number' || typeof sa.endSec !== 'number') continue;
+    for (const sb of subsB) {
+      if (!sb || typeof sb.startSec !== 'number' || typeof sb.endSec !== 'number') continue;
+      if (sa.id !== undefined && sb.id !== undefined && String(sa.id) === String(sb.id)) {
+        return true;
+      }
+      const subOverlap = Math.min(sa.endSec, sb.endSec) - Math.max(sa.startSec, sb.startSec);
+      if (subOverlap >= minOverlapSec - 1e-6) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Единое правило распознавания намеренного наложения (диалог внахлёст / фоновая реплика в .ass, не раздвигать):
+ *   1) Если известны .ass субтитры для ОБЕИХ фраз (`sub1`/`subs1` и `sub2`/`subs2`) — .ass является строгим источником истины:
+ *      - общий sub.id или перекрытие в .ass >= 0.05 с -> намеренное наложение (`true`, НЕ раздвигать);
+ *      - последовательные непересекающиеся строки в .ass (даже при стыке ровно 0.00 с) -> случайный наезд (`false`, РАЗДВИГАТЬ даже при большом перекрытии!).
+ *   2) Если хотя бы одна фраза не привязана к .ass — фоллбэк на диалоговый `hasGlobalAssOverlap` или эвристику (> 0.35 с / > 35%).
  */
 function isIntentionalOverlapDecision(params) {
   const {
@@ -242,20 +297,19 @@ function isIntentionalOverlapDecision(params) {
     lateDurSec = 0,
     sub1 = null,
     sub2 = null,
+    subs1 = null,
+    subs2 = null,
     hasGlobalAssOverlap = false,
   } = params || {};
 
-  if (hasGlobalAssOverlap) return true;
+  const spans1 = Array.isArray(subs1) && subs1.length > 0 ? subs1 : (sub1 ? [sub1] : []);
+  const spans2 = Array.isArray(subs2) && subs2.length > 0 ? subs2 : (sub2 ? [sub2] : []);
 
-  if (sub1 && sub2) {
-    if (sub1.id !== undefined && sub2.id !== undefined && String(sub1.id) === String(sub2.id)) {
-      return true;
-    }
-    const subOverlap = Math.min(sub1.endSec, sub2.endSec) - Math.max(sub1.startSec, sub2.startSec);
-    if (subOverlap > -TIMING_RULES.INTENTIONAL_OVERLAP_ASS_TOLERANCE_SEC) {
-      return true;
-    }
+  if (spans1.length > 0 && spans2.length > 0) {
+    return doSubtitleSpansOverlapInAss(spans1, spans2);
   }
+
+  if (hasGlobalAssOverlap) return true;
 
   const minClipDur = Math.max(0.05, Math.min(earlyDurSec || 0, lateDurSec || 0));
   if (overlapSec > TIMING_RULES.INTENTIONAL_OVERLAP_MIN_SEC) return true;
@@ -319,11 +373,191 @@ function evaluateSoftTimeFit(params) {
   };
 }
 
+/**
+ * Определяет, является ли рано начинающийся клип (с предударной физикой: вздох/выдох/мычание перед репликой)
+ * неразделившимся куском [физика + фраза], который фактически озвучивает субтитр [subStartSec .. subEndSec].
+ * Также оценивает `shouldKeepInPlace`: если фраза внутри клипа уже накрывает окно субтитра, клип остаётся
+ * на месте (без сдвига вправо), чтобы предударная физика не наползла на реплику оригинала.
+ */
+function evaluatePreSubPhysicsClipMatch(params) {
+  const {
+    clipStartSec,
+    clipDurationSec,
+    subStartSec,
+    subEndSec,
+    anchorStartSec,
+    anchorEndSec,
+    prevSubEndSec,
+    hasDialogueSpeechInsideSub = true,
+  } = params || {};
+
+  if (!hasDialogueSpeechInsideSub) {
+    return { matches: false, overlapWithSubSec: 0, shouldKeepInPlace: false };
+  }
+
+  const subDur = Math.max(0.25, subEndSec - subStartSec);
+  const clipEndSec = clipStartSec + clipDurationSec;
+  const preLeadSec = subStartSec - clipStartSec;
+  const maxPrePhysicsLeadSec = Math.max(4.0, Math.min(8.0, subDur * 2.5));
+
+  if (preLeadSec < 0.35 || preLeadSec > maxPrePhysicsLeadSec) {
+    return { matches: false, overlapWithSubSec: 0, shouldKeepInPlace: false };
+  }
+
+  const overlapWithSubSec = Math.max(
+    0,
+    Math.min(clipEndSec, subEndSec + 0.25) - Math.max(clipStartSec, subStartSec - 0.10)
+  );
+  const requiredOverlapSec = Math.min(0.35, subDur * 0.45);
+  if (overlapWithSubSec < requiredOverlapSec || clipEndSec < subStartSec + requiredOverlapSec) {
+    return { matches: false, overlapWithSubSec, shouldKeepInPlace: false };
+  }
+
+  // Защита от захвата клипа, который относится к предыдущему субтитру
+  if (typeof prevSubEndSec === 'number' && clipStartSec < prevSubEndSec - 0.10) {
+    const prevTailOverlapSec = Math.max(0, prevSubEndSec - clipStartSec);
+    if (overlapWithSubSec < prevTailOverlapSec * 1.5) {
+      return { matches: false, overlapWithSubSec, shouldKeepInPlace: false };
+    }
+  }
+
+  const effAnchorStart = typeof anchorStartSec === 'number' ? anchorStartSec : subStartSec;
+  const effAnchorEnd = typeof anchorEndSec === 'number' ? anchorEndSec : subEndSec;
+  const anchorDur = Math.max(0.25, effAnchorEnd - effAnchorStart);
+  const inAnchorOverlap = Math.max(
+    0,
+    Math.min(clipEndSec, effAnchorEnd + 0.35) - Math.max(clipStartSec, effAnchorStart - 0.20)
+  );
+
+  // Если фраза внутри клипа уже накрывает субтитр и сдвиг начала вправо сдвинул бы конец за рамки субтитра — оставляем клип на месте
+  const shouldKeepInPlace =
+    effAnchorStart - clipStartSec >= 0.45 &&
+    inAnchorOverlap >= Math.min(0.38, anchorDur * 0.45) &&
+    (clipEndSec >= effAnchorEnd - 0.40 || clipDurationSec >= anchorDur + 0.40);
+
+  return {
+    matches: true,
+    overlapWithSubSec: Number(overlapWithSubSec.toFixed(3)),
+    shouldKeepInPlace,
+  };
+}
+
+/**
+ * Проверяет, покрывает ли непривязанный клип другого даббера (Actor B) пропущенную реплику Actor A
+ * (например, при ошибке имени персонажа в .ass, когда нужный даббер сам подхватил и озвучил реплику).
+ * Учитывает:
+ *  1) Прямое акустическое перекрытие окна субтитра [subStartSec .. subEndSec] (без жёсткого отсечения > 40% длины);
+ *  2) Слитный кусок [предударная физика + фраза], накрывающий окно субтитра;
+ *  3) Сдвинутый в пределах ±2.0 с клип с близкой длительностью.
+ * Отсеивает микрошумы/вздохи (< 0.22 с) и неразрезанные дорожки (>= 90 с).
+ */
+function evaluateCrossRoleClipMatch(params) {
+  const {
+    clipStartSec,
+    clipDurationSec,
+    speechOnsetOffsetSec = 0,
+    speechOffsetSec,
+    subStartSec,
+    subEndSec,
+    anchorStartSec,
+    anchorEndSec,
+    hasDialogueSpeechInsideSub = true,
+  } = params || {};
+
+  if (!clipDurationSec || clipDurationSec <= 0 || clipDurationSec >= 90) {
+    return { matches: false, isDirectOverlap: false, shouldKeepInPlace: false, score: Infinity, overlapWithSubSec: 0 };
+  }
+
+  const subDur = Math.max(0.25, subEndSec - subStartSec);
+  const effAnchorStart = typeof anchorStartSec === 'number' ? anchorStartSec : subStartSec;
+  const effAnchorEnd = typeof anchorEndSec === 'number' ? anchorEndSec : subEndSec;
+  const refDur = Math.max(0.20, effAnchorEnd - effAnchorStart);
+
+  const onsetOffset = Math.max(0, speechOnsetOffsetSec || 0);
+  const clipEndSec = clipStartSec + clipDurationSec;
+  const vocalAttack = clipStartSec + onsetOffset;
+  const speechDur =
+    typeof speechOffsetSec === 'number' && speechOffsetSec > onsetOffset
+      ? Math.max(0.12, speechOffsetSec - onsetOffset)
+      : clipDurationSec;
+
+  const minActiveSpeechDur = Math.max(0.22, Math.min(0.42, subDur * 0.28));
+  if (speechDur < minActiveSpeechDur || clipDurationSec < 0.22) {
+    return { matches: false, isDirectOverlap: false, shouldKeepInPlace: false, score: Infinity, overlapWithSubSec: 0 };
+  }
+
+  const overlapWithSubSec = Math.max(
+    0,
+    Math.min(clipEndSec, subEndSec + 0.30) - Math.max(clipStartSec, subStartSec - 0.30)
+  );
+  const minRequiredOverlap = Math.min(0.28, subDur * 0.35);
+
+  const preSubCheck = evaluatePreSubPhysicsClipMatch({
+    clipStartSec,
+    clipDurationSec,
+    subStartSec,
+    subEndSec,
+    anchorStartSec: effAnchorStart,
+    anchorEndSec: effAnchorEnd,
+    hasDialogueSpeechInsideSub,
+  });
+
+  const startDist = Math.abs(vocalAttack - effAnchorStart);
+  const clipDiffRatio = Math.abs(clipDurationSec - refDur) / Math.max(0.25, refDur);
+  const speechDiffRatio = Math.abs(speechDur - refDur) / Math.max(0.25, refDur);
+  const minDurDiffRatio = Math.min(clipDiffRatio, speechDiffRatio);
+
+  if (subDur >= 1.8 && speechDur < 0.28 && minDurDiffRatio > TIMING_RULES.CROSS_ROLE_MAX_DUR_DIFF_RATIO) {
+    return { matches: false, isDirectOverlap: false, shouldKeepInPlace: false, score: Infinity, overlapWithSubSec: 0 };
+  }
+
+  const searchWin = TIMING_RULES.CROSS_ROLE_SEARCH_WINDOW_SEC;
+  const directWindowMatch =
+    hasDialogueSpeechInsideSub &&
+    (preSubCheck.matches || (overlapWithSubSec >= minRequiredOverlap && startDist <= Math.max(searchWin, 2.5)));
+
+  if (directWindowMatch) {
+    const shouldKeepInPlace =
+      Boolean(preSubCheck.matches && preSubCheck.shouldKeepInPlace) ||
+      (overlapWithSubSec >= minRequiredOverlap && startDist <= TIMING_RULES.ASS_LEAD_IN_GRACE_SEC + 0.15);
+    const score = startDist + Math.min(1.5, minDurDiffRatio) * 0.35 - Math.min(1.0, overlapWithSubSec) * 0.25;
+    return {
+      matches: true,
+      isDirectOverlap: true,
+      shouldKeepInPlace,
+      score,
+      overlapWithSubSec: Number(overlapWithSubSec.toFixed(3)),
+    };
+  }
+
+  const inWindow =
+    startDist <= searchWin &&
+    clipEndSec >= subStartSec - searchWin &&
+    clipStartSec <= subEndSec + searchWin;
+  if (inWindow && minDurDiffRatio <= TIMING_RULES.CROSS_ROLE_MAX_DUR_DIFF_RATIO) {
+    const score = startDist + minDurDiffRatio * 1.5;
+    return {
+      matches: true,
+      isDirectOverlap: false,
+      shouldKeepInPlace: false,
+      score,
+      overlapWithSubSec: Number(overlapWithSubSec.toFixed(3)),
+    };
+  }
+
+  return { matches: false, isDirectOverlap: false, shouldKeepInPlace: false, score: Infinity, overlapWithSubSec: 0 };
+}
+
 module.exports = {
   TIMING_RULES,
+  ASS_INTENTIONAL_OVERLAP_MIN_SEC,
   getMaxSafeShiftSec,
   computeTargetClipStartSec,
   isPhraseTimingNotRequired,
+  isDialogueSubtitleLine,
+  doSubtitleSpansOverlapInAss,
   isIntentionalOverlapDecision,
   evaluateSoftTimeFit,
+  evaluatePreSubPhysicsClipMatch,
+  evaluateCrossRoleClipMatch,
 };

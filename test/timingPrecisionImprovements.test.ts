@@ -39,7 +39,7 @@ function makeMockAudioBuffer(durationSec: number, sampleRate = 8000, fillFn?: (t
   } as unknown as AudioBuffer;
 }
 
-function makeSub(id: string, startSec: number, endSec: number, text = `Line ${id}`): SubtitleLine {
+function makeSub(id: number, startSec: number, endSec: number, text = `Line ${id}`): SubtitleLine {
   return {
     id,
     start: String(startSec),
@@ -85,10 +85,10 @@ function makeTrack(overrides: Partial<Track> = {}): Track {
 describe('1. Global Track Offset Detection & Reset', () => {
   it('detects a constant positive track shift (+4.2s) from phrase onset consensus and resets cleanly', () => {
     const subs = [
-      makeSub('1', 10.0, 11.5),
-      makeSub('2', 15.0, 16.5),
-      makeSub('3', 22.0, 23.2),
-      makeSub('4', 30.0, 32.0),
+      makeSub(1, 10.0, 11.5),
+      makeSub(2, 15.0, 16.5),
+      makeSub(3, 22.0, 23.2),
+      makeSub(4, 30.0, 32.0),
     ];
     // Dubber recorded 4.2s earlier than reference video
     const phraseStarts = subs.map(s => s.startSec - 4.2);
@@ -131,7 +131,7 @@ describe('1. Global Track Offset Detection & Reset', () => {
       audioBuffer: dubberBuf,
       vocalsBuffer: vocalsBuf,
       phraseStartsSec: bursts.map(([s]) => s + 7.5),
-      subLines: bursts.map(([s, e], i) => makeSub(`s${i}`, s, e)),
+      subLines: bursts.map(([s, e], i) => makeSub(i + 1, s, e)),
     });
 
     expect(res.shouldApply).toBe(true);
@@ -140,7 +140,7 @@ describe('1. Global Track Offset Detection & Reset', () => {
   });
 
   it('does not apply offset on silent or aligned tracks', () => {
-    const subs = [makeSub('1', 5, 6), makeSub('2', 10, 11), makeSub('3', 15, 16)];
+    const subs = [makeSub(1, 5, 6), makeSub(2, 10, 11), makeSub(3, 15, 16)];
     const resAligned = detectGlobalTrackOffset({
       phraseStartsSec: [5.05, 9.95, 15.10],
       subLines: subs,
@@ -167,7 +167,7 @@ describe('2. Phrase Protection (> 2.0s Pause Split Rule)', () => {
       const ivs = detectSpeechIntervals(buf, {
         minSilenceDurationSec: 0.2,
         mergeCloseGapsSec: 0.16,
-        subLines: [makeSub('s1', 0.8, subEnd)],
+        subLines: [makeSub(1, 0.8, subEnd)],
       });
       expect(ivs.length).toBe(1);
     }
@@ -185,7 +185,7 @@ describe('2. Phrase Protection (> 2.0s Pause Split Rule)', () => {
       mergeCloseGapsSec: 0.16,
       leadInPaddingSec: 0.12,
       leadOutPaddingSec: 0.18,
-      subLines: [makeSub('s1', 0.8, 6.2)],
+      subLines: [makeSub(1, 0.8, 6.2)],
     });
     expect(ivs.length).toBe(2);
   });
@@ -202,12 +202,12 @@ describe('2. Phrase Protection (> 2.0s Pause Split Rule)', () => {
       durationSec: 3.0,
       sourceStartSec: 0.4,
       sourceEndSec: 3.4,
-      matchedSubId: 's1',
+      matchedSubId: '1',
     });
     const res = applyAdaptiveInternalPauseRuleOnTrack({
       track: makeTrack(),
       clips: [clip],
-      trSubs: [makeSub('s1', 0.4, 3.4, 'Очень длинная фраза с драматической паузой')],
+      trSubs: [makeSub(1, 0.4, 3.4, 'Очень длинная фраза с драматической паузой')],
       audioBuffer: buf,
       vocalsBuffer: buf,
     });
@@ -321,31 +321,31 @@ describe('4. Split-Track Logical Coverage Pool (N >= 2)', () => {
     const t2 = makeTrack({ id: 't2', participant: 'Max (часть 2)', dubberName: 'Max', character: 'Hero' });
     const t3 = makeTrack({ id: 't3', participant: 'Max (часть 3)', dubberName: 'Max', character: 'Hero' });
     const subs = [
-      makeSub('s1', 1.0, 2.0),
-      makeSub('s2', 5.0, 6.0),
-      makeSub('s3', 9.0, 10.0),
+      makeSub(1, 1.0, 2.0),
+      makeSub(2, 5.0, 6.0),
+      makeSub(3, 9.0, 10.0),
     ];
     const b1 = makeMockAudioBuffer(12, 4000, t => (t >= 1.0 && t <= 2.0 ? 0.35 : 0.001));
     const b2 = makeMockAudioBuffer(12, 4000, t => (t >= 5.0 && t <= 6.0 ? 0.35 : 0.001));
     const b3 = makeMockAudioBuffer(12, 4000, t => (t >= 9.0 && t <= 10.0 ? 0.35 : 0.001));
 
     const assigned = assignSubtitlesAcrossSplitTracks([t1, t2, t3], subs, { t1: b1, t2: b2, t3: b3 });
-    expect(assigned.t1.map(s => s.id)).toEqual(['s1']);
-    expect(assigned.t2.map(s => s.id)).toEqual(['s2']);
-    expect(assigned.t3.map(s => s.id)).toEqual(['s3']);
+    expect(assigned.t1.map(s => s.id)).toEqual([1]);
+    expect(assigned.t2.map(s => s.id)).toEqual([2]);
+    expect(assigned.t3.map(s => s.id)).toEqual([3]);
   });
 
   it('marks subtitle as covered when sibling split track voices it (zero false missing)', () => {
     const t1 = makeTrack({ id: 't1', participant: 'Max (часть 1)', dubberName: 'Max', character: 'Hero' });
     const t2 = makeTrack({ id: 't2', participant: 'Max (часть 2)', dubberName: 'Max', character: 'Hero' });
-    const sub = makeSub('s2', 5.0, 6.2);
+    const sub = makeSub(2, 5.0, 6.2);
     const clipsMap: Record<string, AudioClip[]> = {
       t1: [],
-      t2: [makeClip({ id: 'c2', trackId: 't2', clipStartSec: 5.0, durationSec: 1.2, matchedSubId: 's2' })],
+      t2: [makeClip({ id: 'c2', trackId: 't2', clipStartSec: 5.0, durationSec: 1.2, matchedSubId: '2' })],
     };
     const res = isSubtitleCoveredInTrackGroup({
       trackId: 't1',
-      subIdStr: 's2',
+      subIdStr: '2',
       sub,
       tracks: [t1, t2],
       clipsMap,

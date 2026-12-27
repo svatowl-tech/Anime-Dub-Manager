@@ -34,12 +34,23 @@ export interface PhraseTimingExemptResult {
   tailExcessSec: number;
 }
 
+export interface SubtitleSpanLike {
+  id?: string | number;
+  startSec: number;
+  endSec: number;
+  name?: string;
+  style?: string;
+  text?: string;
+}
+
 export interface IntentionalOverlapCheckParams {
   overlapSec: number;
   earlyDurSec: number;
   lateDurSec: number;
-  sub1?: { id?: string | number; startSec: number; endSec: number } | null;
-  sub2?: { id?: string | number; startSec: number; endSec: number } | null;
+  sub1?: SubtitleSpanLike | null;
+  sub2?: SubtitleSpanLike | null;
+  subs1?: SubtitleSpanLike[] | null;
+  subs2?: SubtitleSpanLike[] | null;
   hasGlobalAssOverlap?: boolean;
 }
 
@@ -64,6 +75,7 @@ export interface SoftTimeFitEvaluationResult {
 }
 
 export const TIMING_RULES: TimingRulesConstants;
+export const ASS_INTENTIONAL_OVERLAP_MIN_SEC: number;
 
 export function getMaxSafeShiftSec(hasVocalOrWhisperConfirmation: boolean): number;
 
@@ -75,6 +87,14 @@ export function isPhraseTimingNotRequired(
   speechOnsetOffsetSec?: number,
   speechOffsetSec?: number
 ): PhraseTimingExemptResult;
+
+export function isDialogueSubtitleLine(sub: Partial<SubtitleSpanLike> | null | undefined): boolean;
+
+export function doSubtitleSpansOverlapInAss(
+  subsA: SubtitleSpanLike[],
+  subsB: SubtitleSpanLike[],
+  minOverlapSec?: number
+): boolean;
 
 export function isIntentionalOverlapDecision(params: IntentionalOverlapCheckParams): boolean;
 

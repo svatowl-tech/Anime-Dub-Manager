@@ -60,6 +60,36 @@ export function scanSubtitlesForMissingAndTiming({
   const voicedLines: VoicedLineRecord[] = [];
   const longTimingDetections = new Map<string, MissingLineDetection>();
 
+  // Precompute each track's assigned subtitle intervals so cross-dubber rescue never suppresses a genuine missing line during simultaneous dialogue
+  const trackOwnSubIntervals = new Map<string, Array<{ startSec: number; endSec: number }>>();
+  for (const ctx of decodedTracks) {
+    trackOwnSubIntervals.set(ctx.track.id, []);
+  }
+  for (const line of validSubLines) {
+    const rChar = (line.name || '').trim();
+    const resChar = (aliases[rChar] || rChar).trim();
+    const rLower = rChar.toLowerCase();
+    const resLower = resChar.toLowerCase();
+    const asgn = (episode.assignments || []).find(a => {
+      const ch = (a.characterName || '').toLowerCase().trim();
+      return ch === rLower || ch === resLower;
+    });
+    for (const ctx of decodedTracks) {
+      const matchesTrack =
+        ctx.assignedCharacters.has(rLower) ||
+        ctx.assignedCharacters.has(resLower) ||
+        Boolean(
+          asgn && (
+            (asgn.substituteId || asgn.dubberId) === ctx.track.id ||
+            ((asgn.substitute?.nickname || asgn.dubber?.nickname || '').toLowerCase().trim() === (ctx.track.participant || '').toLowerCase().trim() && (ctx.track.participant || '').trim() !== '')
+          )
+        );
+      if (matchesTrack) {
+        trackOwnSubIntervals.get(ctx.track.id)?.push({ startSec: line.startSec, endSec: line.endSec });
+      }
+    }
+  }
+
   for (let lineIdx = 0; lineIdx < validSubLines.length; lineIdx++) {
     const line = validSubLines[lineIdx];
     const rawCharName = (line.name || '').trim();
@@ -290,6 +320,48 @@ export function scanSubtitlesForMissingAndTiming({
       }
     } else {
       if (!scanMissingLines) continue;
+
+      // Cross-dubber check: if subtitle was mistakenly assigned to another character in .ass,
+      // and another dubber (with NO own subtitle overlapping this window) substantively voiced it, do NOT flag a false missing line.
+      const matchingTrackIds = new Set(matchingTracks.map(m => m.track.id));
+      const subDurSec = Math.max(0.25, line.endSec - startSec);
+      const minCrossOverlapSec = Math.min(0.28, subDurSec * 0.35);
+      const minCrossSpeechSec = Math.max(minDurationSec, 0.22);
+
+      const hasVoicingOnUnassignedOtherDubber = decodedTracks.some(otherCtx => {
+        if (matchingTrackIds.has(otherCtx.track.id)) return false;
+        const ownSubs = trackOwnSubIntervals.get(otherCtx.track.id) || [];
+        const hasOwnSubHere = ownSubs.some(os => os.endSec >= startSec - 0.45 && os.startSec <= line.endSec + 0.45);
+        if (hasOwnSubHere) return false;
+
+        const buffersToCheck = [otherCtx.fixBuffer, otherCtx.audioBuffer].filter((b): b is AudioBuffer => Boolean(b && b.length > 0));
+        return buffersToCheck.some(buf => {
+          const bufEndSec = Math.min(buf.duration, line.endSec);
+          if (bufEndSec - startSec < minDurationSec) return false;
+          const segMetrics = analyzeSegmentDynamics(buf, startSec, bufEndSec);
+          const isAbsSil = segMetrics.peakDb <= silencePeakThresholdDb || segMetrics.rmsDb <= silenceRmsThresholdDb;
+          const isStatNoise =
+            segMetrics.dynamicRangeDb < speechDynamicThresholdDb &&
+            segMetrics.peakToMinDb < (speechDynamicThresholdDb + 1.2) &&
+            segMetrics.stdDevDb < stationaryNoiseStdDevDb &&
+            segMetrics.peakDb < stationaryNoisePeakDb;
+          if (isAbsSil || isStatNoise) return false;
+
+          const bounds = findVoicedBoundaries(
+            buf,
+            Math.max(0, startSec - 0.4),
+            Math.min(buf.duration, line.endSec + 0.8),
+            speechDynamicThresholdDb - 0.2
+          );
+          if (!bounds.isVoiced || bounds.speechDurationSec < minCrossSpeechSec) return false;
+          const ov = Math.min(bounds.speechEndSec, line.endSec + 0.30) - Math.max(bounds.speechStartSec, startSec - 0.30);
+          return ov >= minCrossOverlapSec;
+        });
+      });
+
+      if (hasVoicingOnUnassignedOtherDubber) {
+        continue;
+      }
 
       const primaryAnalysis = validAnalyses[0];
       const { ctx, metrics, durationSec, startSec: calcStart, endSec: calcEnd } = primaryAnalysis;
@@ -710,7 +782,7 @@ export function scanActorOverlaps(
 ): MissingLineDetection[] {
   const {
     minSec = 0.12,
-    allowedSubOverlapSec = 0.08,
+    allowedSubOverlapSec = 0.045,
     minSubBoundaryOverrunSec = 0.15,
   } = params;
   const results: MissingLineDetection[] = [];

@@ -15,6 +15,7 @@ import { getSharedAudioContext } from '../../lib/qa/sharedAudioContext';
 import {
   computeTargetClipStartSec,
   isPhraseTimingNotRequired,
+  evaluatePreSubPhysicsClipMatch,
 } from './timing.rules';
 
 /**
@@ -468,6 +469,51 @@ export function bindTrackClipsToSubtitlesMonotonicallyService(
     }
   }
 
+  // Fallback pass for unsplit [pre-sub physics + dialogue] clips starting > 0.75s before sub.startSec
+  for (let sIdx = 0; sIdx < trSubs.length; sIdx++) {
+    if (assignedSubIndices.has(sIdx)) continue;
+    const sub = trSubs[sIdx];
+    const prevSub = sIdx > 0 ? trSubs[sIdx - 1] : null;
+    let bestCIdx = -1;
+    let bestOverlap = 0;
+
+    for (let cIdx = 0; cIdx < clips.length; cIdx++) {
+      if (clipMatchedSubIdx[cIdx] !== -1) continue;
+      if (!isMonotonicCompatible(cIdx, sIdx)) continue;
+      const clip = clips[cIdx];
+      if (clip.physicsSynced) continue;
+
+      const cStart = clip.clipStartSec + (clip.offsetSec || 0);
+      const timelineShift = cStart - clip.sourceStartSec;
+      const srcBuf = audioBuffersMap[clip.sourceAudioTrackId || track.id] || trackBuf;
+      const srcWinStart = Math.max(clip.sourceStartSec, (sub.startSec - 0.20) - timelineShift);
+      const srcWinEnd = Math.min(clip.sourceEndSec, (sub.endSec + 0.20) - timelineShift);
+      const subAudioStats = srcBuf && srcWinEnd > srcWinStart + 0.08
+        ? measureClipActiveSpeechStats(srcBuf, srcWinStart, srcWinEnd)
+        : null;
+      const hasDialogueSpeechInsideSub = subAudioStats ? subAudioStats.activeWindows >= 3 : true;
+
+      const preMatch = evaluatePreSubPhysicsClipMatch({
+        clipStartSec: cStart,
+        clipDurationSec: clip.durationSec,
+        subStartSec: sub.startSec,
+        subEndSec: sub.endSec,
+        prevSubEndSec: prevSub?.endSec,
+        hasDialogueSpeechInsideSub,
+      });
+      if (preMatch.matches && preMatch.overlapWithSubSec > bestOverlap) {
+        bestOverlap = preMatch.overlapWithSubSec;
+        bestCIdx = cIdx;
+      }
+    }
+
+    if (bestCIdx !== -1) {
+      clipMatchedSubIdx[bestCIdx] = sIdx;
+      assignedSubIndices.add(sIdx);
+      expandMultiSubCoverage(bestCIdx, sIdx);
+    }
+  }
+
   for (let cIdx = 0; cIdx < clips.length; cIdx++) {
     const clip = clips[cIdx];
     const cStart = clip.clipStartSec + (clip.offsetSec || 0);
@@ -494,6 +540,16 @@ export function bindTrackClipsToSubtitlesMonotonicallyService(
         clip.speechOffsetSec,
         firstAnchor.hasRefVocal
       );
+      const preSubCheck = evaluatePreSubPhysicsClipMatch({
+        clipStartSec: cStart,
+        clipDurationSec: clip.durationSec,
+        subStartSec: firstSub.startSec,
+        subEndSec: lastSub.endSec,
+        anchorStartSec: firstAnchor.anchorStartSec,
+        anchorEndSec: lastAnchor.anchorEndSec,
+        prevSubEndSec: bestSubIdx > 0 ? trSubs[bestSubIdx - 1]?.endSec : undefined,
+      });
+      const keepInPlace = isSplitPart || clip.overlapResolvedLock || exemptCheck.notRequired || (preSubCheck.matches && preSubCheck.shouldKeepInPlace);
       const idealTargetStart = computeTargetClipStartSec({
         anchorStartSec: firstAnchor.anchorStartSec,
         anchorEndSec: lastAnchor.anchorEndSec,
@@ -513,13 +569,20 @@ export function bindTrackClipsToSubtitlesMonotonicallyService(
         : firstSub.text;
       clip.matchedSubId = String(firstSub.id ?? bestSubIdx);
       clip.coveredSubIds = coveredSubs.map((s, idx) => String(s.id ?? coveredIdxs[idx]));
-      clip.targetSubStartSec = (isSplitPart || clip.overlapResolvedLock || exemptCheck.notRequired)
+      clip.targetSubStartSec = keepInPlace
         ? Number(cStart.toFixed(3))
         : idealTargetStart;
       clip.targetSubEndSec = lastAnchor.anchorEndSec;
+      if (preSubCheck.matches && preSubCheck.shouldKeepInPlace) {
+        clip.timingNotRequired = true;
+        clip.timingNotRequiredReason = 'Предударная физика перед фразой: реплика уже звучит в окне субтитра';
+      }
     } else {
       clip.isPhysics = true;
       clip.isSplitContinuation = false;
+      clip.crossRoleMatched = false;
+      clip.crossRoleOriginalActor = undefined;
+      clip.crossRoleTargetTrackId = undefined;
       clip.timingIssue = null;
       clip.timingIssueText = undefined;
       clip.targetSubStartSec = undefined;
